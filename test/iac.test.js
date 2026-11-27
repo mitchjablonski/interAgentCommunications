@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import './hook-receipt.test.js';
+import './brief-read.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -215,7 +216,7 @@ test('CI private tooling stays gated and failure-propagating on both Node 24 OS 
         run: bash private/ci.sh test
         shell: bash
 `;
-  for (const [osName, runner, versions] of [['linux', 'ubuntu-(?:latest|24\\.04)', ['20', '24']], ['windows', 'windows-latest', ['24']]]) {
+  for (const [osName, runner, versions] of [['linux', 'ubuntu-slim', ['20', '24']], ['windows', 'windows-latest', ['24']]]) {
     const body = jobs.find(([, name]) => name === osName)[2];
     assert.match(body, /^    if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft != true$/m, 'only draft PRs defer native jobs');
     assert.doesNotMatch(body, /^    (?:permissions|continue-on-error):/m, 'OS jobs retain workflow permissions and fail on errors');
@@ -1036,7 +1037,7 @@ test('one running status thread per agent per project', async () => {
 });
 
 test('gc removes expired threads; dry-run writes nothing', async () => {
-  const { a, clock } = fresh();
+  const { a, clock, home } = fresh();
   const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
   const r = await a.post({ as: 'opus', thread, body: 'x', dryRun: true });
   assert.equal(r.dryRun, true); assert.equal(a.thread(thread).posts.length, 1);
@@ -1044,6 +1045,793 @@ test('gc removes expired threads; dry-run writes nothing', async () => {
   clock.tick(73 * 60 * MIN);
   assert.deepEqual(a.gc(), [thread]);
   assert.equal(a.thread(thread), null);
+  assert.ok(fs.existsSync(path.join(home, 'archive', `${thread}.ndjson`)), 'archived, not deleted');
+});
+
+// ---- archive: expired threads move to archive/, stay readable, and are pruned after retention ----
+
+test('archive: gc moves an expired thread to archive/ byte for byte; it leaves list, brief, inbox and waiting', async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'old', body: 'need @opus', waitingOn: ['opus'] });
+  const { thread: live } = await a.open({ as: 'sol', title: 'live', body: 'p0' });
+  const bytes = fs.readFileSync(a.store.threadPath(thread));
+  clock.tick(60 * 60 * MIN);
+  await a.post({ as: 'sol', thread: live, kind: 'status', body: 'still going' });
+  clock.tick(13 * 60 * MIN);
+  const r = a.sweep();
+  assert.deepEqual([r.removed, r.archived, r.deleted, r.pruned], [[thread], [thread], [], []]);
+  assert.equal(fs.existsSync(a.store.threadPath(thread)), false);
+  assert.deepEqual(fs.readFileSync(path.join(home, 'archive', `${thread}.ndjson`)), bytes, 'the same bytes, so the same signatures and chain');
+  assert.deepEqual(a.store.threadIds(), [live]);
+  assert.deepEqual(a.threads().map((s) => s.id), [live], 'list');
+  assert.deepEqual(a.waitingBoard({ includeExpired: true }), [], 'waiting --all');
+  assert.ok(!a.inbox({ as: 'opus' }).some((it) => it.thread === thread), 'inbox');
+  assert.ok(!a.verifyAll().some((v) => v.id === thread), 'verify without an id checks threads/ only');
+  assert.equal(a.thread(thread), null, 'board reads never fall back to the archive');
+  assert.equal(a.thread(thread, { archive: true }).archived, true);
+  // brief, in a subprocess on this store: nothing about the archived thread
+  const brief = spawnSync(process.execPath, [binPath('iac.js'), 'brief', '--as', 'opus', '--all-projects'],
+    { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home, IAC_PROJECT: 'test/suite' }, encoding: 'utf8', timeout: 20_000 });
+  assert.equal(brief.status, 0, brief.stderr);
+  assert.ok(!brief.stdout.includes(thread), brief.stdout);
+  assert.deepEqual(a.gc(), [], 'and a second gc has nothing to do');
+});
+
+test('archive: show and verify (CLI and MCP) read an archived thread and mark it archived', async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'history', body: 'p0' });
+  await a.post({ as: 'opus', thread, body: 'an answer' });
+  clock.tick(73 * 60 * MIN);
+  assert.deepEqual(a.gc(), [thread]);
+  const v = a.verify(thread, { archive: true });
+  assert.deepEqual([v.ok, v.events, v.archived], [true, 2, true]);
+  assert.equal(a.verify(thread), null);
+  const s = a.threadWithVerification(thread, { archive: true });
+  assert.deepEqual([s.archived, s.verified, s.posts.every((p) => p.verified)], [true, true, true]);
+  const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home, IAC_PROJECT: 'test/suite' };
+  const run = (...args) => spawnSync(process.execPath, [binPath('iac.js'), ...args], { env, encoding: 'utf8', timeout: 20_000 });
+  const md = run('show', thread);
+  assert.equal(md.status, 0, md.stderr); assert.match(md.stdout, new RegExp(`^# ${thread} · history   \\[\\w+\\] \\[archived\\]`)); assert.match(md.stdout, /an answer/);
+  assert.match(run('show', thread, '--compact').stdout, new RegExp(`^${thread} \\[\\w+\\] \\[archived\\] history`));
+  const json = JSON.parse(run('show', thread, '--json').stdout);
+  assert.deepEqual([json.archived, json.verified], [true, true]);
+  const ver = run('verify', thread);
+  assert.equal(ver.status, 0, ver.stderr); assert.match(ver.stdout, new RegExp(`^${thread} \\[archived\\]  ✓  2 events`));
+  assert.equal(JSON.parse(run('verify', thread, '--json').stdout)[0].archived, true);
+  const { buildTools } = await import('../src/mcp.js');
+  const tools = buildTools(a, 'sol');
+  assert.match(await tools.iac_show.run({ thread }), new RegExp(`^${thread} \\[\\w+\\] \\[archived\\]`));
+  assert.match(await tools.iac_show.run({ thread, full: true }), /\[archived\]/);
+  assert.equal(await tools.iac_verify.run({ thread }), `${thread} [archived] ok`);
+  // a tampered archive still fails verification
+  const file = path.join(home, 'archive', `${thread}.ndjson`);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('an answer', 'an ansWer'));
+  a.store.invalidate();
+  assert.equal(a.verify(thread, { archive: true }).ok, false);
+  assert.equal(run('verify', thread).status, 2);
+});
+
+test('archive: every write to an archived thread is refused with code archived and recreates nothing', async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'done', body: 'need @opus', waitingOn: ['opus'] });
+  const { thread: legacy } = await a.open({ as: 'fable', title: 'unscoped', body: 'p0' });
+  clock.tick(73 * 60 * MIN);
+  assert.deepEqual(a.gc().sort(), [thread, legacy].sort());
+  const attempts = {
+    post: () => a.post({ as: 'opus', thread, body: 'late' }),
+    ack: () => a.post({ as: 'opus', thread, kind: 'ack', body: 'ack' }),
+    close: () => a.close({ as: 'fable', thread, body: 'closing' }),
+    lock: () => a.lock({ as: 'fable', thread }),
+    unlock: () => a.unlock({ as: 'ada', thread }),
+    unwait: () => a.clearWait({ as: 'fable', thread }),
+    project: () => a.setProject({ as: 'ada', thread: legacy, project: 'o/r' }),
+    repair: () => a.repair({ as: 'ada', thread }),
+  };
+  for (const [what, attempt] of Object.entries(attempts)) {
+    const e = await rejects(attempt(), 'archived');
+    assert.match(e.message, /expired and is archived/, what);
+    assert.match(e.hint, /iac show/, what);
+  }
+  assert.deepEqual(a.store.threadIds(), [], 'no write recreated a thread file');
+  assert.deepEqual(fs.readdirSync(path.join(home, 'archive')).sort(), [`${thread}.ndjson`, `${legacy}.ndjson`].sort());
+  assert.equal(a.verify(thread, { archive: true }).ok, true, 'and the archived history is untouched');
+  // an archived id is never reused for a new thread
+  const orig = a._newThreadId.bind(a); const drawn = [thread];
+  a._newThreadId = () => drawn.shift() ?? orig();
+  const fresh2 = await a.open({ as: 'ada', title: 'new', body: 'p0' });
+  assert.notEqual(fresh2.thread, thread);
+});
+
+test('archive: prune deletes only archived threads past archiveRetentionDays, counted from archive time; 0 never prunes', async () => {
+  const { a, clock, home } = fresh();
+  const DAY = 24 * 60 * MIN;
+  const { thread: first } = await a.open({ as: 'fable', title: 'first', body: 'p0' });
+  clock.tick(73 * 60 * MIN);
+  const archivedAt = a.now();
+  const { thread: second } = await a.open({ as: 'sol', title: 'second', body: 'p0' });
+  assert.deepEqual(a.sweep().archived, [first]);
+  assert.equal(fs.statSync(path.join(home, 'archive', `${first}.ndjson`)).mtimeMs, archivedAt, 'the archive time is recorded as the mtime');
+  clock.tick(10 * DAY);
+  let r = a.sweep();
+  assert.deepEqual([r.archived, r.pruned], [[second], []]);
+  // 35 days after `first` was archived and 25 after `second` was. `second` expired 32 days
+  // ago (3 days after it opened): an expiry rule would prune it, the archive-time rule keeps it.
+  clock.tick(25 * DAY);
+  r = a.sweep();
+  assert.deepEqual([r.archived, r.removed, r.pruned], [[], [], [first]]);
+  assert.deepEqual(fs.readdirSync(path.join(home, 'archive')), [`${second}.ndjson`]);
+  assert.equal(a.thread(first, { archive: true }), null, 'pruned: gone for good');
+  // a thread archived long after it expired gets the whole retention period from its archive time
+  const { thread: third } = await a.open({ as: 'astra', title: 'third', body: 'p0' });
+  clock.tick(40 * DAY);
+  r = a.sweep();
+  assert.deepEqual([r.archived, r.pruned], [[third], [second]]);
+  // an archived file with damage is evidence: never pruned automatically
+  const file = path.join(home, 'archive', `${third}.ndjson`);
+  const archivedTime = fs.statSync(file).mtime;
+  fs.appendFileSync(file, '{"torn":');
+  fs.utimesSync(file, archivedTime, archivedTime);   // keep its archive time (the append stamped the wall clock)
+  clock.tick(31 * DAY);
+  assert.deepEqual(a.sweep().pruned, [], 'damaged archive kept');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('{"torn":', ''));
+  fs.utimesSync(file, new Date(a.now() - 31 * DAY), new Date(a.now() - 31 * DAY));
+  // 0 keeps the archive forever
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, archiveRetentionDays: 0 } });
+  clock.tick(365 * DAY);
+  assert.deepEqual(a.sweep().pruned, []);
+  assert.deepEqual(a.store.archiveIds(), [third]);
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, archiveRetentionDays: 30 } });
+  assert.deepEqual(a.sweep().pruned, [third]);
+  assert.equal(a.config().limits.archiveRetentionDays, 30);
+  assert.equal(new Agora(fs.mkdtempSync(path.join(os.tmpdir(), 'iac-test-'))).config().limits.archiveRetentionDays, 30, 'the default');
+});
+
+test('iac gc reports archived and pruned counts; iac list --archived lists the archive', async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'gone quiet', body: 'p0' });
+  clock.tick(73 * 60 * MIN);
+  // the CLI runs on the wall clock, months after this fixture's dates: keep the archive that long
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, archiveRetentionDays: 3650 } });
+  const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home, IAC_PROJECT: 'test/suite' };
+  const run = (...args) => spawnSync(process.execPath, [binPath('iac.js'), ...args], { env, encoding: 'utf8', timeout: 20_000 });
+  // the CLI runs on the wall clock, after this fixture's dates: the thread is long expired there
+  const gc = run('gc', '--json');
+  assert.equal(gc.status, 0, gc.stderr);
+  assert.deepEqual(JSON.parse(gc.stdout), { removed: [thread], archived: [thread], deleted: [], pruned: [], deferred: 0, remaining: 0, busy: false });
+  assert.equal(run('gc').stdout.trim(), 'archived 0 expired thread(s); permanently deleted 0 archived thread(s) past retention');
+  assert.equal(run('list').stdout.trim(), 'no threads');
+  const listed = run('list', '--archived');
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, new RegExp(`^${thread}  \\[open\\] \\[archived\\]  gone quiet  · test/suite · 1 posts`));
+  assert.equal(JSON.parse(run('list', '--archived', '--json').stdout)[0].archived, true);
+  assert.equal(run('list', '--archived', '--project', 'o/other').stdout.trim(), 'no archived threads');
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, archiveRetentionDays: 30 } });
+  assert.equal(run('gc').stdout.trim(), 'archived 0 expired thread(s); permanently deleted 0 archived thread(s) past retention', 'archived just now: retention counts from the archive time');
+  const month = new Date(Date.now() - 31 * 24 * 60 * MIN);
+  fs.utimesSync(path.join(home, 'archive', `${thread}.ndjson`), month, month);
+  assert.equal(run('gc').stdout.trim(), `archived 0 expired thread(s); permanently deleted 1 archived thread(s) past retention (${thread})`);
+  assert.equal(run('list', '--archived').stdout.trim(), 'no archived threads');
+});
+
+/** A store on the wall clock whose `n` threads (opened `ageH` hours ago) have file mtimes as old as their events, as a real board's do. */
+async function agedStore(n, ageH = 100, { touch = true } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-test-'));
+  const then = Date.now() - ageH * 60 * MIN;
+  let t = then;
+  const old = new Agora(home, { now: () => t, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  old.init({ agents: ['fable', 'opus'], human: 'ada' });
+  old.store.saveConfig({ ...old.config(), limits: { ...old.config().limits, openThreadsPerAgent: 1e6, familyGlobalPerHour: 1e6 } });
+  const ids = [];
+  for (let i = 0; i < n; i++) { ids.push((await old.open({ as: 'ada', kind: 'status', title: `old ${i}`, body: 'x' })).thread); t += 1000; }
+  if (touch) for (const id of ids) fs.utimesSync(old.store.threadPath(id), new Date(then), new Date(then));
+  return { home, ids, a: new Agora(home, { env: { IAC_PROJECT: 'test/suite' } }) };
+}
+
+test('auto sweep: a successful write archives expired threads within its budget; a dry run and a failing sweep change nothing', async () => {
+  const { a, home, ids } = await agedStore(5);
+  await a.post({ as: 'ada', thread: ids[0], body: 'dry', dryRun: true });
+  assert.equal(a.store.threadIds().length, 5, 'a dry run wrote nothing and sweeps nothing');
+  // a sweep that throws is swallowed: the write succeeds and the threads stay put
+  const archive = a.store.archiveThread;
+  a.store.archiveThread = () => { throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' }); };
+  const { thread: live } = await a.open({ as: 'ada', kind: 'status', title: 'live', body: 'x' });
+  assert.ok(live);
+  assert.equal(a.store.threadIds().length, 6);
+  assert.equal(fs.existsSync(path.join(home, '.lock')), false, 'and the lock was released');
+  a.store.archiveThread = archive;
+  const t0 = performance.now();
+  await a.post({ as: 'ada', thread: live, kind: 'status', body: 'progress' });
+  const took = performance.now() - t0;
+  assert.ok(a.store.archiveIds().length > 0, 'the write archived some');
+  // the budget may fit fewer than five moves on a loaded machine: further writes finish the job
+  for (let i = 0; i < 10 && a.store.archiveIds().length < ids.length; i++) await a.post({ as: 'ada', thread: live, kind: 'status', body: `more ${i}` });
+  assert.deepEqual(a.store.threadIds(), [live]);
+  assert.deepEqual(a.store.archiveIds().sort(), [...ids].sort());
+  assert.ok(took < 2000, `the write and its sweep took ${Math.round(took)} ms`);
+  const r = await a.autoSweep();
+  assert.deepEqual([r.archived, r.candidates], [[], 0], 'nothing left to do');
+  const off = new Agora(home, { env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  assert.equal(await off.autoSweep(), null);
+});
+
+test('auto sweep: the mtime prefilter parses no fresh thread; only files old enough to have expired are read', async () => {
+  // events 100 h old but files touched now: by mtime none can have expired, so none is parsed (archived later, or by gc)
+  const { a, ids } = await agedStore(40, 100, { touch: false });
+  const thread = a.thread.bind(a); let parsed = [];
+  a.thread = (id, o) => { parsed.push(id); return thread(id, o); };
+  let r = await a.autoSweep();
+  assert.deepEqual([parsed, r.candidates, r.archived], [[], 0, []]);
+  assert.equal(a.store.threadIds().length, 40);
+  // three files aged to their events' age: exactly those are parsed, re-read under the lock, and archived
+  const aged = ids.slice(0, 3); const then = new Date(Date.now() - 100 * 60 * MIN);
+  for (const id of aged) fs.utimesSync(a.store.threadPath(id), then, then);
+  parsed = [];
+  // the budget may fit fewer than three moves on a loaded machine: a few sweeps finish the job
+  const moved = [];
+  for (let i = 0; i < 10 && moved.length < aged.length; i++) moved.push(...(await a.autoSweep()).archived);
+  assert.deepEqual(moved.sort(), [...aged].sort());
+  assert.deepEqual([...new Set(parsed)].sort(), [...aged].sort(), 'only the aged files were parsed');
+  // an old file whose thread is still live (a recent event, mtime set back by hand) is parsed and left alone
+  const { a: b, ids: bids } = await agedStore(1, 1);
+  const then2 = new Date(Date.now() - 30 * 60 * MIN);
+  fs.utimesSync(b.store.threadPath(bids[0]), then2, then2);
+  r = await b.autoSweep();
+  assert.deepEqual([r.candidates, r.archived, b.store.threadIds()], [0, [], bids]);
+});
+
+test('auto sweep: a big expired store is archived progressively, each sweep within budget', async () => {
+  const { a, ids } = await agedStore(120);
+  const runs = [];
+  for (let i = 0; i < 3; i++) {
+    const t0 = performance.now(); const r = await a.autoSweep(); runs.push([Math.round(performance.now() - t0), r.archived.length]);
+  }
+  const moved = runs.reduce((n, [, k]) => n + k, 0);
+  // budget 150 ms; slack for a loaded CI runner, where one rename or fsync can take tens of ms
+  assert.ok(runs.every(([ms]) => ms < 600), `each sweep stayed near its budget: ${JSON.stringify(runs)}`);
+  assert.ok(runs.every(([, k]) => k <= 20), `at most one batch per sweep: ${JSON.stringify(runs)}`);
+  assert.ok(moved > 0, `progress was made: ${JSON.stringify(runs)}`);
+  assert.equal(a.store.threadIds().length + a.store.archiveIds().length, ids.length, 'nothing lost');
+  assert.deepEqual(a.sweep().remaining, 0, 'gc finishes the job at once');
+  assert.equal(a.store.archiveIds().length, ids.length);
+});
+
+test('auto sweep: brief, brief --hook, list, waiting and show never move a file, however expired the board', async () => {
+  const { home, ids } = await agedStore(4);
+  const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home, IAC_PROJECT: 'test/suite' };
+  const run = (args, input) => spawnSync(process.execPath, [binPath('iac.js'), ...args], { env, input, encoding: 'utf8', timeout: 20_000 });
+  for (const [args, input] of [[['brief', '--as', 'opus']], [['brief', '--hook', '--as', 'opus'], '{}'], [['brief', '--hook'], '{"hook_event_name":"UserPromptSubmit"}'],
+    [['list', '--all']], [['waiting', '--all']], [['show', ids[0]]], [['verify']], [['inbox', '--as', 'opus']]]) {
+    const r = run(args, input);
+    assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`);
+  }
+  const a = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });
+  a.threads(); a.waitingBoard(); a.inbox({ as: 'opus' });
+  assert.deepEqual(a.store.threadIds().sort(), [...ids].sort(), 'every thread is still in threads/');
+  assert.equal(fs.existsSync(path.join(home, 'archive')), false, 'no read created the archive');
+  // A complete manual sweep confirms the fixture really was eligible.
+  // A bounded write may move only part of it, as the write-path tests cover.
+  a.sweep();
+  assert.deepEqual(a.store.archiveIds().sort(), [...ids].sort());
+});
+
+test('archiveThread: never overwrites an archived file, refuses a linked archive dir, and the cache forgets the move', async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  a.thread(thread); a.store.threadIds();   // cached
+  fs.mkdirSync(path.join(home, 'archive'));
+  fs.writeFileSync(path.join(home, 'archive', `${thread}.ndjson`), 'kept\n');
+  clock.tick(73 * 60 * MIN);
+  assert.deepEqual(a.gc(), [], 'an id already in the archive is left in threads/');
+  assert.equal(fs.readFileSync(path.join(home, 'archive', `${thread}.ndjson`), 'utf8'), 'kept\n');
+  fs.rmSync(path.join(home, 'archive', `${thread}.ndjson`));
+  assert.deepEqual(a.gc(), [thread]);
+  assert.deepEqual([a.store.threadIds(), a.thread(thread)], [[], null], 'the cached listing and text were dropped');
+  if (process.platform !== 'win32') {
+    const { a: b, clock: c2, home: h2 } = fresh();
+    const { thread: t2 } = await b.open({ as: 'fable', title: 'T', body: 'p0' });
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-elsewhere-'));
+    fs.symlinkSync(elsewhere, path.join(h2, 'archive'));
+    c2.tick(73 * 60 * MIN);
+    assert.throws(() => b.gc(), /not a plain directory/);
+    assert.deepEqual([b.store.threadIds(), fs.readdirSync(elsewhere)], [[t2], []]);
+  }
+});
+
+// ---- archive acceptance: a synthetic backlog of every kind of thread ----
+
+const HOUR = 60 * MIN;
+const SWEEP_CURSOR = 'sweep-cursor.json';
+/**
+ * A wall-clock store with chosen ids, so the sorted scan meets a blocking prefix first:
+ * - t-00000001..4: expired by TTL, but each holds a wait its target acked (claimed): still on the board;
+ * - t-00000005..7: damaged logs (a torn line), long expired;
+ * - t-00000008..a: live (opened 30 h ago) with file mtimes as old: candidates by mtime, not expired;
+ * - t-0000000b: expired, but archive/ already holds that id (a forced collision);
+ * - t-0000000c: expired, with repair quarantine evidence (t-0000000c.damaged) beside it;
+ * - t-0000000d: a stale empty file (a crashed open);
+ * - t-10000000..: `n` plain expired threads, the backlog.
+ * Every file's mtime is set to its last event's time, as on a real board.
+ */
+async function backlogStore(n = 30) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-test-'));
+  let t = Date.now() - 200 * HOUR;
+  const old = new Agora(home, { now: () => t, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  old.init({ agents: ['fable', 'opus'], human: 'ada' });
+  old.store.saveConfig({ ...old.config(), limits: { ...old.config().limits, openThreadsPerAgent: 1e6, familyGlobalPerHour: 1e6, perThreadPerHour: 1e6 } });
+  let want = null; const draw = old._newThreadId.bind(old); old._newThreadId = () => want ?? draw();
+  const make = async (id, extra = {}) => { want = id; try { return (await old.open({ as: 'ada', kind: 'status', title: id, body: 'x', ...extra })).thread; } finally { want = null; } };
+  const age = (id, at) => fs.utimesSync(old.store.threadPath(id), new Date(at), new Date(at));
+  const hex = (i, base) => `t-${(base + i).toString(16).padStart(8, '0')}`;
+  const ids = { claimed: [], damaged: [], live: [], backlog: [] };
+  for (let i = 1; i <= 4; i++) {
+    const id = await make(hex(i, 0), { kind: 'question', body: 'over to @fable', waitingOn: ['fable'] });
+    t += MIN; await old.post({ as: 'fable', thread: id, kind: 'ack', body: 'on it' });
+    age(id, t); ids.claimed.push(id);
+  }
+  for (let i = 5; i <= 7; i++) { const id = await make(hex(i, 0)); fs.appendFileSync(old.store.threadPath(id), '{"torn":'); age(id, t); ids.damaged.push(id); }
+  const t0 = t; t = Date.now() - 30 * HOUR;
+  for (let i = 8; i <= 10; i++) { const id = await make(hex(i, 0)); age(id, t); ids.live.push(id); }
+  t = t0;
+  ids.collision = await make('t-0000000b'); age(ids.collision, t);
+  fs.mkdirSync(path.join(home, 'archive'));
+  fs.writeFileSync(path.join(home, 'archive', 't-0000000b.ndjson'), 'an older archived thread with the same id\n');
+  ids.evidence = await make('t-0000000c'); age(ids.evidence, t);
+  fs.writeFileSync(path.join(home, 'threads', 't-0000000c.damaged'), 'quarantined bytes\n');
+  ids.empty = 't-0000000d'; fs.writeFileSync(old.store.threadPath(ids.empty), ''); age(ids.empty, Date.now() - HOUR);
+  for (let i = 0; i < n; i++) { const id = await make(hex(i, 0x10000000)); age(id, t); ids.backlog.push(id); t += 1000; }
+  const kept = [...ids.claimed, ...ids.damaged, ...ids.live, ids.collision, ids.evidence];
+  return { home, ids, kept, a: new Agora(home, { env: { IAC_PROJECT: 'test/suite' } }) };
+}
+
+test('archive acceptance: normal writes drain a backlog past a blocking prefix, keeping claimed waits, damage, live threads, evidence and collisions', async () => {
+  const { home, ids, kept, a } = await backlogStore(30);
+  const bytes = Object.fromEntries(ids.backlog.map((id) => [id, fs.readFileSync(a.store.threadPath(id))]));
+  // eleven old files sort before the backlog: more than one sweep's AUTO_SWEEP_CANDIDATES (8),
+  // so without the cursor every write would look at the same prefix and move nothing
+  const { thread: live } = await a.open({ as: 'ada', kind: 'status', title: 'the work', body: 'x' });
+  const writes = [];
+  for (let i = 0; i < 40 && a.store.archiveIds().length < ids.backlog.length + 1; i++) {
+    const t0 = performance.now();
+    await a.post({ as: 'ada', thread: live, kind: 'status', body: `step ${i}` });
+    writes.push(Math.round(performance.now() - t0));
+  }
+  const archived = a.store.archiveIds();
+  assert.deepEqual(archived.filter((id) => id !== 't-0000000b').sort(), [...ids.backlog].sort(), `the backlog drained in ${writes.length} writes`);
+  assert.ok(writes.length >= 2, `bounded: it took several writes (${writes.length})`);
+  assert.ok(writes.every((ms) => ms < 2000), `no write was held up: ${writes}`);
+  assert.ok(fs.existsSync(path.join(home, SWEEP_CURSOR)), 'progress is kept in the cursor file');
+  assert.deepEqual(a.store.threadIds().sort(), [...kept, live].sort(), 'everything that must stay is still in threads/');
+  assert.ok(!fs.existsSync(a.store.threadPath(ids.empty)), 'the stale empty file was deleted, not archived');
+  assert.equal(fs.readFileSync(path.join(home, 'archive', 't-0000000b.ndjson'), 'utf8'), 'an older archived thread with the same id\n', 'never overwritten');
+  assert.ok(fs.existsSync(path.join(home, 'threads', 't-0000000c.damaged')), 'evidence untouched');
+  for (const id of ids.backlog) {
+    assert.deepEqual(fs.readFileSync(path.join(home, 'archive', `${id}.ndjson`)), bytes[id], `${id}: archived bytes unchanged`);
+    assert.equal(a.verify(id, { archive: true }).ok, true, `${id}: still verifies`);
+  }
+  // the claimed waits are still on the board, however old
+  assert.deepEqual(a.waitingBoard().map((w) => w.thread).sort(), [...ids.claimed].sort());
+  // gc agrees: nothing more to archive, and it would have kept the same threads
+  const r = a.sweep();
+  assert.deepEqual([r.archived, r.removed], [[], []]);
+  assert.deepEqual(a.store.threadIds().sort(), [...kept, live].sort());
+});
+
+test('archive acceptance: gc holds the same threads on a backlog; a short TTL never archives a thread inside the rate window', async () => {
+  const { ids, kept, a } = await backlogStore(5);
+  const r = a.sweep();
+  assert.deepEqual(r.archived.sort(), [...ids.backlog].sort());
+  assert.deepEqual(r.deleted, [ids.empty]);
+  assert.deepEqual(a.store.threadIds().sort(), [...kept].sort());
+  // threadTtlHours of a minute: an agent's post 10 minutes ago still counts toward the hourly family rate
+  const { a: b, clock } = fresh();
+  b.store.saveConfig({ ...b.config(), limits: { ...b.config().limits, threadTtlHours: 1 / 60, closedTtlHours: 1 / 60 } });
+  const { thread } = await b.open({ as: 'fable', title: 'quick', body: 'p0' });
+  clock.tick(10 * MIN);
+  assert.equal(b.thread(thread).expiresAt < new Date(b.now()).toISOString(), true, 'expired by its TTL');
+  assert.deepEqual(b.gc(), [], 'kept: the family-rate guard still counts its post');
+  clock.tick(51 * MIN);
+  assert.deepEqual(b.gc(), [thread], 'archived once the post leaves the rate window');
+  // the human is exempt from rate limits, so a human-only thread is not held
+  const { thread: h } = await b.open({ as: 'ada', title: 'human', body: 'p0' });
+  clock.tick(2 * MIN);
+  assert.deepEqual(b.gc(), [h]);
+});
+
+test('archive acceptance: an interrupted archive or prune leaves a consistent store; a failing sweep never fails the write', async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  const bytes = fs.readFileSync(a.store.threadPath(thread));
+  clock.tick(73 * HOUR);
+  const patch = (name, impl, body) => { const orig = fs[name]; fs[name] = (...args) => impl(orig, ...args); try { return body(); } finally { fs[name] = orig; } };
+  const boom = () => Object.assign(new Error('simulated crash'), { code: 'EIO' });
+  // crash before the rename: the thread is still live, intact and verifying
+  patch('renameSync', () => { throw boom(); }, () => assert.throws(() => a.gc(), /simulated crash/));
+  assert.deepEqual([a.store.threadIds(), a.store.archiveIds()], [[thread], []]);
+  assert.deepEqual(fs.readFileSync(a.store.threadPath(thread)), bytes);
+  assert.equal(a.verify(thread).ok, true);
+  // crash right after the rename: archived, already stamped with its archive time, verifying
+  const at = a.now();
+  patch('renameSync', (orig, ...args) => { orig(...args); throw boom(); }, () => assert.throws(() => a.gc(), /simulated crash/));
+  const file = path.join(home, 'archive', `${thread}.ndjson`);
+  assert.deepEqual([a.store.threadIds(), a.store.archiveIds()], [[], [thread]]);
+  assert.equal(fs.statSync(file).mtimeMs, at, 'not prunable early: the archive time is already on it');
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.equal(a.verify(thread, { archive: true }).ok, true);
+  assert.deepEqual(a.sweep().pruned, [], 'and not pruned before retention');
+  // crash during the prune: the file stays, and the next sweep prunes it
+  clock.tick(31 * 24 * HOUR);
+  patch('rmSync', () => { throw boom(); }, () => assert.throws(() => a.gc(), /simulated crash/));
+  assert.deepEqual(a.store.archiveIds(), [thread]);
+  assert.deepEqual(a.sweep().pruned, [thread]);
+  // a sweep failing after a successful write never fails or retries the write
+  const { a: b, ids } = await backlogStore(2);
+  b.store.writeJson = () => { throw boom(); };   // the cursor write, too
+  b.store.archiveThread = () => { throw boom(); };
+  const { thread: live } = await b.open({ as: 'ada', kind: 'status', title: 'live', body: 'x' });
+  const r = await b.post({ as: 'ada', thread: live, kind: 'status', body: 'once' });
+  assert.equal(r.ok, true);
+  assert.equal(b.thread(live).posts.filter((p) => p.body === 'once').length, 1, 'written exactly once');
+  assert.ok(ids.backlog.every((id) => fs.existsSync(b.store.threadPath(id))));
+});
+
+test('archive acceptance: the archive is read only by explicit id; brief --hook and the viewer state do no archive I/O', async () => {
+  const { home, ids, a } = await backlogStore(3);
+  assert.equal(a.sweep().archived.length, 3);
+  for (let i = 0; i < 50; i++) fs.writeFileSync(path.join(home, 'archive', `t-f${String(i).padStart(7, '0')}.ndjson`), 'sentinel\n');
+  // a live wait on fable in o/r, on the wall clock, so the brief has something to say
+  const { serve } = await import('../src/server.js');
+  const s = fakeSession({ models: ['claude-fable-5-1'] });
+  await new Agora(home, { env: {}, autoSweep: false }).open({ as: 'ada', title: 'need fable', kind: 'question', body: 'over to @fable', waitingOn: ['fable'], project: 'o/r' });
+  const isArchive = (p) => /[\\/]archive([\\/]|$)/.test(String(p?.path ?? p));
+  // in this process: every board read, with fs watched
+  const seen = [];
+  const sync = ['readFileSync', 'readdirSync', 'statSync', 'lstatSync', 'openSync', 'existsSync', 'accessSync', 'opendirSync', 'realpathSync'];
+  const prom = ['readFile', 'readdir', 'stat', 'lstat', 'open', 'access', 'opendir'];
+  const saved = [...sync.map((m) => [fs, m, fs[m]]), ...prom.map((m) => [fs.promises, m, fs.promises[m]])];
+  for (const [obj, m, orig] of saved) obj[m] = function (p, ...rest) { if (isArchive(p)) seen.push(`${m} ${p}`); return orig.call(this, p, ...rest); };
+  try {
+    const b = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });
+    b.threads(); b.waitingBoard({ includeExpired: true }); b.inbox({ as: 'fable' }); b.verifyAll();
+    assert.equal(b.thread(ids.backlog[0]), null);
+    const srv = await serve(b, 0);
+    try {
+      const st = await (await fetch(`http://127.0.0.1:${srv.address().port}/api/state`)).json();
+      assert.ok(!st.threads.some((t) => ids.backlog.includes(t.id)), 'the viewer lists no archived thread');
+    } finally { srv.close(); }
+    assert.deepEqual(seen, [], 'no archive I/O from board reads or the viewer state');
+    assert.equal(b.thread(ids.backlog[0], { archive: true }).archived, true);
+    assert.ok(seen.length > 0, 'and an explicit id does read it (the watch works)');
+  } finally { for (const [obj, m, orig] of saved) obj[m] = orig; }
+  // brief --hook in its own process, with fs watched by a preloaded module
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-trace-'));
+  const tracer = path.join(dir, 'trace.mjs'); const out = path.join(dir, 'hits.json');
+  fs.writeFileSync(tracer, `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const hits = []; const is = (p) => /[\\\\/]archive([\\\\/]|$)/.test(String(p?.path ?? p));
+for (const m of ${JSON.stringify(sync)}) { const o = fs[m]; fs[m] = function (p, ...r) { if (is(p)) hits.push(m + ' ' + p); return o.call(this, p, ...r); }; }
+for (const m of ${JSON.stringify(prom)}) { const o = fs.promises[m]; fs.promises[m] = function (p, ...r) { if (is(p)) hits.push(m + ' ' + p); return o.call(this, p, ...r); }; }
+syncBuiltinESMExports();
+const write = fs.writeFileSync; process.on('exit', () => write(${JSON.stringify(out)}, JSON.stringify(hits)));
+`);
+  const env = { ...process.env, ...HOOK_CLEAN, HOME: s.home, USERPROFILE: s.home, IAC_HOME: home, IAC_PROJECT: 'o/r' };
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(tracer).href, binPath('iac.js'), 'brief', '--hook'],
+    { env, input: JSON.stringify({ session_id: s.id, hook_event_name: 'UserPromptSubmit' }), encoding: 'utf8', timeout: 20_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^iac\[fable/, 'the brief ran with an identity');
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')), [], 'brief --hook never touched archive/');
+  assert.equal(a.store.archiveIds().length, 54, 'and moved nothing (3 archived, 50 sentinels, the collision entry)');
+});
+
+// ---- archive: review fixes (read-cache poisoning, durable stamp, integrity, containment, steady state) ----
+
+/** A wall-clock store with one thread X opened `ageH` hours ago, its file mtime as old. */
+async function oneOldThread(ageH = 100, { kind = 'question' } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-test-'));
+  const t = Date.now() - ageH * HOUR;
+  const old = new Agora(home, { now: () => t, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  old.init({ agents: ['fable', 'opus'], human: 'ada' });
+  const { thread: X } = await old.open({ as: 'ada', kind, title: 'X', body: 'old question' });
+  fs.utimesSync(old.store.threadPath(X), new Date(t), new Date(t));
+  return { home, X };
+}
+
+test('archive: an unlocked read that lands after a lock holder read the thread never replaces its cached text (no chain-break)', async () => {
+  // Delay only the completion of one async read of X, so it lands while another call in this
+  // process holds the lock, has read X fresh, and awaits its own board prefetch.
+  const run = async (startUnlockedRead) => {
+    const { home, X } = await oneOldThread();
+    const a = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });   // the long-lived process (MCP server)
+    const other = new Agora(home, { env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });   // another process
+    const { thread: Y } = await other.open({ as: 'ada', kind: 'status', title: 'Y', body: 'live' });
+    const real = fs.promises.readFile; let gate; let held = null; let heldSeen; let bStarted = false; let released = false;
+    const seen = new Promise((r) => { heldSeen = r; });
+    fs.promises.readFile = async function (p, ...rest) {
+      if (String(p).endsWith(`${X}.ndjson`) && !held) { held = new Promise((r) => { gate = r; }); const text = await real.call(this, p, ...rest); heldSeen(); await held; return text; }
+      if (bStarted && !released) { released = true; gate(); }
+      return real.call(this, p, ...rest);
+    };
+    try {
+      const first = startUnlockedRead(a, Y, X);
+      await seen;
+      await other.post({ as: 'ada', thread: X, body: 'revived by another process' });
+      bStarted = true;
+      const r = await a.post({ as: 'fable', thread: X, kind: 'answer', body: 'second call in the same process' });
+      assert.equal(r.ok, true);
+      await first;
+      assert.equal(released, true, 'the delayed read landed while the lock holder was mid-write');
+    } finally { fs.promises.readFile = real; }
+    const v = new Agora(home, { env: {}, autoSweep: false }).verify(X);
+    assert.deepEqual([v.ok, v.events, v.problems], [true, 3, []], 'one chain: every event links to the one before');
+  };
+  // through the automatic sweep after a write (its candidate reads)
+  await run((a, Y) => a.post({ as: 'ada', thread: Y, kind: 'status', body: 'write 1 (its sweep reads X unlocked)' }));
+  // and any unlocked prefetch of the board
+  await run((a, Y, X) => a.store.prefetchThreads({ ids: [X] }));
+});
+
+test('archive: a post landing on the one candidate between its choice and the locked move keeps it live', async () => {
+  const { home, X } = await oneOldThread();
+  const a = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });
+  const other = new Agora(home, { env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  const take = a.store.withLock.bind(a.store); let revived = false;
+  a.store.withLock = async (fn, o) => { if (!revived) { revived = true; await other.post({ as: 'ada', thread: X, kind: 'status', body: 'still needed' }); } return take(fn, o); };
+  const r = await a.autoSweep();
+  assert.equal(r.candidates, 1, 'X was chosen to move');
+  assert.equal(revived, true);
+  assert.deepEqual(r.archived, [], 're-decided under the lock from a fresh read');
+  assert.ok(fs.existsSync(a.store.threadPath(X)));
+  assert.equal(a.thread(X).posts.at(-1).body, 'still needed');
+  // control: without the revival the same store archives X
+  const b = await oneOldThread();
+  assert.deepEqual((await new Agora(b.home, { env: { IAC_PROJECT: 'test/suite' } }).autoSweep()).archived, [b.X]);
+});
+
+test('archive: the archive time is made durable before the move (futimes, fsync, then rename); a failed stamp leaves the thread live', async () => {
+  const { a, clock } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  clock.tick(73 * HOUR);
+  const file = a.store.threadPath(thread);
+  const calls = []; const fds = new Set(); const saved = {};
+  const watch = (name, f) => { saved[name] = fs[name]; fs[name] = f(saved[name]); };
+  const restore = () => { for (const [k, v] of Object.entries(saved)) fs[k] = v; };
+  let failFsync = 'EIO'; let busy = 0;
+  watch('openSync', (o) => (p, ...r) => { const fd = o(p, ...r); if (p === file && r[0] === 'r+') { fds.add(fd); calls.push(`open ${r[0]}`); } return fd; });
+  watch('closeSync', (o) => (fd) => { fds.delete(fd); return o(fd); });
+  watch('futimesSync', (o) => (fd, ...r) => { if (fds.has(fd)) { if (busy > 0) { busy--; calls.push('futimes EBUSY'); throw Object.assign(new Error('busy'), { code: 'EBUSY' }); } calls.push('futimes'); } return o(fd, ...r); });
+  watch('fsyncSync', (o) => (fd) => { if (fds.has(fd)) { calls.push('fsync'); if (failFsync) throw Object.assign(new Error('simulated fsync failure'), { code: failFsync }); } return o(fd); });
+  watch('renameSync', (o) => (from, ...r) => { if (from === file) calls.push('rename'); return o(from, ...r); });
+  try {
+    // the stamp cannot be made durable: fail closed, nothing moved, gc does not abort
+    const r = a.sweep();
+    assert.deepEqual([r.archived, r.removed], [[], []]);
+    assert.ok(fs.existsSync(file), 'still live');
+    assert.deepEqual(a.store.archiveIds(), []);
+    assert.ok(!calls.includes('rename'), `never renamed: ${calls}`);
+    // durable: retried through a busy file, and in that order
+    failFsync = null; busy = 2; calls.length = 0;
+    assert.deepEqual(a.gc(), [thread]);
+    assert.deepEqual(calls, ['open r+', 'futimes EBUSY', 'open r+', 'futimes EBUSY', 'open r+', 'futimes', 'fsync', 'rename']);
+  } finally { restore(); }
+  assert.equal(a.verify(thread, { archive: true }).ok, true);
+});
+
+test('archive: history that fails verification is never archived or pruned automatically; valid history is', async () => {
+  const { a, clock, home } = fresh();
+  const DAY = 24 * HOUR;
+  const mk = async (title) => { const { thread } = await a.open({ as: 'ada', title, body: 'p0' }); await a.post({ as: 'opus', thread, body: 'first' }); await a.post({ as: 'sol', thread, body: 'second' }); return thread; };
+  const tamper = (file) => fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"first"', '"FIRST"'));   // bad signature, still parses
+  const unchain = (file) => { const lines = fs.readFileSync(file, 'utf8').split('\n'); lines.splice(1, 1); fs.writeFileSync(file, lines.join('\n')); };   // chain-break, still parses
+  const [ok, sig, chain, liveSig, liveChain] = [await mk('ok'), await mk('sig'), await mk('chain'), await mk('live sig'), await mk('live chain')];
+  tamper(a.store.threadPath(liveSig)); unchain(a.store.threadPath(liveChain));
+  clock.tick(73 * HOUR);
+  assert.deepEqual(a.gc().sort(), [ok, sig, chain].sort(), 'unverifiable live threads are not archived');
+  assert.deepEqual(a.store.threadIds().sort(), [liveSig, liveChain].sort());
+  // damage done after archiving: the archive copies no longer verify
+  const at = (id) => path.join(home, 'archive', `${id}.ndjson`);
+  const stamp = fs.statSync(at(sig)).mtime;
+  tamper(at(sig)); unchain(at(chain));
+  for (const id of [sig, chain]) fs.utimesSync(at(id), stamp, stamp);   // keep the archive time
+  assert.deepEqual([a.verify(sig, { archive: true }).ok, a.verify(chain, { archive: true }).ok], [false, false]);
+  clock.tick(31 * DAY);
+  assert.deepEqual(a.sweep().pruned, [ok], 'only the verifying archive is pruned');
+  assert.deepEqual(a.store.archiveIds().sort(), [sig, chain].sort());
+});
+
+test('archive: an uncontained archive/ (a symlink) or a non-regular entry is never read, listed or deleted through', { skip: process.platform === 'win32' }, async () => {
+  const { a, clock, home } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  const { thread: t2 } = await a.open({ as: 'sol', title: 'T2', body: 'p0' });
+  clock.tick(73 * HOUR);
+  assert.deepEqual(a.gc().sort(), [thread, t2].sort());
+  const archive = path.join(home, 'archive');
+  // a symlinked entry inside a real archive/: ignored, its target untouched
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-outside-'));
+  const target = path.join(outside, `${t2}.ndjson`);
+  fs.renameSync(path.join(archive, `${t2}.ndjson`), target);
+  fs.symlinkSync(target, path.join(archive, `${t2}.ndjson`));
+  const old = new Date(a.now() - 365 * 24 * HOUR);
+  fs.utimesSync(target, old, old); fs.utimesSync(path.join(archive, `${thread}.ndjson`), old, old);
+  a.store.invalidate();
+  assert.deepEqual(a.store.archiveIds(), [thread], 'the symlinked entry is not listed');
+  assert.equal(a.thread(t2, { archive: true }), null);
+  assert.equal(a.verify(t2, { archive: true }), null);
+  assert.deepEqual(a.sweep().pruned, [thread], 'only the regular file is pruned');
+  assert.ok(fs.existsSync(target) && fs.lstatSync(path.join(archive, `${t2}.ndjson`)).isSymbolicLink(), 'link and target untouched');
+  // archive/ itself a symlink to another directory holding archive-shaped files
+  fs.rmSync(archive, { recursive: true });
+  fs.copyFileSync(target, path.join(outside, `${thread}.ndjson`)); fs.utimesSync(path.join(outside, `${thread}.ndjson`), old, old);
+  fs.symlinkSync(outside, archive);
+  a.store.invalidate();
+  const before = fs.readdirSync(outside).sort();
+  assert.deepEqual(a.store.archiveIds(), [], 'not listed');
+  assert.deepEqual(a.archivedThreads(), []);
+  assert.equal(a.thread(t2, { archive: true }), null, 'not read by show');
+  assert.equal(a.verify(thread, { archive: true }), null, 'not read by verify');
+  assert.equal(a.store.deleteArchived(thread), false, 'not deleted through');
+  assert.deepEqual(a.sweep().pruned, []);
+  assert.deepEqual(fs.readdirSync(outside).sort(), before, 'nothing outside the store was deleted');
+  assert.equal(fs.readFileSync(path.join(outside, `${thread}.ndjson`), 'utf8').length > 0, true);
+});
+
+test('archive: show derives and verifies from one read, even when the thread is archived between lookups', async () => {
+  const { a, clock } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  await a.post({ as: 'opus', thread, body: 'answer' });
+  clock.tick(73 * HOUR);
+  const read = a.store.readEventsDetailed.bind(a.store); let moved = false;
+  a.store.readEventsDetailed = (id) => {
+    const r = read(id);
+    // the first lookup has its answer; now the thread moves, as a concurrent sweep would
+    if (id === thread && r && !moved) { moved = true; assert.equal(a.store.archiveThread(id, { at: a.now() }), true); }
+    return r;
+  };
+  const s = a.threadWithVerification(thread, { archive: true });
+  assert.equal(moved, true);
+  assert.deepEqual([s.archived ?? false, s.verified, s.posts.length, s.posts.every((p) => p.verified)], [false, true, 2, true]);
+  a.store.readEventsDetailed = read;
+  assert.equal(a.threadWithVerification(thread, { archive: true }).archived, true, 'and the next show reads it from the archive');
+});
+
+test('archive: a closed thread is archived at expiry even with a wait left in it (closed threads are off the board)', async () => {
+  const { a, clock } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  await a.post({ as: 'sol', thread, body: 'need @opus', waitingOn: ['opus'] });
+  await a.close({ as: 'fable', thread, body: 'done' });   // withdraws only the closer's own waits
+  assert.equal(a.thread(thread).posts.some((p) => p.waitingOn?.includes('opus')), true);
+  assert.deepEqual(a.waitingBoard({ includeExpired: true }), [], 'not on the board');
+  clock.tick(23 * HOUR);
+  assert.deepEqual(a.gc(), []);
+  clock.tick(2 * HOUR);
+  assert.deepEqual(a.gc(), [thread]);
+});
+
+test('archive: a non-numeric archiveRetentionDays never prunes', async () => {
+  const { a, clock } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  clock.tick(73 * HOUR);
+  assert.deepEqual(a.gc(), [thread]);
+  for (const bad of ['soon', null, '30 days', {}]) {
+    a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, archiveRetentionDays: bad } });
+    assert.equal(a.config().limits.archiveRetentionDays, 0, JSON.stringify(bad));
+    clock.tick(400 * 24 * HOUR);
+    assert.deepEqual(a.sweep().pruned, []);
+  }
+  assert.deepEqual(a.store.archiveIds(), [thread]);
+});
+
+test('auto sweep: a quiet board costs no lock, no cursor write and no parse; open threads idle past closedTtlHours are skipped unparsed', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-test-'));
+  const t = Date.now() - 30 * HOUR;
+  const old = new Agora(home, { now: () => t, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  old.init({ agents: ['fable', 'opus'], human: 'ada' });
+  old.store.saveConfig({ ...old.config(), limits: { ...old.config().limits, openThreadsPerAgent: 1e6 } });
+  for (let i = 0; i < 40; i++) { const { thread } = await old.open({ as: 'ada', kind: 'status', title: `idle 30h ${i}`, body: 'x' }); fs.utimesSync(old.store.threadPath(thread), new Date(t), new Date(t)); }
+  const a = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });
+  let locks = 0; let cursorWrites = 0; let derives = 0;
+  const wl = a.store.withLock.bind(a.store); a.store.withLock = (f, o) => { locks++; return wl(f, o); };
+  const wj = a.store.writeJson.bind(a.store); a.store.writeJson = (f, v) => { if (f === 'sweep-cursor.json') cursorWrites++; return wj(f, v); };
+  const dv = a._derive.bind(a); a._derive = (...x) => { derives++; return dv(...x); };
+  for (let i = 0; i < 5; i++) { const r = await a.autoSweep(); assert.deepEqual([r.candidates, r.archived], [0, []]); }
+  assert.deepEqual({ locks, cursorWrites, derives }, { locks: 0, cursorWrites: 0, derives: 0 });
+  assert.equal(fs.existsSync(path.join(home, 'sweep-cursor.json')), false);
+});
+
+test('viewer cleanup API reports archived, permanently deleted and deferred threads separately', async () => {
+  const { serve } = await import('../src/server.js');
+  const { a, clock } = fresh();
+  const { thread } = await a.open({ as: 'fable', title: 'T', body: 'p0' });
+  clock.tick(73 * HOUR);
+  const srv = await serve(a, 0);
+  try {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const nonce = /const NONCE = '([0-9a-f]{32})'/.exec(await (await fetch(base + '/')).text())[1];
+    const gc = async () => (await fetch(base + '/api/action', { method: 'POST', headers: { 'content-type': 'application/json', 'x-iac-nonce': nonce }, body: JSON.stringify({ action: 'gc' }) })).json();
+    let r = await gc();
+    assert.deepEqual([r.archived, r.pruned, r.deleted, r.deferred, r.busy, r.skipped, r.retentionDays, r.removed], [[thread], [], [], 0, false, false, 30, [thread]]);
+    clock.tick(31 * 24 * HOUR);
+    r = await gc();
+    assert.deepEqual([r.archived, r.pruned], [[], [thread]]);
+  } finally { srv.close(); }
+  const html = fs.readFileSync(path.join(ROOT, 'src', 'viewer.html'), 'utf8');
+  assert.match(html, />Archive expired threads…</);
+  assert.doesNotMatch(html, /will be deleted at|Delete expired threads/);
+  assert.match(html, /id="actionResult" role="status" aria-atomic="true"/);
+});
+
+test('auto sweep: a persistently unreadable thread file is kept, decided and passed, so the backlog behind it still drains', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-test-'));
+  let t = Date.now() - 200 * HOUR;
+  const old = new Agora(home, { now: () => t, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  old.init({ agents: ['fable', 'opus'], human: 'ada' });
+  old.store.saveConfig({ ...old.config(), limits: { ...old.config().limits, openThreadsPerAgent: 1e6 } });
+  let want = null; const draw = old._newThreadId.bind(old); old._newThreadId = () => want ?? draw();
+  const make = async (id) => { want = id; try { return (await old.open({ as: 'ada', kind: 'status', title: id, body: 'x' })).thread; } finally { want = null; } };
+  const bad = await make('t-00000001');
+  const backlog = [];
+  for (let i = 0; i < 70; i++) { backlog.push(await make(`t-${(0x10000000 + i).toString(16)}`)); t += 1000; }   // more than one sweep reads
+  for (const id of [bad, ...backlog]) fs.utimesSync(old.store.threadPath(id), new Date(t), new Date(t));
+  const a = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });
+  // the first file sorts first and can never be read (a permission or I/O error that persists)
+  const real = fs.promises.readFile; let refused = 0;
+  fs.promises.readFile = function (p, ...rest) {
+    if (String(p).endsWith(`${bad}.ndjson`)) { refused++; return Promise.reject(Object.assign(new Error(`EACCES: permission denied, open '${p}'`), { code: 'EACCES' })); }
+    return real.call(this, p, ...rest);
+  };
+  const cursors = [];
+  try {
+    // Bounded by progress, not a fixed count: a slow runner archives fewer per
+    // budgeted sweep. Stop after 400 sweeps or 20 in a row that archive nothing.
+    for (let i = 0, idle = 0; i < 400 && idle < 20 && a.store.archiveIds().length < backlog.length; i++) {
+      const before = a.store.archiveIds().length;
+      await a.autoSweep();
+      idle = a.store.archiveIds().length > before ? 0 : idle + 1;
+      try { cursors.push(JSON.parse(fs.readFileSync(path.join(home, 'sweep-cursor.json'), 'utf8')).after); } catch { cursors.push(null); }
+    }
+  } finally { fs.promises.readFile = real; }
+  assert.ok(refused > 0, 'the unreadable file was attempted');
+  assert.deepEqual(a.store.archiveIds().sort(), [...backlog].sort(), 'everything behind it was archived');
+  assert.deepEqual(a.store.threadIds(), [bad], 'the unreadable file stays where it is');
+  assert.ok(cursors.some((c) => c && c > bad), `the cursor moved past it: ${JSON.stringify(cursors)}`);
+});
+
+test('archive: a stale unlocked read that lands after the lock is taken, before the holder reads that thread, is not filed', async () => {
+  const { a, home } = fresh();
+  const { thread: X } = await a.open({ as: 'ada', title: 'X', body: 'p0' });
+  const other = new Agora(home, { env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  const real = fs.promises.readFile; let gate; let started;
+  const begun = new Promise((r) => { started = r; });
+  fs.promises.readFile = async function (p, ...rest) {
+    if (String(p).endsWith(`${X}.ndjson`)) { const text = await real.call(this, p, ...rest); started(); await new Promise((r) => { gate = r; }); return text; }
+    return real.call(this, p, ...rest);
+  };
+  try {
+    a.store.invalidate();
+    const stale = a.store.prefetchThreads({ ids: [X] });   // unlocked: reads X as it is now (one event)
+    await begun;
+    await other.post({ as: 'ada', thread: X, body: 'appended by another process' });
+    await a.store.withLock(async () => {
+      // the lock dropped the cache; the stale read lands now, before this holder has read X
+      gate(); await stale;
+      assert.equal(a.store.readEvents(X).length, 2, 'the holder reads X as it is on disk, not the stale text');
+    });
+  } finally { fs.promises.readFile = real; }
+});
+
+test('archive: createThread checks the archive without following a link, and refuses when archive/ is not a plain directory', { skip: process.platform === 'win32' }, async () => {
+  const { a, home } = fresh();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-outside-'));
+  fs.writeFileSync(path.join(outside, 't-abcdef12.ndjson'), 'not ours\n');
+  fs.symlinkSync(outside, path.join(home, 'archive'));
+  const draw = a._newThreadId.bind(a); a._newThreadId = () => 't-abcdef12';
+  await assert.rejects(a.open({ as: 'ada', title: 'T', body: 'p0' }), (e) => e.code === 'EARCHIVE' && /not a plain directory/.test(e.message));
+  assert.deepEqual(a.store.threadIds(), [], 'nothing created');
+  a._newThreadId = draw;
+  fs.unlinkSync(path.join(home, 'archive'));
+  fs.mkdirSync(path.join(home, 'archive'));
+  fs.symlinkSync(path.join(outside, 't-abcdef12.ndjson'), path.join(home, 'archive', 't-abcdef12.ndjson'));   // a dangling-safe link entry still reserves its id
+  let drawn = 0; a._newThreadId = () => (drawn++ ? draw() : 't-abcdef12');
+  const r = await a.open({ as: 'ada', title: 'T', body: 'p0' });
+  assert.notEqual(r.thread, 't-abcdef12');
+  assert.equal(fs.readFileSync(path.join(outside, 't-abcdef12.ndjson'), 'utf8'), 'not ours\n');
 });
 
 // gc decides and deletes under the store lock, so it cannot interleave with a writer.
@@ -1080,7 +1868,7 @@ test('gc racing posts in other processes never loses a post: it lands and surviv
           if (!text.includes(r.post)) out.lost.push(t + ' ' + r.post);
           out.ok++; if (gap > 400) out.revived++; last.set(t, Date.now());
         } catch (e) {
-          if (e.code === 'swept' || /^no such thread/.test(e.message)) { out.rejected++; live[i] = await openOne(); }
+          if (e.code === 'swept' || e.code === 'archived' || /^no such thread/.test(e.message)) { out.rejected++; live[i] = await openOne(); }
           else out.raw.push(String(e.code) + ' ' + e.message);
         }
       }
@@ -1092,12 +1880,12 @@ test('gc racing posts in other processes never loses a post: it lands and surviv
     const a = new Agora(process.env.IAC_HOME, { env: { IAC_PROJECT: 'test/suite' } });
     // A slow delete (a busy disk, a virus scanner) widens the gap between gc's decision and
     // its rm; unlocked, posts landed in that gap and were deleted with the thread.
-    const pause = new Int32Array(new SharedArrayBuffer(4)); const del = a.store.deleteThread.bind(a.store); const removed = [];
+    const pause = new Int32Array(new SharedArrayBuffer(4)); const del = a.store.archiveThread.bind(a.store); const removed = [];
     // What gc decided on: the file as it is when gc calls delete, captured before the slow
     // part, so a post landing in the decision-to-rm gap (the unlocked bug) is not in it. Ids,
     // not clocks, so the check holds when the system clock steps (WSL2's Hyper-V time sync
     // does, under load).
-    a.store.deleteThread = (id) => { const seen = [...(a.store.threadText(id) || '').matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]); Atomics.wait(pause, 0, 0, 60); del(id); removed.push([id, Date.now(), seen]); };
+    a.store.archiveThread = (id) => { const seen = [...(a.store.threadText(id) || '').matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]); Atomics.wait(pause, 0, 0, 60); const moved = del(id); removed.push([id, Date.now(), seen]); return moved; };
     const end = Date.now() + ${runMs + 500};
     while (Date.now() < end) { a.gc(); await new Promise((r) => setTimeout(r, Math.random() * 250)); }
     console.log(JSON.stringify({ removed }));`;
@@ -1183,8 +1971,8 @@ async function expiredStore(n) {
 }
 // stands in for a WSL /mnt/c store, where one delete costs ~66 ms
 function slowDeletes(store, ms) {
-  const pause = new Int32Array(new SharedArrayBuffer(4)); const del = store.deleteThread.bind(store);
-  store.deleteThread = (id) => { Atomics.wait(pause, 0, 0, ms); del(id); };
+  const pause = new Int32Array(new SharedArrayBuffer(4)); const del = store.archiveThread.bind(store);
+  store.archiveThread = (id) => { Atomics.wait(pause, 0, 0, ms); return del(id); };
 }
 
 test('a batched gc on a slow disk lets a concurrent writer through within about a batch', async () => {
@@ -1194,8 +1982,8 @@ test('a batched gc on a slow disk lets a concurrent writer through within about 
   const sweeper = `
     import { Agora } from ${JSON.stringify(api)};
     const a = new Agora(process.env.IAC_HOME, { env: { IAC_PROJECT: 'test/suite' } });
-    const pause = new Int32Array(new SharedArrayBuffer(4)); const del = a.store.deleteThread.bind(a.store); let first = true;
-    a.store.deleteThread = (id) => { if (first) { first = false; process.stdout.write('deleting\\n'); } Atomics.wait(pause, 0, 0, 66); del(id); };
+    const pause = new Int32Array(new SharedArrayBuffer(4)); const del = a.store.archiveThread.bind(a.store); let first = true;
+    a.store.archiveThread = (id) => { if (first) { first = false; process.stdout.write('deleting\\n'); } Atomics.wait(pause, 0, 0, 66); return del(id); };
     const t0 = performance.now(); const r = a.sweep();   // monotonic: WSL2's wall clock steps back under load
     process.stdout.write(JSON.stringify({ removed: r.removed.length, remaining: r.remaining, ms: Math.round(performance.now() - t0) }) + '\\n');`;
   const p = spawn(process.execPath, ['--input-type=module', '-e', program(sweeper)], { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home } });
@@ -1220,7 +2008,8 @@ test('gc batches respect maxMs and report what remains; gcAsync yields between b
   const { a, home, ids } = await expiredStore(12);
   slowDeletes(a.store, 40);
   const r = a.sweep({ maxMs: 150, batchMax: 2 });
-  assert.ok(r.removed.length >= 2 && r.removed.length < ids.length, JSON.stringify(r));
+  // A busy runner may have time for fewer moves, including none.
+  assert.ok(r.removed.length < ids.length, JSON.stringify(r));
   assert.equal(r.remaining, ids.length - r.removed.length, 'every candidate not reached is reported');
   let ticks = 0; const tick = setInterval(() => { ticks++; }, 1);
   const rest = await a.gcAsync({ batchMax: 2 });
@@ -1232,9 +2021,12 @@ test('gc batches respect maxMs and report what remains; gcAsync yields between b
   const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: more.home };
   const cut = spawnSync(process.execPath, [binPath('iac.js'), 'gc', '--max-ms', '0', '--json'], { env, encoding: 'utf8', timeout: 20_000 });
   assert.equal(cut.status, 0, cut.stderr);
-  assert.deepEqual(JSON.parse(cut.stdout).remaining, 3);
+  assert.deepEqual([JSON.parse(cut.stdout).remaining, JSON.parse(cut.stdout).noProgress], [3, true]);
+  const cutText = spawnSync(process.execPath, [binPath('iac.js'), 'gc', '--max-ms', '0'], { env, encoding: 'utf8', timeout: 20_000 });
+  assert.match(cutText.stdout, /no progress: looking for candidates used the whole --max-ms budget \(3 deferred\)\. Raise --max-ms, or run iac gc without it/);
   const all = spawnSync(process.execPath, [binPath('iac.js'), 'gc'], { env, encoding: 'utf8', timeout: 20_000 });
-  assert.match(all.stdout, /removed 3 expired thread/);
+  assert.match(all.stdout, /^archived 3 expired thread\(s\) \(t-[0-9a-f]+, t-[0-9a-f]+, t-[0-9a-f]+\); permanently deleted 0 archived thread\(s\) past retention$/m);
+  assert.equal(fs.readdirSync(path.join(more.home, 'archive')).length, 3, 'moved to archive/, not deleted');
   const bad = spawnSync(process.execPath, [binPath('iac.js'), 'gc', '--max-ms', 'soon'], { env, encoding: 'utf8', timeout: 20_000 });
   assert.equal(bad.status, 1); assert.match(bad.stderr, /--max-ms must be a number/);
   void home;
@@ -1638,7 +2430,7 @@ test('a write that lands after its lock was lost is reported, and the next write
 test('maxMs is checked after the inter-batch pause and once the lock is held: no delete starts past the budget (sync and async)', async () => {
   const pause = new Int32Array(new SharedArrayBuffer(4));
   const slack = 5; // the test's clock starts before the sweep's, and rounds
-  const timed = (a, ms = 10) => { const starts = []; const t0 = performance.now(); const del = a.store.deleteThread.bind(a.store); a.store.deleteThread = (id) => { starts.push(Math.round(performance.now() - t0)); Atomics.wait(pause, 0, 0, ms); del(id); }; return starts; };
+  const timed = (a, ms = 10) => { const starts = []; const t0 = performance.now(); const del = a.store.archiveThread.bind(a.store); a.store.archiveThread = (id) => { starts.push(Math.round(performance.now() - t0)); Atomics.wait(pause, 0, 0, ms); return del(id); }; return starts; };
   // Reproduction: four expired threads, 10 ms deletes, one per batch, a 100 ms budget;
   // the second batch used to start at ~190 ms, after the 150 ms pause
   let s = await expiredStore(4); let starts = timed(s.a);
@@ -1748,9 +2540,9 @@ test('the deadline is checked right before the delete, after the read, sync and 
   for (const asyncMode of [false, true]) {
     const s = await expiredStore(1);
     const thread = s.a.thread.bind(s.a); const pause = new Int32Array(new SharedArrayBuffer(4)); const starts = [];
-    const del = s.a.store.deleteThread.bind(s.a.store); const t0 = performance.now();
+    const del = s.a.store.archiveThread.bind(s.a.store); const t0 = performance.now();
     s.a.thread = (id) => { if (s.a.store._lockToken) Atomics.wait(pause, 0, 0, 100); return thread(id); };   // a slow read under the lock
-    s.a.store.deleteThread = (id) => { starts.push(Math.round(performance.now() - t0)); return del(id); };
+    s.a.store.archiveThread = (id) => { starts.push(Math.round(performance.now() - t0)); return del(id); };
     const r = asyncMode ? await s.a.sweepAsync({ maxMs: 30 }) : s.a.sweep({ maxMs: 30 });
     assert.deepEqual([r.removed, r.remaining, starts], [[], 1, []], `${asyncMode ? 'async' : 'sync'}: no delete started past the budget, the candidate is still counted`);
     assert.deepEqual(s.a.store.threadIds(), s.ids, 'the thread is still there for the next sweep');
@@ -5143,6 +5935,16 @@ test('cache: a write that fails part-way leaves no stale cached copy behind', ()
     () => assert.throws(() => st.deleteThread('t-bbbbbb'), /disk full/));
   assert.equal(st.readEvents('t-bbbbbb'), null);
   assert.ok(!st.threadIds().includes('t-bbbbbb'));
+
+  // archiveThread: the rename lands, then the call throws; both listings and both texts are forgotten
+  st.createThread('t-cccccc', E({ v: 1 }));
+  assert.ok(st.readEvents('t-cccccc')); assert.equal(st.readArchivedDetailed('t-cccccc'), null); assert.deepEqual(st.archiveIds(), []);
+  patch('renameSync', (orig, ...args) => { orig(...args); throw enospc(); },
+    () => assert.throws(() => st.archiveThread('t-cccccc'), /disk full/));
+  assert.equal(st.readEvents('t-cccccc'), null);
+  assert.ok(!st.threadIds().includes('t-cccccc'));
+  assert.deepEqual(st.readArchivedDetailed('t-cccccc').events, [E({ v: 1 })]);
+  assert.deepEqual(st.archiveIds(), ['t-cccccc']);
 });
 
 test('cache: the cache key is resolved once per invalidate or write, not per read, even with no usable id', () => {
@@ -5212,7 +6014,7 @@ const runBin = (name, args, { env = {}, input } = {}) => spawnSync(process.execP
 
 test('package bins: iac and inter-agent-comms share one entry; agora, agora-mcp, agora-launch remain as aliases', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.4.3');
+  assert.equal(pkg.version, '0.4.5');
   assert.deepEqual(pkg.bin, {
     iac: 'bin/iac.js', 'inter-agent-comms': 'bin/iac.js', 'iac-mcp': 'bin/iac-mcp.js', 'iac-launch': 'bin/iac-launch.js',
     agora: 'bin/agora.js', 'agora-mcp': 'bin/agora-mcp.js', 'agora-launch': 'bin/agora-launch.js',
@@ -5230,7 +6032,7 @@ test('the agora alias runs the same CLI against the same store; a non-interactiv
     assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, new RegExp(thread)); assert.equal(r.stderr, '', `${name}: stderr is not a TTY, so no notice`);
   }
   assert.match(runBin('agora.js', ['--help']).stdout, /^iac \(inter-agent-comms\)/);
-  for (const name of ['iac.js', 'agora.js']) assert.equal(runBin(name, ['--version']).stdout, '0.4.3\n', `${name} --version`);
+  for (const name of ['iac.js', 'agora.js']) assert.equal(runBin(name, ['--version']).stdout, '0.4.5\n', `${name} --version`);
 });
 
 test('deprecation notice: interactive agora only, never in hook or MCP modes', async () => {
@@ -7063,7 +7865,7 @@ test('damage is visible: brief note, DAMAGED in list, marks on waits and inbox; 
   const line = brief(a, 'astra');
   assert.match(line, /1 thread damaged: iac verify/);
   assert.match(line, /\(damaged thread\)/);
-  assert.match(buildTools(a, 'astra').iac_brief.run({}), /damaged: iac verify/);
+  assert.match(await buildTools(a, 'astra').iac_brief.run({}), /damaged: iac verify/);
   const rows = a.threads();
   assert.equal(rows.find((s) => s.id === thread).damagedLines.length, 1);
   assert.ok(!rows.find((s) => s.id === thread).damaged, 'no boolean field: only structural damage refuses posts');

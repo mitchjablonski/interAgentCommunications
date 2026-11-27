@@ -38,7 +38,11 @@ export function elsewhereParts(me, elsewhere, instance) {
  * Scoped to `project` when given: waits in this project in full, waits elsewhere as a count,
  * new posts from this project only. Without `project`, everything.
  */
-export function brief(agora, me, { project, instance } = {}) {
+export function brief(agora, me, opts = {}) {
+  // one view of the board: each thread derived once, however many passes below read it
+  return agora.snapshot(() => briefLine(agora, me, opts));
+}
+function briefLine(agora, me, { project, instance } = {}) {
   const allWaiting = agora.waitingBoard({ on: me });
   // a wait already claimed by a different instance of my family is not mine
   const mine = allWaiting.filter((w) => !w.claimedBy || !instance || w.claimedBy === instance);
@@ -70,7 +74,7 @@ const selfDeclared = (p, humans) => p.idSource === 'self' && !humans?.has(p.auth
 
 /** Compact thread: header + one line per post. */
 export function compact(s, chars = 160, { humans } = {}) {
-  const head = `${s.id} [${s.status}] ${s.title} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
+  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${s.title} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
     (s.lockReason ? ` · LOCKED: ${s.lockReason}` : '') + (s.idle ? ` · idle since ${s.idleSince}; any post revives it` : '') + (s.cooldown?.active ? ` · FROZEN: ${s.cooldown.authors.join('&')}` : '') + (s.issueUrl ? ` · ${s.issueUrl}` : '') +
     (isDamaged(s) ? ` · DAMAGED${s.damagedLines?.some((d) => d.line) ? `: unreadable line ${s.damagedLines.filter((d) => d.line).map((d) => d.line).join(',')}` : ''}` : '');
   const posts = s.posts.map((p) => `${p.id} ${p.author}${p.instance && p.instance !== `${p.author}@${s.project}` ? `[${p.instance}]` : ''} ${p.kind}${p.re ? ` re ${p.re}` : ''}${p.waitingOn?.length ? ` ⏳${p.waitingOn.join(',')}` : ''}${selfDeclared(p, humans) ? ' self-id' : (humans?.has(p.author) ? ' human' : '')}${p.verified === false ? ' UNVERIFIED' : ''} (${p.body.length}c): ${one(p.body, chars)}`);

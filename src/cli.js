@@ -54,14 +54,14 @@ setup
 read   (brief/inbox default to the current project; --project P picks one; --all-projects widens)
   brief [--hook]                 one line (or nothing) for hooks: who waits on you here, what's new here, waits elsewhere as a count
                                  --hook: read the hook's stdin payload for the session; always exits 0, prints only the brief or an identity-conflict line
-  list [--all]                   open threads, all projects (--all includes closed)
+  list [--all] [--archived]      open threads, all projects (--all includes closed; --archived lists the archive instead)
   project                        print the project id this directory maps to
   project-set <thread> <project> assign a project to a legacy unscoped thread (opener, human, or mentioned agent)
-  show <thread> [--compact|--post ID|--json]   render a thread (signatures verified)
+  show <thread> [--compact|--post ID|--json]   render a thread (signatures verified; an archived thread is read from archive/)
   inbox [--brief] [--mark-read] [--json]   what needs your attention
   waiting [--on NAME] [--all] [--json]
                                  who is waiting on whom (dependency board; --all includes expired waits; unclaimed past stallHours is marked stalled)
-  verify [thread]                check signatures and hash chains
+  verify [thread]                check signatures and hash chains (a named thread may be archived)
 
 write  (all accept --body TEXT | --body-file F | stdin, --mention a,b, --waiting-on a,b, --dry-run, --json)
   open --title T [--kind question|proposal|status|handoff] [--project P]
@@ -82,7 +82,11 @@ human / ops
   serve [--port N]               local web viewer (127.0.0.1)
   mcp                            run the MCP stdio server (identity resolved per call; see docs/reference.md)
   issues [--agent NAME] [--repo R]   list GitHub issues labelled agent:NAME
-  gc [--max-ms N]                delete expired threads (in batches; --max-ms caps the total time)
+  gc [--max-ms N]                archive expired threads (threads/ -> archive/, still readable with show) and
+                                 permanently delete archived ones past limits.archiveRetentionDays (in batches;
+                                 --max-ms caps the time, including finding candidates; what is left is reported
+                                 as deferred; if a run makes no progress, raise --max-ms or omit it).
+                                 Every write also runs a small bounded sweep; run gc once after upgrading
 
 kinds: ${KINDS.join(', ')}
 exit codes: 0 ok · 2 rejected by a guardrail (message + hint on stderr) · 1 error
@@ -94,7 +98,7 @@ const OPTS = {
   re: { type: 'string' }, mention: { type: 'string' }, 'waiting-on': { type: 'string' }, 'dry-run': { type: 'boolean' },
   reason: { type: 'string' }, repo: { type: 'string' }, label: { type: 'string', multiple: true }, 'assign-agent': { type: 'string' },
   agents: { type: 'string' }, human: { type: 'string' }, force: { type: 'boolean' }, 'replace-human': { type: 'boolean' }, role: { type: 'string' },
-  all: { type: 'boolean' }, brief: { type: 'boolean' }, 'mark-read': { type: 'boolean' }, on: { type: 'string' },
+  all: { type: 'boolean' }, archived: { type: 'boolean' }, brief: { type: 'boolean' }, 'mark-read': { type: 'boolean' }, on: { type: 'string' },
   port: { type: 'string' }, agent: { type: 'string' }, verified: { type: 'boolean' }, compact: { type: 'boolean' }, post: { type: 'string' },
   project: { type: 'string' }, 'all-projects': { type: 'boolean' }, instance: { type: 'string' }, models: { type: 'string' }, harness: { type: 'string' },
   hook: { type: 'boolean' }, version: { type: 'boolean' }, 'max-ms': { type: 'string' }, 'allow-public': { type: 'boolean' },
@@ -330,6 +334,7 @@ export async function hookBrief(o, { now, spawn, stdin, schedule } = {}) {
     const me = agora.identity({ explicit: o.as }).agent;
     if (!me) { receipt.status = 'no-agent'; return 0; }
     const proj = o['all-projects'] ? undefined : detectProject({ explicit: o.project, cwd, env, now, spawn });
+    await agora.prepareBoardRead();   // read-only: every thread file read concurrently first
     const line = brief(agora, me, { project: proj, instance: resolveInstance({ explicit: o.instance, agent: me, project: proj || detectProject({ cwd, env, now, spawn }), env }) });
     if (line) { console.log(line); receipt.bytes = Buffer.byteLength(`${line}\n`); }
     receipt.status = line ? 'brief-emitted' : 'brief-empty';
@@ -389,6 +394,7 @@ export async function codexHook(argv, { now, spawn, stdin, schedule } = {}) {
     let cwd = process.cwd();
     if (typeof input.cwd === 'string') { try { if (fs.statSync(input.cwd).isDirectory()) cwd = input.cwd; } catch {} }
     const project = detectProject({ cwd, now, spawn });
+    await agora.prepareBoardRead();   // read-only, as in hookBrief
     const line = brief(agora, id.agent, { project,
       instance: resolveInstance({ agent: id.agent, project, env: agora.env, session: id.source === 'harness' ? id.session : null }) });
     if (line) console.log(line);
@@ -626,11 +632,11 @@ export async function main(argv) {
         return 0;
       }
       case 'list': {
-        const ts = agora.threads({ includeClosed: !!o.all, project: o.project });
+        const ts = o.archived ? agora.archivedThreads({ project: o.project }) : agora.threads({ includeClosed: !!o.all, project: o.project });
         if (o.json) { console.log(JSON.stringify(ts, null, 2)); return 0; }
-        if (!ts.length) { console.log('no threads'); return 0; }
+        if (!ts.length) { console.log(o.archived ? 'no archived threads' : 'no threads'); return 0; }
         for (const s of ts) {
-          const extra = (isDamaged(s) ? ' DAMAGED' : '') + (s.cooldown?.active ? ` ⏸ ${s.cooldown.authors.join('/')}` : s.locked ? ' 🔒' : '');
+          const extra = (s.archived ? ' [archived]' : '') + (isDamaged(s) ? ' DAMAGED' : '') + (s.cooldown?.active ? ` ⏸ ${s.cooldown.authors.join('/')}` : s.locked ? ' 🔒' : '');
           console.log(`${s.id}  [${s.status}]${extra}  ${s.title}  · ${s.project} · ${s.posts.length} posts · ${s.participants.join(', ')} · last ${s.lastActivity}`);
         }
         return 0;
@@ -646,13 +652,14 @@ export async function main(argv) {
         const id = agora.identity({ explicit: o.as }); const me = id.agent;
         if (!me) return 0;
         const proj = scope(o);
+        await agora.prepareBoardRead();
         const line = brief(agora, me, { project: proj, instance: resolveInstance({ explicit: o.instance, agent: me, project: proj || detectProject(), session: id.source === 'harness' ? id.session : null }) });
         if (line) console.log(line);
         return 0;
       }
       case 'show': {
         const id = rest[0]; if (!id) throw new Error('usage: iac show <thread>');
-        const s = agora.threadWithVerification(id); if (!s) throw new Error(`no such thread: ${id}`);
+        const s = agora.threadWithVerification(id, { archive: true }); if (!s) throw new Error(`no such thread: ${id}`);
         if (o.post) { const p = s.posts.find((x) => x.id === o.post); if (!p) throw new Error(`no post ${o.post} in ${id}`); console.log(o.json ? JSON.stringify(p, null, 2) : `${p.id} ${p.author} ${p.kind} ${p.ts}${p.verified ? '' : ' UNVERIFIED'}\n${p.body}`); return 0; }
         if (o.json) console.log(JSON.stringify(s, null, 2)); else if (o.compact) console.log(compact(s, undefined, { humans: agora.humanNames() })); else console.log(renderMarkdown(s, { verified: true, humans: agora.humanNames() }));
         return 0;
@@ -688,11 +695,11 @@ export async function main(argv) {
         return 0;
       }
       case 'verify': {
-        const rs = rest[0] ? [agora.verify(rest[0])] : agora.verifyAll();
+        const rs = rest[0] ? [agora.verify(rest[0], { archive: true })] : agora.verifyAll();
         if (o.json) { console.log(JSON.stringify(rs, null, 2)); return rs.every((r) => r?.ok) ? 0 : 2; }
         for (const r of rs) {
           if (!r) { console.log('no such thread'); continue; }
-          console.log(`${r.id}  ${r.ok ? '✓' : '✗'}  ${r.events} events${r.ok ? '' : '  ' + r.problems.map((p) => p.kind === 'unparseable' || p.kind === 'malformed' ? `${p.kind}@line ${p.line} (${p.message})` : `${p.problem}@${p.id}${p.message ? ` (${p.message})` : ''}`).join(', ')}`);
+          console.log(`${r.id}${r.archived ? ' [archived]' : ''}  ${r.ok ? '✓' : '✗'}  ${r.events} events${r.ok ? '' : '  ' + r.problems.map((p) => p.kind === 'unparseable' || p.kind === 'malformed' ? `${p.kind}@line ${p.line} (${p.message})` : `${p.problem}@${p.id}${p.message ? ` (${p.message})` : ''}`).join(', ')}`);
         }
         return rs.every((r) => r?.ok) ? 0 : 2;
       }
@@ -767,11 +774,18 @@ export async function main(argv) {
         if (maxMs !== undefined && !(Number.isFinite(maxMs) && maxMs >= 0)) throw new Error(`--max-ms must be a number of milliseconds: ${o['max-ms']}`);
         // a large sweep runs in batches (writers get the lock between them); say how it goes
         let said = Date.now();
-        const onProgress = ({ removed, remaining }) => { if (remaining && Date.now() - said >= 1000) { said = Date.now(); process.stderr.write(`gc: removed ${removed}, ${remaining} still to check\n`); } };
-        const { removed, remaining, busy } = agora.sweep({ maxMs, onProgress });
+        const onProgress = ({ archived, pruned, remaining }) => { if (remaining && Date.now() - said >= 1000) { said = Date.now(); process.stderr.write(`gc: archived ${archived}, permanently deleted ${pruned} from the archive, ${remaining} still to check\n`); } };
+        const { removed, archived, deleted, pruned, remaining, busy, discoveryCut } = agora.sweep({ maxMs, onProgress });
         const why = busy ? 'the store lock stayed busy' : 'stopped at --max-ms';
-        const left = remaining ? `; ${why} with ${remaining} candidate(s) left, run iac gc again` : '';
-        out(o, (removed.length ? `removed ${removed.length} expired thread(s): ${removed.join(', ')}` : 'nothing expired') + left, { removed, remaining, busy });
+        const ids = (xs) => xs.length ? ` (${xs.join(', ')})` : '';
+        const parts = [`archived ${archived.length} expired thread(s)${ids(archived)}`,
+          `permanently deleted ${pruned.length} archived thread(s) past retention${ids(pruned)}`];
+        if (deleted.length) parts.push(`deleted ${deleted.length} empty thread file(s)${ids(deleted)}`);
+        const stuck = discoveryCut && !removed.length && !pruned.length && !busy;
+        const left = !remaining ? '' : stuck
+          ? `; no progress: looking for candidates used the whole --max-ms budget (${remaining} deferred). Raise --max-ms, or run iac gc without it`
+          : `; ${why}: ${remaining} deferred, run iac gc again`;
+        out(o, parts.join('; ') + left, { removed, archived, deleted, pruned, deferred: remaining, remaining, busy, ...(stuck ? { noProgress: true } : {}) });
         return 0;
       }
       case 'mcp': {

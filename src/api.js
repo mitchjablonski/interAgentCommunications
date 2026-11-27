@@ -543,14 +543,41 @@ export const GC_BATCH_GAP_MS = 150;
 export const GC_BUSY_RETRIES = Infinity;
 /** gc leaves an empty thread file alone until it is this old: it may be an open mid-create. */
 export const EMPTY_THREAD_GRACE_MS = 5 * 60_000;
+/** The whole budget of the sweep that follows a successful write (stat, parse, lock, archive). */
+export const AUTO_SWEEP_MS = 150;
+/** Stats in flight at once during that sweep's prefilter (concurrent stats overlap on drvfs). */
+const AUTO_SWEEP_STAT_CONCURRENCY = 16;
+/**
+ * Threads that sweep queues for a move per write, at most. On drvfs one move costs 30-60 ms,
+ * so a 150 ms budget moves two or three; on a local disk all of these fit.
+ */
+const AUTO_SWEEP_CANDIDATES = 8;
+/** Thread files that sweep reads per write to find them (an open thread idle past closedTtlHours is read, then skipped). */
+const AUTO_SWEEP_READ_MAX = 64;
+/** Archived files that sweep looks at per write for the prune stage (gc looks at all of them). */
+const AUTO_SWEEP_ARCHIVE_SAMPLE = 16;
+/** A thread file this small cannot hold an open event; the prefilter checks it for the empty-file rule. */
+const EMPTY_PREFILTER_BYTES = 64;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+/**
+ * The longest look-back of a guard that counts posts across threads (familyGlobalPerHour, and
+ * the per-thread hourly rate): a thread with activity this recent is never archived, so a
+ * custom TTL shorter than it cannot take posts out of the count and relax the guard.
+ */
+const RATE_WINDOW_MS = HOUR_MS;
+/** Where the automatic sweep remembers how far through threads/ it got (see autoSweep). */
+const SWEEP_CURSOR_FILE = 'sweep-cursor.json';
 
 export class Agora {
-  constructor(home, { now, env = process.env } = {}) {
+  constructor(home, { now, env = process.env, autoSweep = true } = {}) {
     this.store = new Store(home);
     this._now = now || (() => Date.now());
     this.env = env;
+    this._autoSweepOn = autoSweep;   // embedders and tests may turn off the bounded sweep after writes
+    this._snap = null;   // the view of a snapshot() in progress
   }
-  now() { return this._now(); }
+  now() { return this._snap ? this._snap.now : this._now(); }
   ts() { return new Date(this.now()).toISOString(); }
 
   // ---- setup -------------------------------------------------------------
@@ -865,9 +892,42 @@ export class Agora {
 
   // ---- reading -----------------------------------------------------------
 
-  thread(id) {
-    const read = this.store.readEventsDetailed(id); // unparseable lines are skipped, not fatal
-    if (!read) return null;
+  /**
+   * One thread's derived state from threads/, or null. With `archive`, a thread that is not
+   * in threads/ is looked up in archive/ and comes back with `archived: true` (show, verify:
+   * history stays readable after the sweep). Board-wide reads never pass it.
+   */
+  thread(id, { archive = false } = {}) {
+    const memo = !archive && this._snap ? this._snap.states : null;
+    if (memo?.has(id)) return memo.get(id);
+    const sel = this._select(id, archive);
+    const s = sel ? this._derive(id, sel.read, { archived: sel.archived }) : null;
+    memo?.set(id, s);
+    return s;
+  }
+  /**
+   * One read of thread `id`: from threads/, else (with `archive`) from archive/. Unparseable
+   * lines are skipped, not fatal. null when neither has it. Callers that both derive and
+   * verify use one selection, so a move between two lookups cannot split them.
+   */
+  _select(id, archive = false) {
+    const live = this.store.readEventsDetailed(id);
+    if (live) return { read: live, archived: false };
+    if (!archive) return null;
+    const old = this.store.readArchivedDetailed(id);
+    return old ? { read: old, archived: true } : null;
+  }
+  /** Archived threads, newest activity first (iac list --archived). Reads archive/ only. */
+  archivedThreads({ project } = {}) {
+    const out = [];
+    for (const id of this.store.archiveIds()) {
+      let read; try { read = this.store.readArchivedDetailed(id); } catch { continue; }
+      const s = read && this._derive(id, read, { archived: true });
+      if (s && (!project || s.project === project)) out.push(s);
+    }
+    return out.sort((a, b) => (Date.parse(b.lastActivity) || 0) - (Date.parse(a.lastActivity) || 0));
+  }
+  _derive(id, read, { archived = false } = {}) {
     let s;
     try { s = deriveState(id, read.events, this.config(), this.registry(), this.now()); } catch (e) {
       // never drop a thread silently: list it, marked damaged, with nothing derived
@@ -882,6 +942,8 @@ export class Agora {
     if (s.damage === 'empty' && lineDamage.length) { s.damage = 'missing-open'; s.title = '(damaged: no readable events)'; }
     // structural damage counts in the brief's damaged-thread tally too
     if (s.status === 'damaged') this.store.markDamaged(id);
+    // an archived thread expired and takes no activity: it is history, never idle or on a board
+    if (archived) { s.archived = true; return s; }
     // Idle is derived last, and never for a thread with any damage (torn lines included): a
     // damaged thread must stay visible. It needs the wait board, which is only consulted once
     // the cheap timestamp test passes.
@@ -899,10 +961,11 @@ export class Agora {
   }
 
   /** Verify signatures + hash chain for one thread. */
-  verify(id) {
-    const read = this.store.readEventsDetailed(id);
-    if (!read) return null;
-    return this._verifyRead(id, read);
+  verify(id, { archive = false } = {}) {
+    const sel = this._select(id, archive);
+    if (!sel) return null;
+    const v = this._verifyRead(id, sel.read);
+    return sel.archived ? { ...v, archived: true } : v;
   }
 
   _verifyRead(id, read) {
@@ -929,10 +992,12 @@ export class Agora {
   verifyAll() { return this.store.threadIds().map((id) => this.verify(id)); }
 
   /** Per-post verification flags for rendering. */
-  threadWithVerification(id) {
-    const s = this.thread(id);
-    if (!s) return null;
-    const v = this.verify(id);
+  threadWithVerification(id, { archive = false } = {}) {
+    // derived and verified from one selected read (live or archived), never two lookups
+    const sel = this._select(id, archive);
+    if (!sel) return null;
+    const v = this._verifyRead(id, sel.read);
+    const s = this._derive(id, structuredClone(sel.read), { archived: sel.archived });
     const bad = new Set(v.problems.map((p) => p.id));
     s.posts = s.posts.map((p) => ({ ...p, verified: !bad.has(p.id) }));
     s.waitClears = (s.waitClears || []).map((c) => ({ ...c, verified: !bad.has(c.id) }));
@@ -1011,7 +1076,7 @@ export class Agora {
    * raw ENOENT and never a recreated file.
    */
   _finalize(id, event, author, { partial = false } = {}) {
-    const swept = () => Object.assign(new Rejected('swept', partial
+    const swept = () => this.store.isArchived(id) ? Object.assign(this._archivedRejection(id), { partial }) : Object.assign(new Rejected('swept', partial
       ? `thread ${id} expired and was swept part-way through this action; the thread and the events this action had already written are gone`
       : `thread ${id} expired and was swept; nothing was written`, 'open a new thread and reference this one if it still matters.'), { partial });
     // unparseable lines are skipped, so `prev` is the hash of the last VALID event: a new event
@@ -1024,13 +1089,22 @@ export class Agora {
     return event;
   }
 
+  /** A write to a thread that is not in threads/: Rejected 'archived' when the sweep archived it, else a plain no-such-thread error. */
+  _missing(id) {
+    return this.store.isArchived(id) ? this._archivedRejection(id) : new Error(`no such thread: ${id}`);
+  }
+  _archivedRejection(id) {
+    return new Rejected('archived', `thread ${id} expired and is archived; it takes no posts, acks, closes or other changes`,
+      `open a new thread and reference this one if it still matters; iac show ${id} still reads it.`);
+  }
+
   async open({ as: author, title, kind = 'proposal', body, mentions, waitingOn = [], project, instance, dryRun = false }) {
     // The project comes from git/env, not the store, so it is found before the lock is held.
     const proj = detectProject({ explicit: project, env: this.env, write: true });
     // Everything a guard or authorisation reads from the store (config, registry, identity,
     // board state) is read inside the lock, after it has dropped this process's read cache:
     // a value captured before it could predate another process's write.
-    return this.store.withLock(async () => {
+    return this._write(async () => {
       const cfg = this.config(); const reg = this.registry(); const role = reg[author]?.role || 'agent';
       const identity = this._assertNotImpersonating(author);
       this._assertNoInstanceOverride(instance, 'opening a thread');
@@ -1062,6 +1136,40 @@ export class Agora {
     });
   }
 
+  /**
+   * Run one store write under the lock, then, once it has succeeded and released the lock,
+   * the bounded automatic sweep. A dry run wrote nothing and sweeps nothing.
+   */
+  async _write(fn) {
+    const r = await this.store.withLock(fn);
+    if (r && !r.dryRun) await this.autoSweep();
+    return r;
+  }
+
+  /**
+   * Read paths that derive the whole board (brief): fill this process's read cache with every
+   * thread file's text first, up to 16 reads at a time, instead of one synchronous read after
+   * another. The entries are exactly what the synchronous reads would return (prefetchThreads:
+   * raw disk text, same keys), filed only if no lock was taken meanwhile (READS_GEN), and
+   * dropped when this process next takes the store lock, so a writer's guards never read them.
+   * Read-only: it writes nothing anywhere. Best effort: on any failure the synchronous reads
+   * that follow read from disk as before.
+   */
+  async prepareBoardRead() {
+    try { await this.store.prefetchThreads(); } catch { /* the sync reads go to disk */ }
+  }
+
+  /**
+   * Run `fn` (a whole-board read such as brief) against one consistent view: one clock reading
+   * for every derivation, and each live thread derived once however many board passes ask
+   * for it. Nothing in it may write; nested calls share the outer view.
+   */
+  snapshot(fn) {
+    if (this._snap) return fn();
+    this._snap = { now: this._now(), states: new Map() };
+    try { return fn(); } finally { this._snap = null; }
+  }
+
   /** A new thread id: 4 random bytes. Tests replace this to force a collision. */
   _newThreadId() { return newId('t', 4); }
 
@@ -1072,12 +1180,12 @@ export class Agora {
    */
   async post({ as: author, thread, kind = 'answer', body, re, mentions, waitingOn = [], instance, dryRun = false, issueUrl, bypass = false }, { closeWith } = {}) {
     // config, registry, mentions and identity are read inside the lock (see open)
-    return this.store.withLock(async () => {
+    return this._write(async () => {
       const cfg = this.config(); const reg = this.registry(); const role = reg[author]?.role || 'agent';
       const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
       const wo = waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg));
       const state = this.thread(thread);
-      if (!state) throw new Error(`no such thread: ${thread}`);
+      if (!state) throw this._missing(thread);
       // only structural damage (no open event) refuses posts; damaged lines never do
       if (state.status === 'damaged') throw new Rejected('damaged', `thread ${thread} has no open event (${state.damage}); it takes no posts`,
         state.damage === 'empty' ? 'open a new thread; iac gc sweeps this empty file once it is a few minutes old.' : 'open a new thread; iac verify shows the problem.');
@@ -1124,14 +1232,14 @@ export class Agora {
   /** Close = resolution post + close event. Opener or human only. Bypasses rate limits (ending is always allowed). */
   async close({ as: author, thread, body }) {
     const state = this.thread(thread);
-    if (!state) throw new Error(`no such thread: ${thread}`);
+    if (!state) throw this._missing(thread);
     return this.post({ as: author, thread, kind: 'resolution', body: body || `Closed by ${author}.`, bypass: true });
   }
 
   /** Withdraw one outstanding wait without deleting its signed origin post. */
   async clearWait({ as: author, thread, post, on, reason = 'No longer waiting.', instance }) {
     // identity and registry are read inside the lock (see open)
-    return this.store.withLock(async () => {
+    return this._write(async () => {
       const identity = this._assertNotImpersonating(author);
       const idSource = identity.source || 'self';
       const reg = this.registry();
@@ -1147,7 +1255,7 @@ export class Agora {
       const harnessId = this._assertNoInstanceOverride(instance, 'clearing a wait',
         "the running task's own identity is authoritative: a wait may only be cleared by the task that raised it, or by the human.");
       const state = this.thread(thread);
-      if (!state) throw new Error(`no such thread: ${thread}`);
+      if (!state) throw this._missing(thread);
       if (state.closed) throw new Rejected('closed', 'thread is closed');
       const currentInst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
       const fallbackIdentity = !instance && !harnessId;
@@ -1190,13 +1298,13 @@ export class Agora {
   /** Assign a project to a legacy (unscoped) thread. Opener, human, or an agent mentioned in it. Human may re-tag. */
   async setProject({ as: author, thread, project }) {
     // identity and registry are read inside the lock (see open)
-    return this.store.withLock(async () => {
+    return this._write(async () => {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
       if (!PROJECT_RE.test(project || '')) throw new Rejected('bad-project', `project id '${project}' is invalid`, 'use owner/repo, local:<name>, or global');
       const state = this.thread(thread);
-      if (!state) throw new Error(`no such thread: ${thread}`);
+      if (!state) throw this._missing(thread);
       if (state.closed) throw new Rejected('closed', 'thread is closed');
       const role = reg[author].role;
       const mentioned = state.posts.some((p) => p.mentions?.includes(author) || p.waitingOn?.includes(author));
@@ -1232,7 +1340,7 @@ export class Agora {
         if (problem || !verifyEvent(event, reg[author].publicKey)) throw new Rejected('repair-refused', `repair audit fails verification: ${problem || 'bad-signature'}`, 'check the human key and clock. Nothing was written.');
         return event;
       });
-      if (!result) throw new Error(`no such thread: ${thread}`);
+      if (!result) throw this._missing(thread);
       return result;
     });
   }
@@ -1249,12 +1357,12 @@ export class Agora {
 
   async _control(type, author, thread, reason, allowed) {
     // identity and registry are read inside the lock (see open)
-    return this.store.withLock(async () => {
+    return this._write(async () => {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
       const state = this.thread(thread);
-      if (!state) throw new Error(`no such thread: ${thread}`);
+      if (!state) throw this._missing(thread);
       if (state.closed) throw new Rejected('closed', 'thread is closed');
       const role = reg[author].role;
       const may = (allowed.includes('human') && role === 'human') || (allowed.includes('opener') && state.opener === author);
@@ -1272,7 +1380,7 @@ export class Agora {
     this.store.invalidate();   // it files an issue before post() takes the lock: decide on the board as it is now
     this._assertNotImpersonating(author);
     const state = this.thread(thread);
-    if (!state) throw new Error(`no such thread: ${thread}`);
+    if (!state) throw this._missing(thread);
     if (state.closed) throw new Rejected('closed', 'thread is closed');
     const r = repo || this.config().repo;
     if (!r) throw new Error('no repo: pass --repo owner/name or set "repo" in config.json');
@@ -1423,7 +1531,8 @@ export class Agora {
         if (on && target !== on) continue;
         if ((s.waitClears || []).some((c) => silences(c, p.id, target))) {
           // verify() reads the file directly (not thread()), which idle derivation calls through here
-          verified ??= new Set(this.verify(s.id).problems.map((q) => q.id));
+          // (gone since it was read: count no clear as verified, so the wait stays listed)
+          verified ??= new Set((this.verify(s.id, { archive: !!s.archived })?.problems ?? s.waitClears).map((q) => q.id));
           if (s.waitClears.some((c) => silences(c, p.id, target) && !verified.has(c.id))) continue;
         }
         const { later, claimedBy, answer } = waitResolution(s, p, target);
@@ -1436,25 +1545,28 @@ export class Agora {
   // ---- housekeeping ------------------------------------------------------
 
   /**
-   * Delete expired threads, and empty thread files left by a crashed open once they are
-   * stale. Every decision is made under the store lock from a read taken inside it, so a
-   * post that revives a thread, or an open still writing its file, cannot interleave between
-   * the decision and the delete: writers hold the same lock.
+   * Two stages. Archive: move expired threads from threads/ to archive/, and delete empty
+   * thread files left by a crashed open once they are stale. Prune: delete archived threads
+   * that expired more than limits.archiveRetentionDays ago (0: never). Every decision is made
+   * under the store lock from a read taken inside it, so a post that revives a thread, or an
+   * open still writing its file, cannot interleave between the decision and the move: writers
+   * hold the same lock.
    *
    * The sweep runs in batches: the lock is held for at most GC_BATCH_MS or GC_BATCH_MAX
-   * deletes, then released and taken again, so a writer waits at most one batch even when a
-   * delete is slow (about 66 ms a file on a WSL /mnt/c store), with a pause between batches
+   * moves or deletes, then released and taken again, so a writer waits at most one batch even
+   * when one is slow (about 66 ms a file on a WSL /mnt/c store), with a pause between batches
    * so writers already waiting get in rather than lose the race to the next batch. Candidates are listed without
-   * the lock; each is re-read under it just before its delete.
+   * the lock; each is re-read under it just before it is moved.
    *
    * Options: `waitMs` bounds each wait for the lock; when it is busy the sweep stops there
    * (skipped if nothing was done yet), so a caller on a latency-sensitive path never stalls
    * behind a writer. Without it each wait is a writer's (10 s), retried while the holder is
    * busy (GC_BUSY_RETRIES, unlimited) within maxMs; it never throws for a busy lock. `maxMs` is a
-   * total budget: once it has elapsed no batch and no further delete starts. It is checked
+   * total budget: once it has elapsed no batch and no further move starts. It is checked
    * again after the pause between batches and once the lock is held, since either wait can
-   * use it up. `onProgress` gets { removed, remaining } after
-   * each batch. Returns { removed, remaining, busy, skipped }, `remaining` counting
+   * use it up. `onProgress` gets { removed, archived, pruned, remaining } after each batch.
+   * Returns { removed, archived, deleted, pruned, remaining, busy, skipped }: `removed` is
+   * every id taken out of threads/ (archived, or deleted as empty), `remaining` counts
    * candidates not yet looked at.
    */
   sweep(opts = {}) {
@@ -1472,39 +1584,118 @@ export class Agora {
     for (let step = run.next(); ; step = run.next()) {
       if (step.done) return step.value;
       if (step.value.pause) { await new Promise((r) => setTimeout(r, step.value.pause)); continue; }
-      try { step.value.result = { removed: await this.store.withLock(() => this._batch(step.value), { timeoutMs: opts.waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
+      try { step.value.result = { done: await this.store.withLock(() => this._batch(step.value), { timeoutMs: opts.waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
         if (e.code === 'ELOCKBUSY') step.value.result = { busy: true }; else throw e;
       }
     }
   }
 
-  /** The removed ids, or null when the lock was busy before anything was swept (see sweep). */
+  /** The ids taken out of threads/, or null when the lock was busy before anything was swept (see sweep). */
   gc(opts = {}) { const r = this.sweep(opts); return r.skipped ? null : r.removed; }
   async gcAsync(opts = {}) { const r = await this.sweepAsync(opts); return r.skipped ? null : r.removed; }
 
   _lockedBatch(job, { waitMs }) {
-    try { return { removed: this.store.withLockSync(() => this._batch(job), { timeoutMs: waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
+    try { return { done: this.store.withLockSync(() => this._batch(job), { timeoutMs: waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
       if (e.code === 'ELOCKBUSY') return { busy: true };
       throw e;
     }
   }
 
-  /** The sweep's plan, shared by sweep and sweepAsync: yields one batch job at a time; the driver runs it under the lock. */
+  /** archiveRetentionDays in ms; 0 (keep archived threads forever) unless it is a finite positive number. */
+  _retentionMs(limits = this.config().limits) {
+    const d = Number(limits.archiveRetentionDays);
+    return Number.isFinite(d) && d > 0 ? d * DAY_MS : 0;
+  }
+
+  /**
+   * Is archived thread `id` past retention at `now`? Counted from its archive time, which
+   * archiveThread records as the file's mtime. An archived file with any damage, or whose
+   * signatures or hash chain do not verify, is evidence and is never pruned automatically.
+   * False when retention is off, the file is gone, or archive/ is not contained.
+   */
+  _prunable(id, now, retentionMs = this._retentionMs()) {
+    if (!(retentionMs > 0)) return false;
+    const st = this.store.archivedStat(id);
+    if (!st || !(now - st.mtimeMs > retentionMs)) return false;
+    const read = this.store.readArchivedDetailed(id);
+    if (!read) return false;
+    // history that does not verify (a bad signature, a broken chain) is evidence too
+    return !damaged(this._derive(id, read, { archived: true })) && this._verifyRead(id, read).ok;
+  }
+
+  /**
+   * Does thread `s` hold a post a rate guard still counts at `now`: one by an agent (the human
+   * is exempt from rate limits) within RATE_WINDOW_MS? Undated or unparseable stamps count, to
+   * be safe.
+   */
+  _countsTowardRate(s, now) {
+    const reg = this.registry();
+    return s.posts.some((p) => reg[p.author]?.role !== 'human' && !(now - Date.parse(p.ts) >= RATE_WINDOW_MS));
+  }
+
+  /** Does derived state `s` say the thread has expired at `now`? */
+  _expired(s, now) { return !!(s?.expiresAt && Date.parse(s.expiresAt) < now); }
+
+  /**
+   * Why derived thread `s` must stay in threads/ at `now`, or null when it may be archived.
+   * `evidence` is Store.evidenceIds of the threads/ listing. Only an expired thread moves, and
+   * never one that is still active work or recovery evidence:
+   * - 'damaged': unparseable lines, no readable open, or a history that does not replay;
+   * - 'evidence': a repair quarantine (`<id>.damaged`) or candidate sits beside it;
+   * - 'rate-window': activity within RATE_WINDOW_MS (a TTL configured shorter than the
+   *   family-rate look-back would otherwise relax that guard);
+   * - 'wait': not closed, and a wait in it is still on the active board (waitingBoard rules:
+   *   an acked or claimed wait never expires, however old the thread);
+   * - 'unverified': a signature or the hash chain does not verify (checked last, from `read`,
+   *   the read `s` was derived from, else the cached live read).
+   */
+  _holdReason(s, now, evidence, read) {
+    if (!this._expired(s, now)) return 'live';
+    if (damaged(s)) return 'damaged';
+    if (evidence?.has(s.id)) return 'evidence';
+    if (this._countsTowardRate(s, now)) return 'rate-window';
+    if (!s.closed && this._waitBoard([s]).length) return 'wait';
+    const r = read ?? this.store.readEventsDetailed(s.id);
+    if (!r || !this._verifyRead(s.id, r).ok) return 'unverified';
+    return null;
+  }
+
+  /**
+   * The sweep's plan, shared by sweep and sweepAsync: yields one batch job at a time; the
+   * driver runs it under the lock. Every thread and every archived thread is looked at (the
+   * automatic sweep chooses its own candidates and calls _batch directly).
+   */
   * _sweeper({ waitMs, maxMs, onProgress, batchMax = GC_BATCH_MAX, batchMs = GC_BATCH_MS, busyRetries = GC_BUSY_RETRIES } = {}) {
     const start = performance.now();   // monotonic: a wall clock that steps back (WSL2 under load) must not stretch the budget
+    const deadline = maxMs != null ? start + maxMs : Infinity;
     this.store.invalidate();
     const now = this.now();
+    // Discovery is part of the budget too: what is not looked at by the deadline counts as remaining.
+    let undiscovered = 0;
     // Candidates are derived one thread at a time. The tolerant reader parses whitespace-only
     // files (CRLF, spaces) to zero events, so they derive as damage 'empty'; any read that
     // still throws must not abort the sweep: that id stays a candidate, and the locked batch
     // decides from a fresh raw read whether it is a stale empty file.
     const queue = [];
-    for (const id of this.store.threadIds()) {
-      let s; try { s = this.thread(id); } catch { queue.push(id); continue; }
-      if (s && ((s.expiresAt && Date.parse(s.expiresAt) < now) || s.damage === 'empty')) queue.push(id);
+    const ids = this.store.threadIds(); const evidence = Store.evidenceIds(this.store.threadNames());
+    for (let i = 0; i < ids.length; i++) {
+      if (performance.now() >= deadline) { undiscovered += ids.length - i; break; }
+      const id = ids[i];
+      let s; try { s = this.thread(id); } catch { queue.push({ id }); continue; }
+      if (s && (s.damage === 'empty' || !this._holdReason(s, now, evidence))) queue.push({ id });
     }
-    const removed = []; let busy = false; let tries = 0; let first = true;
-    const deadline = maxMs != null ? start + maxMs : Infinity;
+    // The prune stage: archived threads past retention. The archive is cold (only gc, show
+    // and verify read it), so gc looks at all of it.
+    const retention = this._retentionMs();
+    if (retention > 0) {
+      const old = this.store.archiveIds();
+      for (let i = 0; i < old.length; i++) {
+        if (performance.now() >= deadline) { undiscovered += old.length - i; break; }
+        let due; try { due = this._prunable(old[i], now, retention); } catch { due = false; }
+        if (due) queue.push({ id: old[i], prune: true });
+      }
+    }
+    const archived = []; const deleted = []; const pruned = []; let busy = false; let tries = 0; let first = true;
     while (queue.length) {
       if (performance.now() >= deadline) { busy = tries > 0; break; }
       // the pause between batches is part of the budget: a writer that got in during it may
@@ -1522,48 +1713,225 @@ export class Agora {
         continue;
       }
       tries = 0;
-      removed.push(...job.result.removed);
-      onProgress?.({ removed: removed.length, remaining: queue.length });
+      const d = job.result.done;
+      archived.push(...d.archived); deleted.push(...d.deleted); pruned.push(...d.pruned);
+      onProgress?.({ removed: archived.length + deleted.length, archived: archived.length, pruned: pruned.length, remaining: queue.length });
     }
-    return { removed, remaining: queue.length, busy, skipped: busy && !removed.length };
+    const removed = [...archived, ...deleted];
+    return { removed, archived, deleted, pruned, remaining: queue.length + undiscovered, busy, skipped: busy && !removed.length && !pruned.length,
+      // maxMs ran out while still looking: a run that moved nothing this way makes no progress at that budget
+      discoveryCut: undiscovered > 0 };
   }
 
   /**
    * One batch. Call only with the store lock held (taking it dropped the read cache). The
    * wait for the lock may have outlived the sweep's deadline: then nothing starts here.
+   * Queue items are { id } (archive stage) or { id, prune: true }. Returns { archived, deleted, pruned } ids.
    */
   _batch(job) {
-    const t0 = performance.now(); const out = []; const until = Math.min(t0 + job.batchMs, job.deadline ?? Infinity);
-    while (job.queue.length && out.length < job.batchMax && performance.now() < until) {
-      const id = job.queue.shift();
-      // An empty thread file has no activity to expire from. Sweep it only once a fresh raw
-      // read (uncached) still finds nothing but whitespace, CRLF and spaces included, and its
-      // mtime (wall clock, like the file system's) is EMPTY_THREAD_GRACE_MS old. An open
-      // creates and writes its file under this lock, so the grace only covers a writer from
-      // before gc took the lock.
+    const t0 = performance.now(); const until = Math.min(t0 + job.batchMs, job.deadline ?? Infinity);
+    const out = { archived: [], deleted: [], pruned: [] }; let n = 0;
+    // With `fit` (the automatic sweep), a move starts only if the last one would still finish
+    // inside the budget: on drvfs one costs tens of ms, a large share of a 150 ms budget.
+    let lastMove = 0;
+    // Recovery evidence is only created under this lock (repair), so one listing holds for the batch.
+    const evidence = Store.evidenceIds(this.store.threadNames());
+    while (job.queue.length && n < job.batchMax && performance.now() < until) {
+      const item = job.queue.shift(); const { id } = item;
       // The read itself can be slow (a big thread on drvfs), so the deadline is looked at
-      // again right before the delete: past it, the candidate goes back on the queue unswept.
-      const remove = () => { if (performance.now() >= until) { job.queue.unshift(id); return false; } this.store.deleteThread(id); out.push(id); return true; };
+      // again right before each move or delete: past it, the candidate goes back on the queue.
+      const late = () => { if (performance.now() + (job.fit ? lastMove : 0) >= until) { job.queue.unshift(item); return true; } return false; };
+      if (item.prune) {
+        // the archive only changes under this lock (moved in, pruned out): this read is current
+        let due; try { due = this._prunable(id, this.now()); } catch { due = false; }
+        if (due) { if (late()) break; if (this.store.deleteArchived(id)) { out.pruned.push(id); n++; } }
+        this.store._beatIfDue();
+        continue;
+      }
+      // An empty thread file has no activity to expire from, and nothing worth keeping: it is
+      // deleted, not archived. Only once a fresh raw read (uncached) still finds nothing but
+      // whitespace, CRLF and spaces included, and its mtime (wall clock, like the file
+      // system's) is EMPTY_THREAD_GRACE_MS old. An open creates and writes its file under this
+      // lock, so the grace only covers a writer from before gc took the lock.
+      const remove = () => { if (late()) return false; this.store.deleteThread(id); out.deleted.push(id); n++; return true; };
+      const archive = () => {
+        if (late()) return false;
+        const t = performance.now();
+        if (this.store.archiveThread(id, { at: this.now(), ...(job.renameRetryMs != null ? { retryMs: job.renameRetryMs } : {}) })) { out.archived.push(id); n++; }
+        lastMove = performance.now() - t;
+        return true;
+      };
       const sweepIfEmpty = () => {
         const st = this.store.threadStat(id); const raw = st && this.store.threadText(id);
         if (st && raw != null && !raw.trim() && Date.now() - st.mtimeMs > EMPTY_THREAD_GRACE_MS) return remove();
         return true;
       };
-      // re-read under the lock, just before deciding. A read that throws is swept only if the
-      // file is a stale whitespace-only one; one with content is left for verify and never
-      // throws out of the sweep.
+      // Re-read under the lock, just before deciding, and decide again from that read: a post
+      // that revived the thread since it was chosen keeps it. A read that throws is swept only
+      // if the file is a stale whitespace-only one; one with content is left for verify and
+      // never throws out of the sweep.
       let s; try { s = this.thread(id); } catch { s = undefined; }
       let go = true;
       if (s === undefined) go = sweepIfEmpty();
       else if (!s) { /* gone already */ }
-      else if (s.expiresAt && Date.parse(s.expiresAt) < this.now()) go = remove();
       else if (s.damage === 'empty') go = sweepIfEmpty();
+      else if (!this._holdReason(s, this.now(), evidence)) go = archive();
       if (!go) break;
       this.store._beatIfDue();
     }
     return out;
   }
+
+  /**
+   * The bounded sweep that follows every successful write (open, post, ack, close, unwait,
+   * lock, unlock, project-set), so expired threads leave threads/ without anyone running gc.
+   * Read paths (brief, hooks, inbox, list, MCP reads, viewer GETs) never call it.
+   *
+   * It never fails the write and costs it about `maxMs` at most: every error is swallowed, the
+   * lock is only waited for until the budget ends, and a busy lock just means next time.
+   *
+   * Candidates are chosen without parsing the board, which would cost what the brief costs.
+   * A thread file's mtime is its last append, and nothing in it can expire sooner than
+   * min(threadTtlHours, closedTtlHours) after its last event, so only files whose mtime is at
+   * least that old (or that are too small to hold an open, for the empty-file rule) are read.
+   *
+   * An open thread cannot expire before threadTtlHours of inactivity, so a file read in that
+   * window is skipped unless it holds a close event; only the rest are parsed.
+   *
+   * Progress across calls: thread ids are scanned in sorted order starting after a cursor kept
+   * in SWEEP_CURSOR_FILE. The stats stop at 40% of the budget or AUTO_SWEEP_READ_MAX
+   * candidates; the candidates are read concurrently into a private map (never the shared read
+   * cache: these reads hold no lock) and decided until AUTO_SWEEP_CANDIDATES are due. The
+   * cursor moves past everything this call finished deciding (not old enough, or held: live,
+   * damaged, a claimed wait...), but not past a candidate it did not get to. The lock is taken
+   * only to move something, or when the call stopped part-way with nothing to move, and the
+   * cursor is written (atomically, under that lock) only when it changes. So a quiet board
+   * costs no lock and no write, and a prefix of old threads that must stay can never stall the
+   * sweep: each write starts where the last one stopped, and a backlog drains over writes.
+   *
+   * What is due goes through the ordinary batch, which re-reads and re-decides each thread
+   * under the lock before moving it. Pruning is not urgent: each write samples
+   * AUTO_SWEEP_ARCHIVE_SAMPLE archived files whose mtime (their archive time) is old enough.
+   * Returns { archived, deleted, pruned, candidates }, or null when it is off or failed.
+   */
+  async autoSweep({ maxMs = AUTO_SWEEP_MS } = {}) {
+    if (!this._autoSweepOn) return null;
+    try { return await this._autoSweepRun(maxMs); } catch { return null; } finally {
+      // its listings and parses were taken outside the lock: never let a later read be answered from them
+      try { this.store.invalidate(); } catch { /* best effort */ }
+    }
+  }
+
+  /** Thread ids in sorted order, starting after the sweep cursor and wrapping around. */
+  _cursorOrder(ids) {
+    ids.sort();
+    const c = this.store.readJson(SWEEP_CURSOR_FILE, {})?.after;
+    if (typeof c !== 'string' || !ids.length) return ids;
+    let k = ids.findIndex((id) => id > c); if (k < 0) k = 0;
+    return [...ids.slice(k), ...ids.slice(0, k)];
+  }
+
+  async _autoSweepRun(maxMs) {
+    const start = performance.now(); const deadline = start + maxMs;
+    const scanUntil = start + maxMs * 0.4; const parseUntil = start + maxMs * 0.7;
+    const L = this.config().limits; const now = this.now();
+    const hours = (h) => Math.max(0, Number.isFinite(Number(h)) ? Number(h) : 0) * HOUR_MS;
+    const threadTtl = hours(L.threadTtlHours); const minTtl = Math.min(threadTtl, hours(L.closedTtlHours));
+    const retention = this._retentionMs(L);
+    const order = this._cursorOrder(this.store.threadIds());
+    const evidence = Store.evidenceIds(this.store.threadNames());   // the same cached listing
+    const staleSmall = (st) => st.size < EMPTY_PREFILTER_BYTES && Date.now() - st.mtimeMs > EMPTY_THREAD_GRACE_MS;
+    // 1. stat: a file whose last append is younger than the shortest TTL cannot have expired
+    const cands = []; const old = [];
+    const scanned = await statScan(order, (id) => this.store.threadPath(id), { until: scanUntil, full: () => cands.length >= AUTO_SWEEP_READ_MAX }, (id, st, idx) => {
+      if (now - st.mtimeMs >= minTtl || staleSmall(st)) cands.push({ id, idx, st });
+    });
+    cands.sort((x, y) => x.idx - y.idx);
+    // `pending`: the first position this call did not finish deciding; the cursor stops before it
+    let pending = cands.length > AUTO_SWEEP_READ_MAX ? cands[AUTO_SWEEP_READ_MAX].idx : Infinity;
+    cands.splice(AUTO_SWEEP_READ_MAX);   // stats already in flight when it filled may have added a few
+    if (retention > 0 && performance.now() < scanUntil) {
+      const sample = rotate(this.store.archiveIds()).slice(0, AUTO_SWEEP_ARCHIVE_SAMPLE);
+      await statScan(sample, (id) => this.store.archivePath(id), { until: scanUntil, min: 0 }, (id, st) => {
+        if (now - st.mtimeMs > retention) old.push(id);
+      });
+    }
+    // 2. read the candidates concurrently into a private map (never the shared read cache: these
+    // reads hold no lock, and a lock holder in this process must never be answered from them),
+    // then decide each from its text. Everything read is decided, however long the reads took,
+    // and the first candidate is always read, so the cursor moves on even when the budget is short.
+    const texts = await this.store.readThreadTexts(cands.map((c) => c.id), { until: parseUntil, min: 1 });
+    const queue = [];
+    for (const c of cands) {
+      if (queue.length >= AUTO_SWEEP_CANDIDATES || !texts.has(c.id)) { pending = Math.min(pending, c.idx); break; }
+      const text = texts.get(c.id);
+      if (text == null) continue;   // gone meanwhile
+      // Unreadable (EACCES, EIO...): left where it is, never moved or deleted, and decided:
+      // the cursor moves past it, so one bad file cannot stall the sweep on every write.
+      if (typeof text !== 'string') continue;
+      // An open thread cannot expire before threadTtlHours of inactivity; only a closed one
+      // (its file holds a close event) can at closedTtlHours. Skipped without parsing.
+      if (now - c.st.mtimeMs < threadTtl && !text.includes('"type":"close"') && !staleSmall(c.st)) continue;
+      let read; let s;
+      try { read = Store.parseText(c.id, text); s = this._derive(c.id, read); } catch { queue.push(c); continue; }
+      if (s.damage === 'empty' || !this._holdReason(s, now, evidence, read)) queue.push(c);
+    }
+    for (const id of old) {
+      if (performance.now() >= parseUntil) break;
+      let due; try { due = this._prunable(id, now, retention); } catch { due = false; }
+      if (due) queue.push({ id, prune: true });
+    }
+    const cursorAfter = (leftover) => {
+      let end = Math.min(scanned, pending);
+      for (const it of leftover) if (it.idx != null) end = Math.min(end, it.idx);
+      return end > 0 && end < order.length ? order[end - 1] : null;   // a full pass needs no cursor
+    };
+    const result = { archived: [], deleted: [], pruned: [], candidates: queue.length };
+    // The lock is taken only for a move, or when this call stopped part-way with nothing to move
+    // (else the next write would look at the same threads again): never on a quiet board.
+    if (!queue.length && !cursorAfter([])) return result;
+    const left = deadline - performance.now();
+    const job = { queue, batchMax: GC_BATCH_MAX, batchMs: Math.max(0, left), deadline, fit: true, renameRetryMs: Math.min(100, Math.max(0, Math.floor(left))) };
+    const done = await this.store.withLock(() => {
+      const d = queue.length && left > 0 ? this._batch(job) : { archived: [], deleted: [], pruned: [] };
+      const after = cursorAfter(job.queue);
+      if (after && after !== this.store.readJson(SWEEP_CURSOR_FILE, {})?.after) this.store.writeJson(SWEEP_CURSOR_FILE, { after });
+      return d;
+    }, { timeoutMs: Math.max(1, Math.floor(left)) });
+    return { ...result, ...done };
+  }
 }
+
+/** `ids` starting from a random point and wrapping around, so bounded scans cover the whole list over successive runs. */
+function rotate(ids) {
+  if (ids.length < 2) return ids;
+  const k = Math.floor(Math.random() * ids.length);
+  return [...ids.slice(k), ...ids.slice(0, k)];
+}
+
+/**
+ * Stat each id's file in order, up to AUTO_SWEEP_STAT_CONCURRENCY at once, handing (id, stat,
+ * index) to `each`; no stat starts once `until` (performance.now()) has passed or `full()` says
+ * enough has been found. Missing files and stray names are skipped. Returns how many ids were
+ * looked at: always a prefix of `ids`, every one of them finished.
+ */
+async function statScan(ids, pathOf, { until, full = () => false, min = 1 }, each) {
+  let next = 0;
+  const worker = async () => {
+    // the first `min` always run, so a call that starts late still makes progress
+    while (next < ids.length && (next < min || (performance.now() < until && !full()))) {
+      const idx = next++; const id = ids[idx];
+      let p; try { p = pathOf(id); } catch { continue; }
+      let st; try { st = await fs.promises.stat(p); } catch { continue; }
+      each(id, st, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(AUTO_SWEEP_STAT_CONCURRENCY, ids.length)) }, worker));
+  return next;
+}
+
+/** Any damage in derived state: unparseable lines, no readable open, or a replay error. */
+function damaged(s) { return !!(s.damagedLines?.length || s.status === 'damaged' || s.status === 'unreadable'); }
 
 /**
  * How a wait (post `p` waiting on family `target`) has been taken up in thread `s`: the target's
@@ -1585,7 +1953,7 @@ function eventInstance(event, project) {
 
 export function renderMarkdown(s, { forIssue = false, verified, humans } = {}) {
   const lines = [];
-  lines.push(`# ${s.id} · ${s.title}   [${s.status}]`);
+  lines.push(`# ${s.id} · ${s.title}   [${s.status}]${s.archived ? ' [archived]' : ''}`);
   lines.push(`project: ${s.project} · opener: ${s.opener} · created: ${s.created} · posts: ${s.posts.length} · participants: ${s.participants.join(', ')}`);
   if (s.lockReason) lines.push(`locked: ${s.lockReason}`);
   if (s.cooldown?.active) lines.push(`frozen: ${s.cooldown.authors.join(' & ')} until a third party posts`);

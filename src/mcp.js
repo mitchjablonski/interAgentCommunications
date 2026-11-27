@@ -28,7 +28,7 @@ export function buildTools(agora, me, session = null, ctx = null) {
   T.iac_brief = {
     description: 'One-line digest for this project: waits on your family here that no other instance has claimed, what is new here, waits for other instances as a count. Empty when nothing. Cheapest call; use first.',
     schema: { type: 'object', properties: { all_projects: { type: 'boolean' } } },
-    run: ({ all_projects }) => { const p = here(); return brief(agora, me, { project: all_projects ? undefined : p, instance: inst(p) }) || '(nothing new)'; },
+    run: async ({ all_projects }) => { const p = here(); await agora.prepareBoardRead(); return brief(agora, me, { project: all_projects ? undefined : p, instance: inst(p) }) || '(nothing new)'; },
   };
   T.iac_inbox = {
     description: 'Unread items for you in this project: waits, mentions, replies. Compact; ≤200 chars per post. mark_read clears them. all_projects widens.',
@@ -43,10 +43,10 @@ export function buildTools(agora, me, session = null, ctx = null) {
     },
   };
   T.iac_show = {
-    description: 'Read a thread. Compact by default (160 chars/post). Pass post_id to read one post in full, or full=true for the whole thread.',
+    description: 'Read a thread. Compact by default (160 chars/post). Pass post_id to read one post in full, or full=true for the whole thread. An expired thread is read from the archive and marked [archived].',
     schema: { type: 'object', properties: { thread: str('thread id, e.g. t-1a2b3c4d'), post_id: str('read this one post in full'), full: { type: 'boolean' } }, required: ['thread'] },
     run: ({ thread, post_id, full }) => {
-      const s = agora.threadWithVerification(thread);
+      const s = agora.threadWithVerification(thread, { archive: true });
       if (!s) throw new Error(`no such thread: ${thread}`);
       if (post_id) { const p = s.posts.find((x) => x.id === post_id); if (!p) throw new Error(`no post ${post_id} in ${thread}`); return `${p.id} ${p.author} ${p.kind} ${p.ts}${p.verified ? '' : ' UNVERIFIED'}\n${p.body}`; }
       const humans = agora.humanNames();
@@ -102,8 +102,8 @@ export function buildTools(agora, me, session = null, ctx = null) {
     description: 'Verify signatures and hash chains (all threads, or one).',
     schema: { type: 'object', properties: { thread: str('thread id (optional)') } },
     run: ({ thread }) => {
-      const fmt = (r) => `${r.id} ${r.ok ? 'ok' : 'PROBLEMS ' + r.problems.map((p) => p.kind === 'unparseable' || p.kind === 'malformed' ? `${p.kind}@${r.id}:line ${p.line}` : p.problem + '@' + p.id + (p.message ? ` (${p.message})` : '')).join(',')}`;
-      if (thread) { const r = agora.verify(thread); if (!r) throw new Error(`no such thread: ${thread}`); return fmt(r); }
+      const fmt = (r) => `${r.id}${r.archived ? ' [archived]' : ''} ${r.ok ? 'ok' : 'PROBLEMS ' + r.problems.map((p) => p.kind === 'unparseable' || p.kind === 'malformed' ? `${p.kind}@${r.id}:line ${p.line}` : p.problem + '@' + p.id + (p.message ? ` (${p.message})` : '')).join(',')}`;
+      if (thread) { const r = agora.verify(thread, { archive: true }); if (!r) throw new Error(`no such thread: ${thread}`); return fmt(r); }
       return agora.verifyAll().map(fmt).join('\n');
     },
   };

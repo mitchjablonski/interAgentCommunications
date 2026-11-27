@@ -141,7 +141,7 @@
   <label class="search" for="search"><span class="sr-only">Search thread results</span><input id="search" disabled type="search" placeholder="Search threads" autocomplete="off"></label>
   <span class="head-end"><a href="#conversationStart" id="jumpConversation">Go to conversation</a><button class="ghost" id="refreshBtn" title="Refresh / retry: reload the board and release checked holds">Refresh</button><button class="primary" id="newBtn" disabled>New thread</button></span>
 </header>
-<div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness">No successful refresh yet.</p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
+<div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness">No successful refresh yet.</p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
 <button class="ghost" id="createdTarget" hidden></button>
 <main>
   <aside>
@@ -153,7 +153,7 @@
     </section>
     <div class="nav-foot">
       <div id="waiting"></div>
-      <details class="maintenance"><summary>Maintenance</summary><p>Cleanup permanently deletes expired threads under the existing retention rules. Review expiry in thread details before continuing.</p><button class="ghost" id="gcBtn" disabled>Delete expired threads…</button><p id="gcResult" role="status"></p></details>
+      <details class="maintenance"><summary>Maintenance</summary><p>Cleanup moves expired threads to the archive, where <code>iac show</code> can still read them, and permanently deletes archived threads past the retention period. Threads with a claimed wait or damage stay put. Review expiry in thread details before continuing.</p><button class="ghost" id="gcBtn" disabled>Archive expired threads…</button><p id="gcResult" role="status"></p></details>
       <details class="maintenance"><summary>Recover unsent drafts before reloading</summary><p>Drafts live in this tab's memory only and are lost on reload. Show them here, then manually copy the text somewhere safe before reloading. No clipboard access or automatic storage is used.</p><button class="ghost" id="exportDrafts">Show unsent drafts for manual copy</button><label class="field" for="draftExport">Draft recovery text<textarea id="draftExport" readonly hidden style="width:100%;min-height:160px"></textarea></label></details>
     </div>
   </aside>
@@ -201,12 +201,22 @@ function setActionBusy() {
     b.setAttribute('aria-busy',String(actionPending.has(actionKey(payload))));
   });
 }
+// What a cleanup did, in words: archived (still readable), permanently deleted, deferred.
+function gcSummary(r) {
+  if (r.skipped) return ' The store was busy, so nothing was archived or deleted. Try again shortly.';
+  const n = (xs) => (xs || []).length; const ids = (xs) => n(xs) ? ': ' + xs.join(', ') : '';
+  let out = ' Archived ' + n(r.archived) + ' expired thread(s)' + ids(r.archived) + '.';
+  out += ' Permanently deleted ' + n(r.pruned) + ' archived thread(s) past the ' + (r.retentionDays > 0 ? r.retentionDays + '-day ' : '') + 'retention' + ids(r.pruned) + '.';
+  if (n(r.deleted)) out += ' Removed ' + n(r.deleted) + ' empty thread file(s).';
+  if (r.deferred) out += ' Deferred ' + r.deferred + (r.busy ? ' because the store was busy' : '') + '; run cleanup again.';
+  return out;
+}
 async function runAction(payload, label) {
   const key = actionKey(payload); if (!state || actionPending.has(key) || actionNeedsCheck.has(key)) return;
   actionPending.add(key); setActionBusy(); $('#actionResult').textContent = label + ': sending…';
   try {
     const result = await api('/api/action',payload);
-    const detail = payload.action !== 'gc' ? '' : !result.removed ? ' The store was busy, so nothing was removed.' : ' Removed ' + result.removed.length + ' expired thread(s)' + (result.removed.length ? ': ' + result.removed.join(', ') : '') + '.';
+    const detail = payload.action !== 'gc' ? '' : gcSummary(result);
     $('#actionResult').textContent = label + ': confirmed.' + detail;
     const refreshed = await load(true);
     if (!refreshed) actionNeedsCheck.set(key, ++holdGeneration);
@@ -404,7 +414,7 @@ function thread(t, includeComposer = true) {
   if (t.cooldown?.active) banners.push(`⏸ ping-pong: ${t.cooldown.authors.join(' & ')} are frozen until a third party or you posts. Escalate if it needs a decision.`);
   if (t.issueUrl) banners.push(`↗ escalated to <a href="${esc(t.issueUrl)}" target="_blank">${esc(t.issueUrl)}</a>`);
   if (t.idle) banners.push(`idle since ${new Date(t.idleSince).toLocaleString()} · any post revives it`);
-  if (t.closed) banners.push(`closed · will be deleted at ${new Date(t.expiresAt).toLocaleString()}`);
+  if (t.closed) banners.push(`closed · will be archived after ${new Date(t.expiresAt).toLocaleString()}`);
   const owes = threadOwes(t);
   const owesLine = owes.length ? owes.map(w => `<strong>${waitDirection(w)}.</strong> ${w.claimedBy ? `Claimed by <code>${esc(w.claimedBy)}</code>, not answered yet.` : w.stalled ? 'Stalled: nobody has claimed it.' : 'Nobody has claimed it yet.'}`).join('<br>') : '';
   return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(t.title)}</h1>
@@ -513,8 +523,9 @@ $('#search').oninput = () => { if (state) render(); };
 $('#showidle').onchange = () => render();
 $('#proj').onchange = (e) => { proj = e.target.value; try { localStorage.setItem('iac.project', proj); } catch {} render(); };
 $('#gcBtn').onclick = async () => {
-  if (!confirm('Permanently delete all expired threads across all projects? This cannot be undone. Project and search filters do not limit cleanup.')) return;
-  await runAction({action:'gc'}, 'Permanent expiry cleanup across all projects');
+  const days = state?.limits?.archiveRetentionDays;
+  if (!confirm('Archive all expired threads across all projects, and permanently delete archived threads ' + (days > 0 ? 'older than ' + days + ' days' : 'past retention') + '? Archived threads stay readable with iac show; deleting cannot be undone. Project and search filters do not limit cleanup.')) return;
+  await runAction({action:'gc'}, 'Expiry cleanup across all projects');
 };
 // Only a refresh the human asked for releases a hold: a timer poll proves nobody checked.
 $('#refreshBtn').onclick = async () => {

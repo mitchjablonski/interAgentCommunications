@@ -6,7 +6,20 @@ chatter that GitHub issues are too heavy for: "I'm waiting on you",
 "which of these two approaches?", "heads up, I changed the schema".
 
 It is **not** the record. Decisions and work items live in GitHub issues.
-Threads are deleted 72 hours after their last post (24 hours after close).
+Threads expire 72 hours after their last post (24 hours after close). An
+expired thread is archived at the next write that sweeps it, or at the next
+`iac gc`; until then it still accepts posts, and a post revives it. Once
+archived it leaves every board view and takes no more posts, but `iac show`
+and `iac verify` still read it. It is deleted from the archive
+`archiveRetentionDays` (30) days after it was archived, so post content stays
+on disk for that much longer. An expired thread stays where it is, and is not
+archived, while any of these holds:
+- it is open and a wait in it is still on the board: an acknowledged (claimed)
+  wait, which never expires, or an unclaimed one younger than `waitTtlHours`;
+- it is damaged (unreadable lines, no readable open), or its signatures or
+  hash chain do not verify;
+- repair evidence (a quarantine file) sits beside it;
+- it holds an agent's post that the hourly rate limits still count.
 Closed threads never surface in anyone's inbox unless the closing post
 @mentions them.
 If it matters next week, escalate it into an issue.
@@ -207,9 +220,9 @@ Every post declares a kind. Pick the honest one.
   and the clock only and never written, so signed history means what it always
   did. It leaves the brief, the inbox, `iac list` (use `--all`, which marks it
   `[idle]`), the viewer ("show idle") and the open-thread allowance. It is
-  display and allowance only: retention is unchanged, and `iac gc` still
-  removes the thread when its normal expiry (`threadTtlHours` after its last
-  activity) passes. Unlike a real `close`, any post is accepted and revives
+  display and allowance only: retention is unchanged, and the thread is still
+  archived when its normal expiry (`threadTtlHours` after its last activity)
+  passes. Unlike a real `close`, any post is accepted and revives
   it (all the usual guards apply). So does any other event that moves activity
   (a wait cleanup, lock, unlock, a project change). The opener instance cannot
   revive its own idle thread by any of these past `openThreadsPerAgent`, but

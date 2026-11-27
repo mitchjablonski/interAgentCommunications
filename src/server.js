@@ -78,7 +78,12 @@ export function serve(agora, port) {
         if (b.action === 'unlock') return json(res, 200, await agora.unlock({ as: human, thread: b.thread, reason: b.reason }));
         if (b.action === 'close') return json(res, 200, await agora.close({ as: human, thread: b.thread, body: b.body }));
         if (b.action === 'unwait') return json(res, 200, await agora.clearWait({ as: human, thread: b.thread, post: b.post, on: b.on, reason: b.reason || 'Cleared by human.' }));
-        if (b.action === 'gc') return json(res, 200, { removed: await agora.gcAsync() });
+        if (b.action === 'gc') {
+          // archive expired threads; permanently delete archived ones past retention; say what was deferred
+          const r = await agora.sweepAsync();
+          return json(res, 200, { archived: r.archived, pruned: r.pruned, deleted: r.deleted, deferred: r.remaining, busy: r.busy, skipped: r.skipped,
+            retentionDays: agora.config().limits.archiveRetentionDays, removed: r.skipped ? null : r.removed });
+        }
         if (b.action === 'set-project') return json(res, 200, await agora.setProject({ as: human, thread: b.thread, project: b.project }));
         return json(res, 400, { error: 'unknown action' });
       }

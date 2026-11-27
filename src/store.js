@@ -48,6 +48,10 @@ export const DEFAULT_CONFIG = {
     objectionsPerAgentPerThread: 1,
     threadTtlHours: 72,
     closedTtlHours: 24,
+    // An expired thread is moved from threads/ to archive/ (off every read path, still readable
+    // with show and verify) and deleted from the archive this many days after it was archived.
+    // 0, or a value that is not a number, keeps archived threads forever.
+    archiveRetentionDays: 30,
     // A thread with no activity for this many days, and no outstanding wait, is shown as 'idle' (derived,
     // never written): it leaves the brief, inbox and open-thread allowance, and any post revives it. 0 disables.
     threadIdleCloseDays: 14,
@@ -97,6 +101,13 @@ export function resolveHome(explicit, env = process.env) { return resolveHomeWhy
 
 /** One read cache per process. Entries are keyed by a store's spelled path (see storeCacheKey). */
 const READS = new Map();
+/**
+ * Bumped whenever cached reads are dropped (an invalidate, a lock taken, a write). An async read
+ * that started before the latest drop may hold text older than what a lock holder has read since,
+ * so it is never filed in READS (see prefetchThreads): it could otherwise replace a fresh entry
+ * and hand a writer a stale chain head.
+ */
+let READS_GEN = 0;
 /** Physical directory id -> every path key this process has used for it. */
 const ALIASES = new Map();
 
@@ -144,19 +155,21 @@ export function storeCacheKey(home, { platform = process.platform, realpath = fs
 }
 
 /**
- * renameSync over an existing file, retried for up to ~1 s with backoff on EPERM/EBUSY/EACCES:
- * on native Windows a concurrent reader briefly holding the target makes the replace fail.
+ * Run `fn`, retried for up to `budgetMs` with backoff on EPERM/EBUSY/EACCES: on native Windows
+ * a concurrent reader or scanner briefly holding a file makes a rename or open fail.
  */
-function renameReplacing(from, to, budgetMs = 1000) {
+function retryBusy(fn, budgetMs = 1000) {
   const start = Date.now(); let wait = 5;
   const pause = new Int32Array(new SharedArrayBuffer(4));
   for (;;) {
-    try { return fs.renameSync(from, to); } catch (e) {
+    try { return fn(); } catch (e) {
       if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code) || Date.now() - start >= budgetMs) throw e;
       Atomics.wait(pause, 0, 0, wait); wait = Math.min(wait * 2, 100);
     }
   }
 }
+/** renameSync (over an existing file or not), retried like retryBusy. */
+function renameReplacing(from, to, budgetMs = 1000) { return retryBusy(() => fs.renameSync(from, to), budgetMs); }
 
 /** How long a writer waits for the store lock before giving up. */
 export const LOCK_TIMEOUT_MS = 10_000;
@@ -173,6 +186,7 @@ export class Store {
     this._keyOpts = cacheKey;   // tests only: storeCacheKey options (injected stat/realpath)
     this._damaged = new Set();   // thread ids whose last parse found unparseable lines
     this.threadsDir = path.join(this.home, 'threads');
+    this.archiveDir = path.join(this.home, 'archive');   // expired threads, moved here by the sweep; never read on a hot path
     this.keysDir = path.join(this.home, 'keys');
     this.seenDir = path.join(this.home, 'seen');
     // Per-process read cache. Board files live wherever the store does (on WSL often /mnt/c,
@@ -209,6 +223,7 @@ export class Store {
   /** Every cache prefix that names the same physical directory as `ck`. */
   _group(ck) { return ck.id ? [...ALIASES.get(ck.id)].map((k) => k + '\0') : [ck.key + '\0']; }
   _drop(prefixes, keys) {
+    READS_GEN++;
     for (const pre of prefixes) {
       if (keys) for (const key of keys) READS.delete(pre + key);
       else for (const k of [...READS.keys()]) if (k.startsWith(pre)) READS.delete(k);
@@ -334,7 +349,8 @@ export class Store {
       if (typeof d !== 'number') continue;
       const v = cfg.limits[k]; const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
       // these two have long meant 'invalid = disabled' (0); everything else falls back to its default
-      cfg.limits[k] = typeof n === 'number' && Number.isFinite(n) ? n : (k === 'waitTtlHours' || k === 'stallHours' ? 0 : d);
+      // archiveRetentionDays too: an unreadable retention must never mean "delete after 30 days"
+      cfg.limits[k] = typeof n === 'number' && Number.isFinite(n) ? n : (k === 'waitTtlHours' || k === 'stallHours' || k === 'archiveRetentionDays' ? 0 : d);
     }
     delete cfg.limits.globalPerHour;   // retired: superseded by familyGlobalPerHour
     return cfg;
@@ -382,10 +398,24 @@ export class Store {
     return path.join(this.threadsDir, `${id}.ndjson`);
   }
   threadIds() {
-    return this._cached('threadIds', () => {
-      let names; try { names = fs.readdirSync(this.threadsDir); } catch { return []; }
-      return names.filter((f) => f.endsWith('.ndjson')).map((f) => f.slice(0, -7));
-    }).slice();
+    return this.threadNames().filter((f) => f.endsWith('.ndjson')).map((f) => f.slice(0, -7));
+  }
+  /** Every name in threads/ (thread files, repair sidecars and candidates): one cached listing. */
+  threadNames() {
+    return this._cached('threadIds', () => { try { return fs.readdirSync(this.threadsDir); } catch { return []; } }).slice();
+  }
+  /**
+   * Ids that have recovery evidence beside their thread file in `names` (a threadNames()
+   * listing): a repair's `<id>.damaged` quarantine or a leftover `<id>.ndjson.repair-*.tmp`
+   * candidate. The sweep never archives such a thread: the evidence must stay with it.
+   */
+  static evidenceIds(names) {
+    const out = new Set();
+    for (const n of names) {
+      const m = /^(t-[0-9a-f]{6,})\.(.+)$/.exec(n);
+      if (m && m[2] !== 'ndjson') out.add(m[1]);
+    }
+    return out;
   }
   /**
    * The thread's valid events, plus the lines that are not one: `damaged` is
@@ -413,10 +443,14 @@ export class Store {
    * On a WSL /mnt/c (drvfs) store each file access is a round trip of about 5 ms when issued
    * one after another (a stat costs about as much as a read), but concurrent reads overlap:
    * 1,000 files take about 5 s one at a time and about 0.4-0.6 s sixteen at a time.
-   * Callers hold the store lock, so no writer changes a file between this read and its use.
+   * Writers hold the store lock, so no writer changes a file between this read and its use.
+   * Read paths (brief, see Agora.prepareBoardRead) do not, and see each file as it was when
+   * read, as their synchronous reads always have; taking the lock later in the same process
+   * drops these entries (invalidate), and READS_GEN keeps a read still in flight then from
+   * being filed, so a writer's guards never read them. The automatic sweep (which passes `ids`, the candidates it chose) does not, and uses the
+   * text only to choose: it decides each thread again from a read taken under the lock.
    */
-  async prefetchThreads({ concurrency = 16 } = {}) {
-    const ids = this.threadIds();
+  async prefetchThreads({ concurrency = 16, ids = this.threadIds() } = {}) {
     let next = 0;
     const worker = async () => {
       while (next < ids.length) {
@@ -427,17 +461,163 @@ export class Store {
         const hit = READS.get(k);
         if (hit && hit.id === dirId) continue;
         this._beatIfDue();
+        const gen = READS_GEN;
         let text;
         try { text = await fs.promises.readFile(p, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') continue; text = null; }
-        READS.set(k, { v: text, id: dirId });
+        // filed only if nothing was dropped meanwhile and nobody filed a newer read: else it may be stale
+        if (gen === READS_GEN && !READS.has(k)) READS.set(k, { v: text, id: dirId });
       }
     };
     await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, ids.length)) }, worker));
   }
+  /**
+   * Read thread files concurrently into a private map (id -> text, null when gone) that never
+   * touches the shared read cache: for readers without the lock (the automatic sweep), whose
+   * text may be stale by the time it lands. No read starts once `until` (performance.now())
+   * has passed (except the first `min`); ids not read are absent from the map. A read that was
+   * attempted and failed is recorded as { error: code }, distinct from one never started.
+   */
+  async readThreadTexts(ids, { until = Infinity, concurrency = 16, min = 0 } = {}) {
+    const out = new Map(); let next = 0;
+    const worker = async () => {
+      while (next < ids.length && (next < min || performance.now() < until)) {
+        const id = ids[next++];
+        let p; try { p = this.threadPath(id); } catch { out.set(id, { error: 'EINVAL' }); continue; }
+        try { out.set(id, await fs.promises.readFile(p, 'utf8')); } catch (e) { out.set(id, e.code === 'ENOENT' ? null : { error: e.code || 'EIO' }); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, ids.length)) }, worker));
+    return out;
+  }
+  /** Parse thread text read elsewhere (readThreadTexts) the way readEventsDetailed would. */
+  static parseText(id, text) { const { events, damaged } = parseThread(id, Buffer.from(text)); return { events, damaged }; }
   markDamaged(id) { this._damaged.add(id); }
   /** Thread ids this process last read as damaged: unparseable lines, or structural damage (no open) found by Agora.thread. No extra reads. */
   damagedThreads() { const ids = new Set(this.threadIds()); return [...this._damaged].filter((i) => ids.has(i)); }
   readEvents(id) { return this.readEventsDetailed(id)?.events ?? null; }
+
+  /** Where an archived thread lives. Same id rule as threadPath. */
+  archivePath(id) {
+    if (!/^t-[0-9a-f]{6,}$/.test(id)) throw new Error(`bad thread id: ${id}`);
+    return path.join(this.archiveDir, `${id}.ndjson`);
+  }
+  /**
+   * Is archive/ a plain directory inside the store (not a symlink, junction or file)? Every
+   * archive read, listing and prune checks this first and does nothing when it is not, so an
+   * unexpected archive/ can never lead a read or a delete outside the store. Missing is false.
+   */
+  _archiveDirOk() {
+    try { const st = fs.lstatSync(this.archiveDir); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; }
+  }
+  /** The lstat of archive entry `id` when it is a regular file in a contained archive/, else null. */
+  _archiveEntry(id) {
+    if (!this._archiveDirOk()) return null;
+    let st; try { st = fs.lstatSync(this.archivePath(id)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+    return st.isFile() ? st : null;   // a symlinked or special entry is never followed
+  }
+  /**
+   * Does archive/ hold an entry named `id` (of any type), so the id stays reserved? Checked
+   * without following a link: when archive/ exists but is not a plain directory, iac cannot
+   * tell, so it errs toward reserving and refuses to create any thread (code EARCHIVE) until
+   * archive/ is fixed. No archive/ at all reserves nothing.
+   */
+  _archiveReserves(id) {
+    let dir; try { dir = fs.lstatSync(this.archiveDir); } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+    if (!dir.isDirectory() || dir.isSymbolicLink()) {
+      throw Object.assign(new Error(`${this.archiveDir} is not a plain directory, so iac cannot check whether thread id ${id} is archived; no thread is created until it is fixed (make archive/ a plain directory, or remove it)`), { code: 'EARCHIVE' });
+    }
+    try { fs.lstatSync(this.archivePath(id)); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+  }
+  /** Archived thread ids (regular files in archive/). Only show, verify, list --archived and the sweep read it. */
+  archiveIds() {
+    return this._cached('archiveIds', () => {
+      if (!this._archiveDirOk()) return [];
+      let ents; try { ents = fs.readdirSync(this.archiveDir, { withFileTypes: true }); } catch { return []; }
+      return ents.filter((d) => d.isFile() && d.name.endsWith('.ndjson')).map((d) => d.name.slice(0, -7));
+    }).slice();
+  }
+  /** True when `id` names an entry in archive/ (false for a malformed id or an uncontained archive/). */
+  isArchived(id) {
+    let p; try { p = this.archivePath(id); } catch { return false; }
+    if (!this._archiveDirOk()) return false;
+    try { fs.lstatSync(p); return true; } catch { return false; }
+  }
+  /** readEventsDetailed for an archived thread: null when archive/ holds no such regular file. */
+  readArchivedDetailed(id) {
+    const p = this.archivePath(id);
+    const text = this._cached(`a:${id}`, () => {
+      if (!this._archiveEntry(id)) return null;
+      try { return fs.readFileSync(p, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+    });
+    if (text == null) return null;
+    const { events, damaged } = parseThread(id, Buffer.from(text));
+    return { events, damaged };
+  }
+  /** The archived file's stat (lstat of a regular file), or null. Its mtime is the archive time (see archiveThread). */
+  archivedStat(id) { return this._archiveEntry(id); }
+
+  /**
+   * Move threads/<id>.ndjson to archive/<id>.ndjson. Call with the store lock held: the caller
+   * has just re-read the thread under it and found it archivable, and every iac writer takes
+   * the same lock, so no append can land between that read and this rename. The rename is one
+   * atomic directory operation on the same file system (no copy, so the file keeps its bytes
+   * and mode); both directories are synced afterwards so the move survives a crash.
+   *
+   * The archive time `at` (ms) is recorded as the file's mtime, which is what pruning counts
+   * from (a rename keeps the source mtime, the time of the last post). It is stamped on the
+   * source and made durable (futimes, then fsync of the file) before the rename, so no
+   * archived file can carry its old mtime: a crash before the rename leaves the thread live
+   * with a fresh mtime (the sweep's mtime prefilter then just looks at it later; gc decides
+   * from its events), and a crash after it leaves an archived file that already says when it
+   * was archived. If the stamp cannot be made durable (after retries), nothing is moved and
+   * the call returns false: the thread stays live (fail closed).
+   *
+   * Retries EPERM/EBUSY/EACCES (a Windows reader or scanner holding the file) for up to
+   * `retryMs`. Returns false, touching nothing, when the thread is gone already or archive/
+   * already holds that id: an archived file is never overwritten.
+   */
+  archiveThread(id, { retryMs = 1000, at = Date.now() } = {}) {
+    const from = this.threadPath(id); const to = this.archivePath(id);
+    return this._mutating([`t:${id}`, 'threadIds', `a:${id}`, 'archiveIds'], () => {
+      this._ensureArchiveDir();
+      try { fs.lstatSync(to); return false; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      const when = new Date(at);
+      try {
+        retryBusy(() => {
+          const fd = fs.openSync(from, 'r+');   // r+: never creates, never truncates; fsync needs write access on Windows
+          try { fs.futimesSync(fd, when, when); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        }, retryMs);
+      } catch { return false; }   // gone, or the stamp is not durable: do not move it
+      try { renameReplacing(from, to, retryMs); } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+      // destination first: until archive/ is durable the old entry in threads/ is the copy a crash keeps
+      syncDirectory(this.archiveDir);
+      syncDirectory(this.threadsDir);
+      return true;
+    });
+  }
+  /**
+   * Delete an archived thread file (the prune stage). Store lock held, like archiveThread. Only
+   * a regular file in a contained archive/ is deleted; anything else is left alone (false).
+   */
+  deleteArchived(id) {
+    const p = this.archivePath(id);
+    return this._mutating([`a:${id}`, 'archiveIds'], () => {
+      if (!this._archiveEntry(id)) return false;
+      fs.rmSync(p, { force: true }); syncDirectory(this.archiveDir);
+      return true;
+    });
+  }
+  /** archive/ as a real directory inside the store: created on first use, never followed through a link. */
+  _ensureArchiveDir() {
+    let st;
+    try { st = fs.lstatSync(this.archiveDir); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      try { fs.mkdirSync(this.archiveDir); } catch (m) { if (m.code !== 'EEXIST') throw m; }
+      syncDirectory(this.home);
+      st = fs.lstatSync(this.archiveDir);
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`${this.archiveDir} is not a plain directory; the sweep refuses to archive into it`);
+  }
   /**
    * Under the caller's store lock, retain physical bytes and quarantine only lines the
    * normal parser calls unparseable. prepare validates ALL retained history and signs
@@ -491,6 +671,8 @@ export class Store {
   createThread(id, event) {
     const p = this.threadPath(id); const line = JSON.stringify(event) + '\n';
     this._mutating([`t:${id}`, 'threadIds'], () => {
+      // an archived thread keeps its id: a new thread under it could never be archived itself
+      if (this._archiveReserves(id)) throw Object.assign(new Error(`thread id ${id} is archived`), { code: 'EEXIST' });
       const fd = fs.openSync(p, 'wx');   // EEXIST: nothing at p is ours, leave it alone
       let ok = false;
       try { fs.writeFileSync(fd, line); ok = true; } finally {

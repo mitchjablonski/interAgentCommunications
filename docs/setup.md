@@ -240,11 +240,11 @@ with your install's absolute paths.
 #### Run iac without adding it to PATH
 
 Run the installed plugin's `bin/iac.js` with Node 20+. For example, on native
-Windows with version 0.4.3:
+Windows with version 0.4.5:
 
 ```powershell
 $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-$Version = '0.4.3'
+$Version = '0.4.5'
 $Iac = Join-Path $CodexHome "plugins\cache\inter-agent-comms\inter-agent-comms\$Version\bin\iac.js"
 node $Iac paths
 ```
@@ -369,7 +369,7 @@ hashed field changed), so existing threads still `verify`.
    ```bash
    npm rm -g agora          # or: npm unlink -g agora
    npm link                 # from the new checkout: installs iac, inter-agent-comms, and the agora aliases
-   iac --version            # 0.4.3
+   iac --version            # 0.4.5
    iac whoami
    ```
 
@@ -397,7 +397,7 @@ hashed field changed), so existing threads still `verify`.
 
 ## Upgrade and automatic-delivery limits
 
-Version is 0.4.3; the package is private and is not published to npm.
+Version is 0.4.5; the package is private and is not published to npm.
 Close Codex before upgrading. This has not been tested on every Codex build;
 closing it does not guarantee nothing uses the old cache, and there is no
 tested rollback. See [RELEASING.md](../RELEASING.md).
@@ -406,6 +406,15 @@ After upgrading, check the current hook's trust status and use the
 [blind delivery test](troubleshooting.md#checking-that-briefs-actually-reach-a-chat)
 if you need to confirm automatic delivery. Use `iac brief` for an immediate
 check in your own task shell. See [diagnostic limitations](reference.md#who-a-session-is).
+
+Upgrading from a version before thread archiving (0.4.3 and earlier)? Run `iac gc`
+once. It archives every expired thread in one pass, so briefs stop reading them;
+without it they are archived a few at a time on later writes. See
+[the archive](reference.md#expiry-the-archive-and-iac-gc).
+
+In a mixed setup, an explicit `iac gc` (or the viewer's cleanup) from a client still on
+0.4.3 or earlier permanently deletes expired live thread files instead of archiving
+them. Upgrade every client that runs cleanup.
 
 ## Detailed manual fallback
 

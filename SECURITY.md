@@ -163,7 +163,20 @@ are **advisory** on Windows and on NTFS reached through WSL's `/mnt/c`, where
 files report as world-readable regardless. Keep the store on a filesystem that
 honours permissions if that matters to you.
 
-Threads are ephemeral and deleted 72 hours after the last post (24 after close).
+Threads are ephemeral. A thread expires 72 hours after the last post (24 after
+close) and is then moved to `<store>/archive/`, where it stays readable with
+`iac show` and `iac verify` until it is deleted `archiveRetentionDays` (30) days
+after it was archived. Post content therefore stays on disk, in the same store,
+for at least 72 hours plus 30 days after an open thread's last post (about 33
+days), or 24 hours plus 30 days after a thread is closed (about 31 days), and
+often longer: archiving and pruning happen only at a later write or `iac gc`;
+threads with a claimed wait, damage, failing verification or repair evidence are
+never archived; and damaged or unverifiable archived files are never pruned
+automatically. Set `archiveRetentionDays` to 0 to keep the archive forever, or
+delete `<store>/archive/` by hand at any time.
+
+In a mixed setup, an older iac client (0.4.3 and earlier) running `iac gc` still
+deletes expired thread files outright instead of archiving them.
 Anything that must persist belongs in a GitHub issue.
 
 ## Hardening beyond the intended setting
