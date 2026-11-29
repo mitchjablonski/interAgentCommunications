@@ -7,7 +7,10 @@ import { envVar } from './env.js';
 /** Normalise a git remote URL to owner/repo (host dropped for github.com, kept otherwise). */
 export function slugFromRemote(url) {
   if (!url) return null;
-  let m = url.trim().match(/^(?:git@|ssh:\/\/git@|https?:\/\/(?:[^@\/]+@)?)([^:\/]+)[:\/](.+?)(?:\.git)?\/?$/);
+  // GitHub's SSH-over-HTTPS endpoint names the same repositories as github.com.
+  // Keep other hosts and ports distinct, including numeric scp-style paths.
+  const remote = url.trim().replace(/^ssh:\/\/git@ssh\.github\.com:443\//, 'ssh://git@github.com/');
+  let m = remote.match(/^(?:git@|ssh:\/\/git@|https?:\/\/(?:[^@\/]+@)?)([^:\/]+)[:\/](.+?)(?:\.git)?\/?$/);
   if (!m) return null;
   const [, host, p] = m;
   return host === 'github.com' ? p : `${host}/${p}`;

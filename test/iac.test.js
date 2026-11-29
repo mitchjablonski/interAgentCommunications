@@ -2666,6 +2666,16 @@ test('bound MCP can clear its sole wait; read-only MCP does not expose cleanup',
   assert.equal(buildTools(a, '').iac_clear_wait, undefined);
 });
 
+test('project: GitHub SSH-over-HTTPS endpoint uses the canonical project', async () => {
+  const { slugFromRemote } = await import('../src/project.js');
+  assert.equal(slugFromRemote('ssh://git@ssh.github.com:443/acme/widgets.git'), 'acme/widgets');
+  assert.equal(slugFromRemote('ssh://git@gitlab.example:2222/group/widgets.git'), 'gitlab.example/2222/group/widgets');
+  assert.equal(slugFromRemote('ssh://git@gitlab.example:2223/group/widgets.git'), 'gitlab.example/2223/group/widgets');
+  assert.equal(slugFromRemote('https://gitlab.example:8443/group/widgets.git/'), 'gitlab.example/8443/group/widgets');
+  // In scp-style syntax the colon separates the path, rather than a URI port.
+  assert.equal(slugFromRemote('git@github.com:443/widgets.git'), '443/widgets');
+});
+
 test('project: derived from git remote, overridable, filters lists and boards', async () => {
   const { slugFromRemote, detectProject } = await import('../src/project.js');
   assert.equal(slugFromRemote('https://github.com/acme/widgets.git'), 'acme/widgets');
