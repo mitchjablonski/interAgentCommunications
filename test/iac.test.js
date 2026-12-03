@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import './hook-receipt.test.js';
 import './brief-read.test.js';
+import './title-controls.test.js';
+import './await.test.js';
+import './recap.test.js';
+import './crypto.test.js';
+import './reissue.test.js';
+import './antigravity.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,14 +15,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { eventHash, signEvent } from '../src/crypto.js';
 import { pathToFileURL } from 'node:url';
-import { Agora, Rejected } from '../src/api.js';
+import { Agora, Rejected, AUTO_SWEEP_MS } from '../src/api.js';
 import { Store, storeCacheKey, LOCK_ASIDE_MAX_AGE_MS, LOCK_TIMEOUT_MS } from '../src/store.js';
 import { quoteWinArg, isWinBatch, winCommandLine, winExe, winShell, WinArgError } from '../src/winargs.js';
 
 // Generic subprocess probes must not adopt the harness running this test suite.
 // Identity tests add their intentional Codex/Claude variables after these defaults.
 // IAC_DOCTOR_WSL_USERS='' keeps doctor (in-process or in a subprocess) off the real /mnt/c/Users/*/.codex.
-const HARNESS_CLEAN = { IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '', IAC_DOCTOR_WSL_USERS: '', IAC_DOCTOR_MANAGED_SETTINGS: '' };
+const HARNESS_CLEAN = { IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '', ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '', IAC_DOCTOR_WSL_USERS: '', IAC_DOCTOR_MANAGED_SETTINGS: '' };
 
 function shellCommand(command, options = {}) {
   const shell = process.platform === 'win32' ? 'powershell.exe' : 'sh';
@@ -1238,16 +1244,35 @@ test('auto sweep: a successful write archives expired threads within its budget;
   assert.ok(live);
   assert.equal(a.store.threadIds().length, 6);
   assert.equal(fs.existsSync(path.join(home, '.lock')), false, 'and the lock was released');
-  a.store.archiveThread = archive;
-  const t0 = performance.now();
-  await a.post({ as: 'ada', thread: live, kind: 'status', body: 'progress' });
-  const took = performance.now() - t0;
-  assert.ok(a.store.archiveIds().length > 0, 'the write archived some');
-  // the budget may fit fewer than five moves on a loaded machine: further writes finish the job
-  for (let i = 0; i < 10 && a.store.archiveIds().length < ids.length; i++) await a.post({ as: 'ada', thread: live, kind: 'status', body: `more ${i}` });
+  // What bounds the write is the sweep's own budget, observed from inside the production run:
+  // the budget it was given, the lock wait it asked for, and when each move started against
+  // its entry. Not a wall-clock total of the write, which a stalled runner stretches at will
+  // (one CI run took 10 s for one post). Each move costs at least MOVE_MS, so five moves do not
+  // fit the budget: a sweep that ignored it would start a move past it (see the progressive
+  // test below for the tolerance). A loaded runner fits fewer moves per write, never later ones.
+  const MOVE_MS = 40; const TOLERANCE_MS = 2; const pause = new Int32Array(new SharedArrayBuffer(4));
+  const run = a._autoSweepRun; const withLock = a.store.withLock;
+  let sweep = null; const sweeps = [];
+  a._autoSweepRun = function (maxMs) {
+    sweep = { entry: performance.now(), maxMs, starts: [], lockWaits: [] }; sweeps.push(sweep);
+    return run.call(this, maxMs).finally(() => { sweep = null; });
+  };
+  a.store.withLock = function (fn, o) { if (sweep) sweep.lockWaits.push(o?.timeoutMs); return withLock.call(this, fn, o); };
+  a.store.archiveThread = function (...args) { if (sweep) sweep.starts.push(performance.now() - sweep.entry); Atomics.wait(pause, 0, 0, MOVE_MS); return archive.apply(this, args); };
+  await a.post({ as: 'ada', thread: live, kind: 'status', body: 'progress' }); let posts = 1;
+  // With `fit`, 40 ms moves let at most three start inside 150 ms (the fourth would end past it): one write cannot archive all five.
+  const afterFirst = a.store.archiveIds().length;
+  // the budget fits fewer than five moves: further writes finish the job
+  for (let i = 0; i < 10 && a.store.archiveIds().length < ids.length; i++) { await a.post({ as: 'ada', thread: live, kind: 'status', body: `more ${i}` }); posts++; }
+  a._autoSweepRun = run; a.store.withLock = withLock; a.store.archiveThread = archive;
+  const shown = JSON.stringify(sweeps.map(({ entry, ...s }) => s), (k, v) => (typeof v === 'number' ? +v.toFixed(2) : v));   // display only; compared unrounded
   assert.deepEqual(a.store.threadIds(), [live]);
   assert.deepEqual(a.store.archiveIds().sort(), [...ids].sort());
-  assert.ok(took < 2000, `the write and its sweep took ${Math.round(took)} ms`);
+  assert.ok(sweeps.every((s) => s.maxMs === AUTO_SWEEP_MS), `every sweep ran with the default budget: ${shown}`);
+  assert.ok(sweeps.some((s) => s.lockWaits.length) && sweeps.every((s) => s.lockWaits.every((ms) => ms <= s.maxMs)), `no sweep waited for the lock beyond its budget: ${shown}`);
+  assert.ok(sweeps.every((s) => s.starts.every((at) => at < s.maxMs + TOLERANCE_MS)), `no move started after the ${AUTO_SWEEP_MS} ms budget: ${shown}`);
+  assert.ok(afterFirst < ids.length, `the first write's budget left work for later writes (${afterFirst} of ${ids.length} archived): ${shown}`);
+  assert.equal(sweeps.length, posts, `each write ran exactly one production sweep (${posts} writes): ${shown}`);
   const r = await a.autoSweep();
   assert.deepEqual([r.archived, r.candidates], [[], 0], 'nothing left to do');
   const off = new Agora(home, { env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
@@ -1281,16 +1306,34 @@ test('auto sweep: the mtime prefilter parses no fresh thread; only files old eno
 
 test('auto sweep: a big expired store is archived progressively, each sweep within budget', async () => {
   const { a, ids } = await agedStore(120);
+  // Each move costs at least 40 ms, so a sweep that kept going past its budget would start its
+  // fifth move after it. When each move starts is judged against the sweep's own start, not a
+  // wall-clock total: a loaded runner fits fewer moves in the budget, never later ones. The
+  // clock starts at the production run's entry (the wrapper adds no await before it), so a
+  // pause before the sweep cannot shift it, and starts are compared unrounded to entry +
+  // maxMs. The tolerance only covers the instant between the sweep's own deadline check and
+  // the move it then starts; a sweep that ignored its budget starts moves a whole move or
+  // more past it (162 ms and later).
+  const MOVE_MS = 40; const TOLERANCE_MS = 2; const pause = new Int32Array(new SharedArrayBuffer(4));
+  const move = a.store.archiveThread; const run = a._autoSweepRun;
+  let budget = null; let starts = [];
+  a._autoSweepRun = function (maxMs) { budget = { entry: performance.now(), maxMs }; return run.call(this, maxMs); };
+  a.store.archiveThread = function (...args) { starts.push(performance.now() - budget.entry); Atomics.wait(pause, 0, 0, MOVE_MS); return move.apply(this, args); };
   const runs = [];
   for (let i = 0; i < 3; i++) {
-    const t0 = performance.now(); const r = await a.autoSweep(); runs.push([Math.round(performance.now() - t0), r.archived.length]);
+    starts = []; budget = null; const r = await a.autoSweep();
+    assert.ok(budget, 'the production sweep ran');
+    runs.push({ ms: Math.round(performance.now() - budget.entry), maxMs: budget.maxMs, archived: r.archived.length, starts });
   }
-  const moved = runs.reduce((n, [, k]) => n + k, 0);
-  // budget 150 ms; slack for a loaded CI runner, where one rename or fsync can take tens of ms
-  assert.ok(runs.every(([ms]) => ms < 600), `each sweep stayed near its budget: ${JSON.stringify(runs)}`);
-  assert.ok(runs.every(([, k]) => k <= 20), `at most one batch per sweep: ${JSON.stringify(runs)}`);
-  assert.ok(moved > 0, `progress was made: ${JSON.stringify(runs)}`);
+  const shown = JSON.stringify(runs, (k, v) => (typeof v === 'number' ? +v.toFixed(2) : v));   // display only; compared unrounded
+  const moved = runs.reduce((n, r) => n + r.archived, 0);
+  assert.ok(runs.every((r) => r.maxMs === AUTO_SWEEP_MS), `the sweep ran with the default budget: ${shown}`);
+  assert.ok(runs.every((r) => r.starts.every((at) => at < r.maxMs + TOLERANCE_MS)), `no move started after the ${AUTO_SWEEP_MS} ms budget: ${shown}`);
+  assert.ok(runs.every((r) => r.archived <= Math.ceil(AUTO_SWEEP_MS / MOVE_MS)), `so each sweep fit only the moves its budget allows: ${shown}`);
+  assert.ok(runs.every((r) => r.archived <= 20), `at most one batch per sweep: ${shown}`);
+  assert.ok(moved > 0, `progress was made: ${shown}`);
   assert.equal(a.store.threadIds().length + a.store.archiveIds().length, ids.length, 'nothing lost');
+  a.store.archiveThread = move; a._autoSweepRun = run;
   assert.deepEqual(a.sweep().remaining, 0, 'gc finishes the job at once');
   assert.equal(a.store.archiveIds().length, ids.length);
 });
@@ -1938,19 +1981,23 @@ test('gc with a bounded wait skips when the lock is busy; brief never waits on t
   const lock = path.join(home, '.lock');
   fs.mkdirSync(lock);   // another process is mid-write
   try {
-    let t0 = Date.now();
+    // Ignoring waitMs, or a brief that waited for the lock, would wait a writer's whole
+    // LOCK_TIMEOUT_MS (10 s; the bare dir is fresh, so not stale): the bounds sit well under that
+    // rather than at a figure a slow runner's start-up can reach. Monotonic clock: WSL2's wall clock steps.
+    const since = (t) => Math.round(performance.now() - t);
+    let t0 = performance.now();
     assert.equal(a.gc({ waitMs: 50 }), null, 'busy: nothing swept, and it says so');
-    assert.ok(Date.now() - t0 < 2000, `gc gave up promptly (${Date.now() - t0} ms)`);
-    t0 = Date.now();
+    assert.ok(since(t0) < LOCK_TIMEOUT_MS / 2, `gc gave up promptly (${since(t0)} ms)`);
+    t0 = performance.now();
     assert.equal(await a.gcAsync({ waitMs: 50 }), null);
-    assert.ok(Date.now() - t0 < 2000, `gcAsync gave up promptly (${Date.now() - t0} ms)`);
+    assert.ok(since(t0) < LOCK_TIMEOUT_MS / 2, `gcAsync gave up promptly (${since(t0)} ms)`);
     assert.ok(fs.existsSync(a.store.threadPath(thread)), 'the expired thread waits for the next gc');
-    t0 = Date.now();
+    t0 = performance.now();
     const brief = spawnSync(process.execPath, [binPath('iac.js'), 'brief', '--as', 'opus'],
       { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home, IAC_PROJECT: 'test/suite' }, encoding: 'utf8', timeout: 20_000 });
-    const took = Date.now() - t0;
+    const took = since(t0);
     assert.equal(brief.status, 0, brief.stderr);
-    assert.ok(took < 5000, `brief does not wait for the lock (${took} ms; a writer waits up to 10 s)`);
+    assert.ok(took < LOCK_TIMEOUT_MS * 0.8, `brief does not wait for the lock (${took} ms; a writer waits up to ${LOCK_TIMEOUT_MS} ms)`);
     assert.ok(fs.existsSync(lock), 'and leaves the holder\'s lock alone');
   } finally { fs.rmSync(lock, { recursive: true, force: true }); }
   assert.deepEqual(a.gc({ waitMs: 50 }), [thread], 'free again: the bounded gc sweeps');
@@ -1969,39 +2016,91 @@ async function expiredStore(n) {
   const a = new Agora(home, { env: { IAC_PROJECT: 'test/suite' } });
   return { a, home, ids };
 }
+/** `promise`, or a rejection naming `what` once `ms` pass without it settling. */
+function within(promise, ms, what) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 // stands in for a WSL /mnt/c store, where one delete costs ~66 ms
 function slowDeletes(store, ms) {
   const pause = new Int32Array(new SharedArrayBuffer(4)); const del = store.archiveThread.bind(store);
-  store.archiveThread = (id) => { Atomics.wait(pause, 0, 0, ms); return del(id); };
+  store.archiveThread = (...args) => { Atomics.wait(pause, 0, 0, ms); return del(...args); };
 }
 
-test('a batched gc on a slow disk lets a concurrent writer through within about a batch', async () => {
+test('a batched gc on a slow disk lets a concurrent writer through between batches', async () => {
   const { a, home, ids } = await expiredStore(60);   // 60 x 66 ms: about 4 s of deletes in all
   const { thread } = await a.open({ as: 'ada', kind: 'status', title: 'live', body: 'x' });
   const api = pathToFileURL(path.join(ROOT, 'src', 'api.js')).href;
+  // Fairness is judged by lock order, not by durations (a stalled CI runner once produced a
+  // 15 s batch, which no wall-clock bound survives). Two marker files outside the store tell
+  // the processes' order apart without comparing clocks across them: the writer creates
+  // `waiting` just before its first try for the lock and `acquired` the moment it holds it,
+  // and the sweeper notes, each time it takes the lock for a batch, which markers exist.
+  // The sweeper's first delete (under the lock, in batch 0) waits for `waiting`, so the writer
+  // is always queued behind batch 0. gc stays off the lock GC_BATCH_GAP_MS between batches,
+  // longer than a writer's longest poll, so the writer is in before batch 1; batch 2 leaves
+  // room for one poll delayed past one pause. A gc that re-took the lock at once would hold
+  // the writer through the whole sweep: batchMax 10 makes at least six batches whatever the
+  // runner's speed (a slow one only splits them further), so that shows as batch 5 or never.
+  const marks = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-marks-'));
+  const waiting = path.join(marks, 'waiting'); const acquired = path.join(marks, 'acquired');
   const sweeper = `
+    import fs from 'node:fs';
     import { Agora } from ${JSON.stringify(api)};
     const a = new Agora(process.env.IAC_HOME, { env: { IAC_PROJECT: 'test/suite' } });
     const pause = new Int32Array(new SharedArrayBuffer(4)); const del = a.store.archiveThread.bind(a.store); let first = true;
-    a.store.archiveThread = (id) => { if (first) { first = false; process.stdout.write('deleting\\n'); } Atomics.wait(pause, 0, 0, 66); return del(id); };
-    const t0 = performance.now(); const r = a.sweep();   // monotonic: WSL2's wall clock steps back under load
-    process.stdout.write(JSON.stringify({ removed: r.removed.length, remaining: r.remaining, ms: Math.round(performance.now() - t0) }) + '\\n');`;
-  const p = spawn(process.execPath, ['--input-type=module', '-e', program(sweeper)], { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home } });
-  function program(s) { return s; }
+    a.store.archiveThread = (...args) => {
+      if (first) {
+        first = false; process.stdout.write('deleting\\n');
+        // at most 20 s, well under LOCK_STALE_MS (30 s): this wait holds the lock without a heartbeat
+        const until = performance.now() + 20_000;
+        while (performance.now() < until && !fs.existsSync(${JSON.stringify(waiting)})) Atomics.wait(pause, 0, 0, 10);
+      }
+      Atomics.wait(pause, 0, 0, 66); return del(...args);
+    };
+    const locked = a.store.withLockSync.bind(a.store); const batches = [];
+    a.store.withLockSync = (fn, o) => locked(() => { batches.push({ waiting: fs.existsSync(${JSON.stringify(waiting)}), acquired: fs.existsSync(${JSON.stringify(acquired)}) }); return fn(); }, o);
+    const r = a.sweep({ batchMax: 10 });
+    process.stdout.write(JSON.stringify({ removed: r.removed.length, remaining: r.remaining, batches }) + '\\n');`;
+  const p = spawn(process.execPath, ['--input-type=module', '-e', sweeper], { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home } });
+  // Every wait on the child is bounded, and an error or exit before 'deleting' rejects at
+  // once: a child that dies early, or hangs, fails this test instead of stalling the suite.
   let out = ''; let err = ''; p.stderr.on('data', (d) => { err += d; });
-  const started = new Promise((resolve) => p.stdout.on('data', (d) => { out += d; if (out.includes('deleting')) resolve(); }));
-  const done = new Promise((resolve) => p.on('close', resolve));
-  await started;
-  const t0 = performance.now();
-  await a.post({ as: 'ada', thread, body: 'through' });
-  const waited = Math.round(performance.now() - t0);
-  assert.equal(await done, 0, err);
-  const r = JSON.parse(out.split('\n').filter((l) => l.startsWith('{'))[0]);
-  assert.deepEqual([r.removed, r.remaining], [ids.length, 0]);
-  assert.ok(r.ms > 3000, `the sweep as a whole was long (${r.ms} ms)`);
-  assert.ok(waited < 2000, `the post waited ${waited} ms; at most one batch (~1.3 s here)`);
-  console.log(`batched sweep: the concurrent post waited ${waited} ms during a ${r.ms} ms sweep`);
-  assert.equal(a.thread(thread).posts.length, 2);
+  const exited = new Promise((resolve, reject) => { p.once('error', reject); p.once('close', (code, signal) => resolve(code ?? signal)); });
+  const started = new Promise((resolve, reject) => {
+    p.stdout.on('data', (d) => { out += d; if (out.includes('deleting')) resolve(); });
+    exited.then((how) => reject(new Error(`the sweeper exited (${how}) before it started deleting: ${err}`)), reject);
+  });
+  const tryLock = a.store._tryLock;
+  try {
+    await within(started, 60_000, 'the sweeper to start deleting');
+    let tries = 0; let firstTry = null;
+    a.store._tryLock = function (...args) {
+      if (tries++ === 0) fs.writeFileSync(waiting, '');
+      const ok = tryLock.apply(this, args); if (firstTry == null) firstTry = ok;
+      if (ok && !fs.existsSync(acquired)) fs.writeFileSync(acquired, '');
+      return ok;
+    };
+    await within(a.post({ as: 'ada', thread, body: 'through' }), 120_000, 'the post');
+    assert.equal(await within(exited, 120_000, 'the sweeper to finish'), 0, err);
+    const r = JSON.parse(out.split('\n').filter((l) => l.startsWith('{'))[0]);
+    assert.deepEqual([r.removed, r.remaining], [ids.length, 0]);
+    const seen = JSON.stringify(r.batches);
+    assert.ok(r.batches.length >= 6, `the sweep ran in batches: ${seen}`);
+    assert.ok(firstTry === false && !r.batches[0].waiting && r.batches[1].waiting, `the writer queued behind batch 0: ${seen}`);
+    // the first batch the sweeper took the lock for after the writer had held it
+    const after = r.batches.findIndex((b) => b.acquired);
+    assert.ok(after >= 1 && after <= 2, `the writer got the lock before batch ${after < 0 ? 'none (only after the sweep)' : after}; it must get in between batches, by batch 2: ${seen}`);
+    console.log(`batched sweep: the concurrent post got the lock before batch ${after} of ${r.batches.length} (${tries} tries)`);
+    assert.equal(a.thread(thread).posts.length, 2);
+  } finally {
+    a.store._tryLock = tryLock;
+    // reap only this test's own child, by its handle, if it is still running
+    if (p.exitCode == null && p.signalCode == null) p.kill('SIGKILL');
+    fs.rmSync(marks, { recursive: true, force: true });
+  }
 });
 
 test('gc batches respect maxMs and report what remains; gcAsync yields between batches; iac gc --max-ms', async () => {
@@ -2034,11 +2133,21 @@ test('gc batches respect maxMs and report what remains; gcAsync yields between b
 
 test('an unbounded sweep retries a busy lock, then stops cleanly with what is left instead of failing', async () => {
   const { a, ids } = await expiredStore(4);
-  const locked = a.store.withLockSync.bind(a.store); let busyFor = 0; let waits = 0;
-  a.store.withLockSync = (fn, o) => { waits++; if (busyFor > 0) { busyFor--; throw Object.assign(new Error('store lock busy'), { code: 'ELOCKBUSY' }); } return locked(fn, o); };
+  const locked = a.store.withLockSync.bind(a.store); let busyFor = 0; const waits = [];
+  a.store.withLockSync = (fn, o) => {
+    if (busyFor > 0) { busyFor--; waits.push('busy'); throw Object.assign(new Error('store lock busy'), { code: 'ELOCKBUSY' }); }
+    return locked(() => { const d = fn(); waits.push(d.archived.length + d.deleted.length); return d; }, o);
+  };
   busyFor = 2;   // a long writer holds it for two whole waits: the sweep waits it out
   const r = a.sweep({ batchMax: 2 });
-  assert.deepEqual([r.removed.length, r.remaining, r.busy, waits], [ids.length, 0, false, 4]);
+  // The order of the lock waits, not their count: GC_BATCH_MS (wall clock) may split a batch on
+  // a stalled runner, so how many batches the four moves take is not fixed, only that both busy
+  // waits came first, were retried, and every batch after them moved at most batchMax.
+  assert.deepEqual([r.removed.length, r.remaining, r.busy], [ids.length, 0, false], JSON.stringify(waits));
+  assert.deepEqual(waits.slice(0, 2), ['busy', 'busy'], `the sweep waited out both busy waits first: ${JSON.stringify(waits)}`);
+  const batches = waits.slice(2);
+  assert.ok(batches.length >= 2 && batches.every((n) => n >= 0 && n <= 2) && batches.reduce((x, y) => x + y, 0) === ids.length,
+    `then batches of at most two moved all ${ids.length}: ${JSON.stringify(waits)}`);
   const more = await expiredStore(3);
   more.a.store.withLockSync = () => { throw Object.assign(new Error('store lock busy'), { code: 'ELOCKBUSY' }); };
   const stuck = more.a.sweep({ busyRetries: 2 });
@@ -2647,6 +2756,11 @@ test('brief is one line or nothing; compact truncates; mcp tool table is built p
   const tools = buildTools(a, 'astra');
   assert.ok(Object.keys(tools).includes('iac_brief') && Object.keys(tools).includes('iac_post'));
   assert.ok(Object.keys(tools).includes('iac_clear_wait'));
+  // the schema states the ack cap the rules enforce, so a model need not learn it from a rejection
+  const ackMax = a.config().limits.ackBodyMax;
+  assert.match(tools.iac_post.schema.properties.body.description, new RegExp(`ack ≤${ackMax}\\b`));
+  assert.match(tools.iac_post.schema.properties.kind.description, /ack is a receipt/);
+  assert.match(tools.iac_ack.schema.properties.body.description, new RegExp(`^≤${ackMax} chars`));
   clock.tick(MIN);
   assert.match(await tools.iac_ack.run({ thread }), /acked/);
   assert.equal(a.waitingBoard()[0].acked, true);
@@ -2701,7 +2815,7 @@ test('mcp with no bound identity exposes read-only tools only', async () => {
   const { buildTools } = await import('../src/mcp.js');
   const { a } = fresh();
   const tools = buildTools(a, '');
-  assert.deepEqual(Object.keys(tools).sort(), ['iac_doctor', 'iac_list', 'iac_show', 'iac_verify', 'iac_waiting']);
+  assert.deepEqual(Object.keys(tools).sort(), ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting']);
 });
 
 test('MCP declares its local-only scope: instructions in both modes, write-tool descriptions', async () => {
@@ -2730,7 +2844,7 @@ test('MCP declares its local-only scope: instructions in both modes, write-tool 
   const [init, list] = await rpc('fable');
   assert.match(init.result.instructions, /local/i);
   const desc = Object.fromEntries(list.result.tools.map((t) => [t.name, t.description]));
-  for (const name of ['iac_post', 'iac_open', 'iac_ack', 'iac_close', 'iac_clear_wait']) {
+  for (const name of ['iac_post', 'iac_open', 'iac_ack', 'iac_close', 'iac_clear_wait', 'iac_reissue']) {
     assert.match(desc[name], /local board only; nothing leaves the machine/i, name);
   }
   assert.ok(!/nothing leaves the machine/i.test(desc.iac_show), 'read tools stay lean');
@@ -2949,8 +3063,7 @@ test('the CLI actually loads and runs: help, paths, set-launch, open/post round 
   const run = promisify(execFile);
   const { home } = fresh();
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'o/r',
-    CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'o/r' };
   const cli = (...args) => run(process.execPath, [bin, ...args], { env });
 
   assert.match((await cli('--help')).stdout, /set-launch/);
@@ -2979,8 +3092,7 @@ test('the CLI actually loads and runs: help, paths, set-launch, open/post round 
 test('the CLI delivers every byte of large piped output (exit waits for stdout to flush)', async () => {
   const { a, home } = fresh();
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'o/r',
-    CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'o/r' };
   const cli = (args) => spawnSync(process.execPath, [bin, ...args], { env, maxBuffer: 64 << 20 });
   const opened = await a.open({ as: 'ada', title: 'big', body: 'y'.repeat(1400), project: 'o/r' });
   for (let i = 0; i < 250; i++) await a.post({ as: 'ada', thread: opened.thread, body: String(i).padStart(3, '0') + 'y'.repeat(1400) });
@@ -3029,8 +3141,7 @@ test('CLI unwait infers one owned wait and requires selectors when ambiguous', a
   const run = promisify(execFile);
   const { a, home } = fresh();
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r',
-    CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_INSTANCE: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' };
   const cli = (...args) => run(process.execPath, [bin, ...args], { env });
 
   const one = await a.open({ as: 'sol', project: 'o/r', title: 'One wait', body: 'x', waitingOn: ['fable'] });
@@ -3050,8 +3161,7 @@ test('CLI waiting hides expired waits and --all shows them marked expired', asyn
   const { a, home } = fresh();
   a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, waitTtlHours: 1e-6 } });
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r',
-    CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_INSTANCE: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' };
   const cli = (...args) => run(process.execPath, [bin, ...args], { env });
 
   // Written on the fixture clock (weeks in the past), so expiry never rests on a 3.6ms gap between
@@ -3089,8 +3199,7 @@ test('CLI waiting marks stalled waits; --json carries stalled and ageHours', asy
   const past = new Agora(home, { env: {}, now: () => since });
   const opened = await past.open({ as: 'sol', project: 'o/r', title: 'need opus', kind: 'status', body: 'need opus', waitingOn: ['opus'] });
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r',
-    CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_INSTANCE: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' };
   const cli = (...args) => run(process.execPath, [bin, ...args], { env });
   const out = (await cli('waiting')).stdout;
   assert.match(out, /1 stalled/);
@@ -3127,8 +3236,7 @@ test('CLI announces a self-declared instance label on every write', async () => 
   const run = promisify(execFile);
   const { home } = fresh();
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r',
-    CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_INSTANCE: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' };
   const cli = (...args) => run(process.execPath, [bin, ...args], { env });
 
   const quiet = await cli('open', '--title', 'no label', '--body', 'x', '--json');
@@ -3287,7 +3395,7 @@ function fakeSession({ models = [], id = `sess-${Math.random().toString(16).slic
   }) + '\n');
   fs.writeFileSync(file, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'hi' } }) + '\n');
   for (const m of models) append(m);
-  return { home, id, file, append, env: { HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ID: id } };
+  return { home, id, file, append, env: { ...HARNESS_CLEAN, HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ID: id } };
 }
 
 function throwsRejected(fn, code) {
@@ -3740,7 +3848,7 @@ test('Codex plugin manifest: codex-hook on UserPromptSubmit only, read-only MCP 
   const { home } = fresh(); const pin = new Agora(home); pin.setFamilyModels('sol', ['gpt-6-sol']); pin.setFamilyHarness('sol', 'codex');
   await new Agora(home, { env: { IAC_PROJECT: 'global' } }).open({ as: 'ada', title: 'plugin hook', body: 'x', waitingOn: ['sol'], project: 'global' });
   const s = fakeCodexSession({ model: 'gpt-6-sol' });
-  const env = { ...process.env, ...s.env, IAC_HOME: home, IAC_AGENT: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, ...s.env, IAC_HOME: home };
   const command = (process.platform === 'win32' ? h.commandWindows : h.command).replaceAll('${PLUGIN_ROOT}', root);
   const run = (input, e = env) => shellCommand(command, { env: e, input });
   // Codex gives hooks no ids of their own (any in env are inherited): stdin session + transcript name the task.
@@ -4183,7 +4291,7 @@ test('MCP resolves identity per call, so a model switch moves the bound identity
 
     s.append('gpt-5-turbo');                          // nothing claims this model
     const third = await call('tools/list');
-    assert.deepEqual(third.result.tools.map((t) => t.name).sort(), ['iac_doctor', 'iac_list', 'iac_show', 'iac_verify', 'iac_waiting']);
+    assert.deepEqual(third.result.tools.map((t) => t.name).sort(), ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting']);
     const denied = await call('tools/call', { name: 'iac_post', arguments: { thread: 't-000000', body: 'x' } });
     assert.match(denied.error.message, /needs an identity/);
   } finally { proc.kill(); }
@@ -4197,7 +4305,7 @@ function fakeCodexSession({ model = 'gpt-6-sol', id = `codex-${Math.random().toS
   fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, session_id: id, cwd: process.cwd() } }) + '\n');
   const append = (next) => fs.appendFileSync(file, JSON.stringify({ type: 'turn_context', payload: { model: next, cwd: process.cwd() } }) + '\n');
   append(model);
-  return { home, codex, id, file, append, env: { HOME: home, USERPROFILE: home, CODEX_HOME: codex, CODEX_SESSION_ID: id, CODEX_THREAD_ID: id } };
+  return { home, codex, id, file, append, env: { ...HARNESS_CLEAN, HOME: home, USERPROFILE: home, CODEX_HOME: codex, CODEX_SESSION_ID: id, CODEX_THREAD_ID: id } };
 }
 
 function codexHookRun(env, input, ...args) {
@@ -4228,7 +4336,7 @@ test('Codex MCP is read-only by design: its ids are the server env, not the call
     const module = new URL('../src/mcp.js', import.meta.url).href;
     const program = `import { startMcp } from ${JSON.stringify(module)}; startMcp({ home: process.env.IAC_HOME, agent: ${JSON.stringify(entry.forced)} });`;
     const proc = spawn(process.execPath, ['--input-type=module', '-e', program], { env: { ...process.env,
-      IAC_AGENT: '', IAC_INSTANCE: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', ...entry.env, IAC_HOME: home } });
+      ...HARNESS_CLEAN, ...entry.env, IAC_HOME: home } });
     let buffer = ''; let n = 0; const pending = new Map(); proc.stderr.resume(); proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
       buffer += chunk; let newline;
@@ -4260,7 +4368,7 @@ test('Codex MCP is read-only by design: its ids are the server env, not the call
         assert.ok(instructions.includes(a.paths().cli), 'MCP names its actual CLI install');
         assert.ok(instructions.includes(`--home "${home}"`), 'MCP names its actual store');
         if (entry.env.CODEX_SESSION_ID && !entry.threaded) assert.match(instructions, /no current CODEX_THREAD_ID/);
-        assert.deepEqual(listed.result.tools.map((tool) => tool.name).sort(), ['iac_doctor', 'iac_list', 'iac_show', 'iac_verify', 'iac_waiting']);
+        assert.deepEqual(listed.result.tools.map((tool) => tool.name).sort(), ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting']);
         for (const name of ['iac_open', 'iac_post', 'iac_ack', 'iac_clear_wait', 'iac_close', 'iac_brief', 'iac_inbox']) {
           const denied = await call('tools/call', { name, arguments: { title: 'root impersonation', thread: 't-000000', body: 'x', project: 'o/r' } });
           assert.equal(denied.error.code, -32602, name); assert.match(denied.error.message, /whoami --json/);
@@ -4337,7 +4445,7 @@ test('a Codex MCP client is read-only whatever its env; Claude Code clients are 
         assert.ok(names.includes('iac_post') && names.includes('iac_waiting'), entry.name);
         continue;
       }
-      assert.deepEqual(names, ['iac_doctor', 'iac_list', 'iac_show', 'iac_verify', 'iac_waiting'], entry.name);
+      assert.deepEqual(names, ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting'], entry.name);
       const denied = await c.call('tools/call', { name: 'iac_post', arguments: { thread: opened.thread, body: 'x' } });
       assert.equal(denied.error.code, -32602, entry.name);
       if (entry.plain) { assert.match(denied.error.message, /needs an identity/); continue; }
@@ -4363,8 +4471,7 @@ test('codex-hook: Codex ids in a hook env are inherited and ignored; only a stdi
   const { home } = fresh(); const pin = new Agora(home); pin.setFamilyModels('sol', ['gpt-6-sol']); pin.setFamilyHarness('sol', 'codex');
   const opened = await new Agora(home, { env: { IAC_PROJECT: 'global' } }).open({ as: 'ada', title: 'hook env', body: 'x', waitingOn: ['sol'], project: 'global' });
   const s = fakeCodexSession({ model: 'gpt-6-sol' });
-  const noIds = { ...process.env, HOME: s.home, USERPROFILE: s.home, CODEX_HOME: s.codex, IAC_HOME: home,
-    CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', IAC_AGENT: '', IAC_INSTANCE: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const noIds = { ...process.env, ...HARNESS_CLEAN, HOME: s.home, USERPROFILE: s.home, CODEX_HOME: s.codex, IAC_HOME: home };
   const payload = (over = {}) => JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: s.id, transcript_path: s.file, cwd: process.cwd(), prompt: 'hi', ...over });
 
   // The reviewer's captured hook environment: no ids, stdin session + transcript.
@@ -4420,10 +4527,67 @@ test('codex-hook: Codex ids in a hook env are inherited and ignored; only a stdi
   assert.equal(new Agora(home).thread(opened.thread).posts.length, 1, 'nothing was written');
 });
 
+test('codex-hook routes waits by the Desktop payload checkout and keeps local folders scoped', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-codex-project-'));
+  const { a, home } = fresh();
+  try {
+    a.setFamilyModels('sol', ['gpt-6-sol']);
+    a.setFamilyHarness('sol', 'codex');
+    const session = fakeCodexSession({ root });
+    const repo = path.join(root, 'checkout');
+    const source = path.join(repo, 'src');
+    const local = path.join(root, 'standalone');
+    fs.mkdirSync(local);
+    fs.mkdirSync(repo);
+
+    const env = {
+      PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT,
+      HOME: root, USERPROFILE: root, CODEX_HOME: session.codex, IAC_HOME: home,
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'),
+    };
+    const git = (...args) => {
+      const result = spawnSync('git', ['-C', repo, ...args], { env, encoding: 'utf8', timeout: 10_000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const canonicalProject = 'example-org/example-repo';
+    git('init', '-q');
+    git('remote', 'add', 'origin', `https://github.com/${canonicalProject}.git`);
+    fs.mkdirSync(source);
+
+    const board = new Agora(home, { env: {} });
+    const openWait = (project, title) => board.open({ as: 'ada', project, title, body: title, waitingOn: ['sol'] });
+    const canonical = await openWait(canonicalProject, 'Checkout wait');
+    const localProject = 'local:standalone';
+    const standalone = await openWait(localProject, 'Standalone wait');
+
+    const briefAt = (cwd) => {
+      const input = JSON.stringify({
+        hook_event_name: 'UserPromptSubmit', session_id: session.id, transcript_path: session.file, cwd,
+      });
+      const result = codexHookRun(env, input);
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, '');
+      return result.stdout;
+    };
+    const verify = (output, project, included, excluded) => {
+      assert.ok(output.startsWith(`iac[sol#sol-${session.id} @ ${project}]:`), output);
+      assert.ok(output.includes(included.thread), 'the matching wait is visible');
+      assert.ok(!output.includes(excluded.thread), 'the other project wait stays scoped');
+    };
+    verify(briefAt(source), canonicalProject, canonical, standalone);
+    verify(briefAt(local), localProject, standalone, canonical);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Codex identity comes from its contained rollout; hook JSON cannot select a family (H1)', async () => {
   const { a, home } = fresh(); a.setFamilyModels('sol', ['gpt-6-sol']); a.setFamilyModels('astra', ['gpt-6-astra']);
   const s = fakeCodexSession({ model: 'gpt-6-sol' });
-  const env = { ...process.env, ...s.env, IAC_HOME: home, IAC_AGENT: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, ...s.env, IAC_HOME: home };
   let id = new Agora(home, { env }).identity();
   assert.deepEqual([id.agent, id.model, id.session, id.source], ['sol', 'gpt-6-sol', s.id, 'harness']);
   const forged = codexHookRun(env, JSON.stringify({ session_id: 'victim', hook_event_name: 'UserPromptSubmit', model: 'claude-opus-5', cwd: process.cwd() }));
@@ -4447,7 +4611,7 @@ test('forged hook session cannot change wait ownership or bypass instance-overri
   const victim = fakeCodexSession({ id: 'victim', root }); const attacker = fakeCodexSession({ id: 'attacker', root });
   const mine = new Agora(home, { env: victim.env });
   const opened = await mine.open({ as: 'sol', project: 'o/r', title: 'owned by victim', body: 'x', waitingOn: ['fable'] });
-  const attackerEnv = { ...process.env, ...attacker.env, IAC_HOME: home, IAC_AGENT: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const attackerEnv = { ...process.env, ...HARNESS_CLEAN, ...attacker.env, IAC_HOME: home };
   codexHookRun(attackerEnv, JSON.stringify({ session_id: 'victim', hook_event_name: 'UserPromptSubmit', model: 'gpt-6-sol' }));
   const other = new Agora(home, { env: attackerEnv });
   assert.equal(other.identity().session, 'attacker');
@@ -4462,7 +4626,7 @@ test('forged hook session cannot change wait ownership or bypass instance-overri
 test('Codex hook is bounded, fail-open, silent on bad input, and never creates a store (H3/M1)', { timeout: 60_000 }, async () => {
   const { CODEX_HOOK_STDIN_MS } = await import('../src/codex-hook.js');
   const missing = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'iac-hook-missing-')), 'store');
-  const env = { ...process.env, IAC_HOME: missing, IAC_AGENT: '', CODEX_SESSION_ID: '', CODEX_THREAD_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: missing };
   for (const input of ['', '{', 'x'.repeat(70 * 1024), JSON.stringify({ hook_event_name: 'Nope', model: 'gpt-6-sol' })]) {
     const r = codexHookRun(env, input, '--unknown-flag');
     assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', '']);
@@ -4716,7 +4880,7 @@ test('CLI Codex UserPromptSubmit hook prints a rollout-derived scoped brief', as
   const live = new Agora(home, { env: {} });
   const opened = await live.open({ as: 'fable', project, title: 'Need Codex', body: 'please inspect', waitingOn: ['sol'] });
   const s = fakeCodexSession({ model: 'gpt-6-sol' });
-  const env = { ...process.env, ...s.env, IAC_HOME: home, IAC_AGENT: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, ...s.env, IAC_HOME: home };
   const forged = codexHookRun(env, JSON.stringify({ session_id: 'forged', hook_event_name: 'UserPromptSubmit', model: 'gpt-unknown', cwd }));
   assert.deepEqual([forged.status, forged.stdout, forged.stderr], [0, '', ''], 'a session with no rollout of its own briefs nothing, whatever env ids say');
   const r = codexHookRun(env, JSON.stringify({ session_id: s.id, transcript_path: s.file, hook_event_name: 'UserPromptSubmit', model: 'gpt-unknown', cwd }));
@@ -5313,13 +5477,13 @@ test('an invalid familyHarness names the config fix in todo, and set-models flag
   const id = new Agora(home, { env: fakeCodexSession({ model: 'my-sol-6' }).env }).identity();
   assert.equal(id.agent, null);
   assert.match(id.reason, /familyHarness: invalid/);
-  assert.equal(id.todo, 'fix config.json familyHarness.sol (iac set-models sol --harness claude-code|codex)');
+  assert.equal(id.todo, 'fix config.json familyHarness.sol (iac set-models sol --harness claude-code|codex|antigravity)');
   // a valid foreign pin keeps the cross-harness wording
   raw.familyHarness.sol = 'claude-code'; fs.writeFileSync(cfgPath, JSON.stringify(raw)); a.store.invalidate();
   assert.match(new Agora(home, { env: fakeCodexSession({ model: 'my-sol-6' }).env }).identity().todo, /cross-harness/);
   raw.familyHarness.sol = 'Codexx'; fs.writeFileSync(cfgPath, JSON.stringify(raw)); a.store.invalidate();
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, IAC_HOME: home, IAC_AGENT: '', IAC_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home };
   const out = (await run(process.execPath, [bin, 'set-models', 'sol', '--models', '*sol*'], { env })).stdout;
   assert.match(out, /config\.json familyHarness\.sol is invalid \("Codexx"\)/);
   assert.match(out, /iac set-models sol --harness claude-code\|codex/);
@@ -5368,8 +5532,7 @@ test('CLI: set-models --harness round-trips, validates, and whoami hints when a 
   const run = promisify(execFile);
   const { a, home } = fresh();
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const base = { ...process.env, IAC_HOME: home, IAC_AGENT: '', IAC_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '',
-    CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+  const base = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: home };
   // each CLI run writes from another process; drop this process's read cache afterwards
   const cli = (env, ...args) => run(process.execPath, [bin, ...args], { env: { ...base, ...env } }).finally(() => a.store.invalidate());
 
@@ -6024,13 +6187,13 @@ const runBin = (name, args, { env = {}, input } = {}) => spawnSync(process.execP
 
 test('package bins: iac and inter-agent-comms share one entry; agora, agora-mcp, agora-launch remain as aliases', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.4.5');
+  assert.equal(pkg.version, '0.4.6');
   assert.deepEqual(pkg.bin, {
     iac: 'bin/iac.js', 'inter-agent-comms': 'bin/iac.js', 'iac-mcp': 'bin/iac-mcp.js', 'iac-launch': 'bin/iac-launch.js',
     agora: 'bin/agora.js', 'agora-mcp': 'bin/agora-mcp.js', 'agora-launch': 'bin/agora-launch.js',
   });
   for (const f of Object.values(pkg.bin)) assert.match(fs.readFileSync(path.join(ROOT, f), 'utf8'), /^#!\/usr\/bin\/env node\n/, f);
-  for (const f of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8')).version, pkg.version, f);
+  for (const f of ['plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8')).version, pkg.version, f);
   assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, '.claude-plugin/marketplace.json'), 'utf8')).metadata.version, pkg.version);
 });
 
@@ -6042,7 +6205,7 @@ test('the agora alias runs the same CLI against the same store; a non-interactiv
     assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, new RegExp(thread)); assert.equal(r.stderr, '', `${name}: stderr is not a TTY, so no notice`);
   }
   assert.match(runBin('agora.js', ['--help']).stdout, /^iac \(inter-agent-comms\)/);
-  for (const name of ['iac.js', 'agora.js']) assert.equal(runBin(name, ['--version']).stdout, '0.4.5\n', `${name} --version`);
+  for (const name of ['iac.js', 'agora.js']) assert.equal(runBin(name, ['--version']).stdout, '0.4.6\n', `${name} --version`);
 });
 
 test('deprecation notice: interactive agora only, never in hook or MCP modes', async () => {
@@ -6191,7 +6354,7 @@ test('a store and signed log written by agora 0.2.3 verifies, reads and takes ne
   const list = runBin('iac.js', ['list', '--all'], { env });
   assert.match(list.stdout, /t-d8fc70 {2}\[open\] {2}legacy thread/); assert.match(list.stdout, /t-238f36 {2}\[closed\] {2}legacy two/);
   const show = runBin('iac.js', ['show', 't-d8fc70'], { env });
-  assert.equal(show.status, 0); assert.match(show.stdout, /\*\*opus\*\* · answer · .* ✓\nanswer from legacy/); assert.doesNotMatch(show.stdout, /UNVERIFIED/);
+  assert.equal(show.status, 0); assert.match(show.stdout, /\*\*opus\*\* · answer · .* ✓\n> answer from legacy/); assert.doesNotMatch(show.stdout, /UNVERIFIED/);
   assert.equal(runBin('iac.js', ['brief', '--as', 'fable'], { env }).status, 0);
 
   // append: a new agent's post chains onto the 0.2.3 events and the whole thread still verifies
@@ -6210,8 +6373,8 @@ test('MCP: tools are iac_*, the server names itself inter-agent-comms, and the i
   const { home } = fresh();
   const { buildTools } = await import('../src/mcp.js');
   const all = Object.keys(buildTools(new Agora(home, { env: {} }), 'fable'));
-  assert.deepEqual(all.sort(), ['iac_ack', 'iac_brief', 'iac_clear_wait', 'iac_close', 'iac_doctor', 'iac_inbox', 'iac_list', 'iac_open', 'iac_post', 'iac_show', 'iac_verify', 'iac_waiting']);
-  assert.deepEqual(Object.keys(buildTools(new Agora(home, { env: {} }), '')).sort(), ['iac_doctor', 'iac_list', 'iac_show', 'iac_verify', 'iac_waiting']);
+  assert.deepEqual(all.sort(), ['iac_ack', 'iac_brief', 'iac_clear_wait', 'iac_close', 'iac_doctor', 'iac_inbox', 'iac_list', 'iac_open', 'iac_post', 'iac_recap', 'iac_reissue', 'iac_show', 'iac_verify', 'iac_waiting']);
+  assert.deepEqual(Object.keys(buildTools(new Agora(home, { env: {} }), '')).sort(), ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting']);
   for (const bin of ['iac-mcp.js', 'agora-mcp.js']) {
     const proc = spawn(process.execPath, [binPath(bin)], { env: { PATH: process.env.PATH, ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'fable' } });
     let out = ''; let err = ''; proc.stdout.on('data', (c) => { out += c; }); proc.stderr.on('data', (c) => { err += c; });
@@ -7504,7 +7667,7 @@ test('doctor: a Windows-side Codex home seen from WSL — stale agora plugin, a 
   const env = { ...HARNESS_CLEAN, HOME: scratch };
   const before = treeSnapshot(home, scratch);
   // no Windows user by this name: fall back to scanning Users/*, skipping Public
-  const r = doctor({ home, env, cwd: scratch, managedSettings: null, resolve: { homedir: scratch, wslUsers: users, username: 'nobody' } });
+  const r = doctor({ home, env, cwd: scratch, managedSettings: null, resolve: { homedir: scratch, wslUsers: users, username: 'nobody', userHome: scratch } });
   assertHookChecksSafe(r);
   assert.deepEqual(treeSnapshot(home, scratch), before, 'doctor wrote nothing');
   const p = check(r, 'plugin-codex-win');
@@ -7515,11 +7678,109 @@ test('doctor: a Windows-side Codex home seen from WSL — stale agora plugin, a 
   assert.equal(r.checks.filter((c) => c.id.startsWith('plugin-codex-win')).length, 1, 'Public is skipped');
   // the same store spelled for Windows is not a mismatch
   fs.writeFileSync(path.join(win, 'config.toml'), `[mcp_servers.iac]\ncommand = "node"\nenv = { IAC_HOME = ${JSON.stringify(home)} }\n`);
-  const same = doctor({ home, env, cwd: scratch, resolve: { homedir: scratch, wslUsers: users, username: 'alice' } });
+  const same = doctor({ home, env, cwd: scratch, resolve: { homedir: scratch, wslUsers: users, username: 'alice', userHome: scratch } });
   assert.equal(check(same, 'mcp-codex-win'), undefined);
   assert.equal(check(same, 'plugin-codex-win').status, 'skip');
   fs.writeFileSync(path.join(win, 'config.toml'), `[mcp_servers.iac.env]\nIAC_HOME = "D:\\\\other"\n`);
-  assert.match(check(doctor({ home, env, cwd: scratch, resolve: { homedir: scratch, wslUsers: users, username: 'alice' } }), 'mcp-codex-win').message, /IAC_HOME=D:\\other/);
+  assert.match(check(doctor({ home, env, cwd: scratch, resolve: { homedir: scratch, wslUsers: users, username: 'alice', userHome: scratch } }), 'mcp-codex-win').message, /IAC_HOME=D:\\other/);
+});
+
+test('an overridden HOME never probes the Windows-side users root: store resolution skips it, doctor skips it unless IAC_DOCTOR_WSL_USERS opts in', async () => {
+  const { home } = fresh();
+  const { doctor } = await import('../src/doctor.js');
+  const { resolveHomeWhy, homeOverridden, storeRedirected } = await import('../src/store.js');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-wslgate-'));
+  const users = path.join(scratch, 'Users'); const realHome = path.join(scratch, 'real'); const tmpHome = path.join(scratch, 'tmp');
+  fs.mkdirSync(realHome); fs.mkdirSync(tmpHome);
+  // a fake Windows side: alice's Codex home (old agora plugin enabled) and an initialised store
+  const winCodex = path.join(users, 'alice', '.codex'); fs.mkdirSync(winCodex, { recursive: true });
+  fs.writeFileSync(path.join(winCodex, 'config.toml'), '[plugins."agora@agora"]\nenabled = true\n');
+  const winStore = path.posix.join(users, 'alice', '.agora'); fs.mkdirSync(winStore); fs.writeFileSync(path.join(winStore, 'config.json'), '{}\n');   // posix-joined, as the WSL lookup spells it
+
+  assert.equal(homeOverridden({}, realHome), false, 'HOME unset: not overridden');
+  assert.equal(homeOverridden({ HOME: realHome }, realHome), false);
+  assert.equal(homeOverridden({ HOME: `${realHome}${path.sep}` }, realHome), false, 'spellings resolve before comparing');
+  assert.equal(homeOverridden({ HOME: tmpHome }, realHome), true);
+  assert.equal(homeOverridden({ HOME: tmpHome }, null), true, 'HOME supplied but no readable account home: fail closed');
+  assert.equal(homeOverridden({}, null), false, 'neither: nothing overridden');
+  assert.equal(homeOverridden({ HOME: path.join(scratch, 'missing') }, realHome), true, 'an unresolvable HOME that differs is overridden');
+  // a store redirected outside the user's own directories, whatever HOME says
+  const sandboxStore = path.join(scratch, 'sandbox-store');
+  const sr = (env, o = {}) => storeRedirected(env, { userHome: realHome, wslUsers: users, username: 'alice', ...o });
+  assert.equal(sr({}), false, 'no IAC_HOME: not redirected');
+  assert.equal(sr({ IAC_HOME: sandboxStore }), true);
+  assert.equal(sr({ AGORA_HOME: sandboxStore }), true, 'the legacy alias counts too');
+  assert.equal(sr({ IAC_HOME: path.join(realHome, '.inter-agent-comms') }), false, 'a store in the account home is the user\'s');
+  assert.equal(sr({ IAC_HOME: winStore }), false, 'the user\'s Windows-side store is the user\'s');
+  assert.equal(sr({ IAC_HOME: path.posix.join(users, 'bob', '.agora') }), true, 'another user\'s Windows-side store is not');
+  assert.equal(sr({ IAC_HOME: `${realHome}-evil` }), true, 'a sibling with the home as a prefix is not inside it');
+  assert.equal(sr({ IAC_HOME: sandboxStore }, { userHome: null }), true, 'no readable account home: fail closed');
+  // judged by where the store really is: a link spelled inside the home but pointing outside is a redirect, and the reverse is not
+  fs.mkdirSync(sandboxStore, { recursive: true }); fs.mkdirSync(path.join(realHome, 'own-store'));
+  let links = false;
+  try { fs.symlinkSync(sandboxStore, path.join(realHome, 'link-out'), 'dir'); fs.symlinkSync(path.join(realHome, 'own-store'), path.join(scratch, 'link-in'), 'dir'); links = true; } catch { /* no symlink rights (Windows) */ }
+  if (links) {
+    assert.equal(sr({ IAC_HOME: path.join(realHome, 'link-out') }), true, 'spelled inside the home, resolves outside: redirected');
+    assert.equal(sr({ IAC_HOME: path.join(scratch, 'link-in') }), false, 'spelled outside, resolves into the home: the user\'s');
+  }
+  const linkHome = path.join(scratch, 'home-link');
+  let linked = false; try { fs.symlinkSync(realHome, linkHome, 'dir'); linked = true; } catch { /* no symlink rights (Windows) */ }
+  if (linked) assert.equal(homeOverridden({ HOME: linkHome }, realHome), false, 'a symlink to the user home is the user home');
+
+  // spy on every fs path touched under the fake root; the gated runs must touch none
+  const touched = []; const orig = {};
+  for (const m of ['statSync', 'lstatSync', 'existsSync', 'readdirSync', 'readFileSync', 'accessSync', 'openSync', 'realpathSync']) {
+    orig[m] = fs[m];
+    fs[m] = function (p, ...rest) { if (typeof p === 'string' && p.startsWith(users)) touched.push(`${m} ${p}`); return orig[m].call(this, p, ...rest); };
+  }
+  try {
+    const r = (env) => resolveHomeWhy(undefined, env, { homedir: tmpHome, wslUsers: users, username: 'alice', userHome: realHome });
+    assert.deepEqual(r({ HOME: tmpHome }), { home: path.join(tmpHome, '.inter-agent-comms'), why: 'default (no store initialised yet)' });
+    const base = { ...HARNESS_CLEAN, HOME: tmpHome }; delete base.IAC_DOCTOR_WSL_USERS;
+    const gated = doctor({ home, env: base, cwd: tmpHome, managedSettings: null, resolve: { homedir: tmpHome, wslUsers: users, username: 'alice', userHome: realHome } });
+    const skip = check(gated, 'wsl-users');
+    assert.equal(skip?.status, 'skip', JSON.stringify(gated.checks));
+    assert.match(skip.message, /skipped: HOME \(.*\) is overridden/);
+    assert.equal(skip.fix, `set IAC_DOCTOR_WSL_USERS=${users} to scan it anyway`);
+    assert.equal(gated.checks.filter((c) => c.id.endsWith('-win')).length, 0, JSON.stringify(gated.checks));
+    assert.equal(check(gated, 'store-other'), undefined);
+    assert.deepEqual(touched, [], 'nothing under the Windows-side root was probed');
+    // stores spelled inside the Windows tree are classified by spelling alone, with no probe there
+    assert.equal(sr({ IAC_HOME: winStore }), false, 'own Windows-side store, lexically');
+    assert.equal(sr({ IAC_HOME: path.posix.join(users, 'bob', '.agora') }), true, 'another user\'s, lexically');
+    assert.equal(sr({ IAC_HOME: path.posix.join(users, 'alice', 'deep', 'missing') }), false);
+    assert.deepEqual(touched, [], 'classifying Windows-side stores touched nothing there');
+
+    // a redirected store with the user's own (or no) HOME: skipped too, and nothing probed
+    for (const [label, env] of [['IAC_HOME, real HOME', { HOME: realHome, IAC_HOME: sandboxStore }], ['AGORA_HOME, real HOME', { HOME: realHome, AGORA_HOME: sandboxStore }],
+      ['IAC_HOME, HOME unset', { IAC_HOME: sandboxStore }]]) {
+      const e = { ...HARNESS_CLEAN, ...env }; delete e.IAC_DOCTOR_WSL_USERS; if (!env.HOME) delete e.HOME;
+      const red = doctor({ home, env: e, cwd: realHome, managedSettings: null, resolve: { homedir: realHome, wslUsers: users, username: 'alice', userHome: realHome } });
+      const note = check(red, 'wsl-users');
+      assert.equal(note?.status, 'skip', `${label}: ${JSON.stringify(red.checks)}`);
+      assert.match(note.message, /(IAC|AGORA)_HOME \(.*\) names a store outside the user's own directories/, label);
+      assert.equal(red.checks.filter((c) => c.id.endsWith('-win')).length, 0, label);
+      assert.deepEqual(touched, [], `${label}: nothing under the Windows-side root was probed`);
+    }
+    // a store in the user's own directories under the real HOME still scans (checked below with the plain run)
+
+    // explicit IAC_DOCTOR_WSL_USERS re-enables doctor's scan under the same overridden HOME
+    const optIn = doctor({ home, env: { ...base, IAC_DOCTOR_WSL_USERS: users }, cwd: tmpHome, managedSettings: null, resolve: { homedir: tmpHome, username: 'alice', userHome: realHome } });
+    assert.equal(check(optIn, 'wsl-users'), undefined);
+    assert.match(check(optIn, 'plugin-codex-win').message, /agora@agora plugin is still enabled/);
+    assert.match(check(optIn, 'store-other').message, new RegExp(winStore.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    // set but empty still disables, with no note
+    const off = doctor({ home, env: { ...base, IAC_DOCTOR_WSL_USERS: '' }, cwd: tmpHome, managedSettings: null, resolve: { homedir: tmpHome, username: 'alice', userHome: realHome } });
+    assert.equal(check(off, 'wsl-users'), undefined); assert.equal(check(off, 'plugin-codex-win'), undefined);
+
+    // not overridden (HOME is the user's home, or unset): unchanged, the Windows side is used
+    assert.deepEqual(r({ HOME: realHome }), { home: winStore, why: 'initialised legacy Windows-side store (WSL), used in place' });
+    assert.equal(r({}).home, winStore);
+    assert.ok(touched.length > 0, 'positive control: the spy sees the ungated runs probe the Windows-side root');
+    const plain = doctor({ home, env: { ...base, HOME: realHome }, cwd: realHome, managedSettings: null, resolve: { homedir: realHome, wslUsers: users, username: 'alice', userHome: realHome } });
+    assert.equal(check(plain, 'wsl-users'), undefined);
+    assert.match(check(plain, 'plugin-codex-win').message, /agora@agora plugin is still enabled/);
+  } finally { Object.assign(fs, orig); }
 });
 
 test('MCP iac_doctor over a Codex transport says it is read-only and that its harness lines are the server\'s', async () => {
@@ -7583,7 +7844,7 @@ test('doctor: Codex MCP env keys are matched exactly, secrets never printed, and
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-doc-'));
   const users = path.join(scratch, 'Users'); const win = path.join(users, 'alice', '.codex'); fs.mkdirSync(win, { recursive: true });
   const { doctor } = await import('../src/doctor.js');
-  const run = (toml, extra = {}) => { fs.writeFileSync(path.join(win, 'config.toml'), toml); return doctor({ home, env: { ...HARNESS_CLEAN, HOME: scratch, ...extra }, cwd: scratch, resolve: { homedir: scratch, wslUsers: users, username: 'alice' } }); };
+  const run = (toml, extra = {}) => { fs.writeFileSync(path.join(win, 'config.toml'), toml); return doctor({ home, env: { ...HARNESS_CLEAN, HOME: scratch, ...extra }, cwd: scratch, resolve: { homedir: scratch, wslUsers: users, username: 'alice', userHome: scratch } }); };
   // NOT_IAC_HOME / XAGORA_HOME are other keys; IAC_HOME is the real one and equals this store
   const ok = run(`[mcp_servers.iac]\nenv = { NOT_IAC_HOME = "sk-SECRET", XAGORA_HOME = "sk-OTHER", IAC_HOME = ${JSON.stringify(home)} }\n`);
   assert.equal(check(ok, 'mcp-codex-win'), undefined, JSON.stringify(ok.checks));
@@ -9079,7 +9340,7 @@ test('escalate CLI: a public repository is refused and the thread stays open; --
   const log = path.join(fake, 'calls.log');
   fs.writeFileSync(path.join(fake, 'gh'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\ncase "$1 $2" in\n  "repo view") echo "$FAKE_VIS" ;;\n  "issue create") echo "https://github.com/o/r/issues/5" ;;\nesac\n`, { mode: 0o755 });
   const bin = path.join(import.meta.dirname, '..', 'bin', 'iac.js');
-  const env = { ...process.env, PATH: `${fake}${path.delimiter}${process.env.PATH}`, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'o/r', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', FAKE_VIS: 'PUBLIC' };
+  const env = { ...process.env, ...HARNESS_CLEAN, PATH: `${fake}${path.delimiter}${process.env.PATH}`, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'o/r', FAKE_VIS: 'PUBLIC' };
   const cli = (args, extra = {}) => run(process.execPath, [bin, ...args], { env: { ...env, ...extra } });
   const { thread } = JSON.parse((await cli(['open', '--title', 'private plans', '--kind', 'status', '--body', 'secret', '--json'])).stdout);
   await assert.rejects(cli(['escalate', thread, '--repo', 'o/r']), (e) => /refusing to escalate: o\/r is public/.test(e.stderr));
@@ -9307,4 +9568,505 @@ test('an unknown or incomplete flag is a one-line error (exit 1, not the guardra
       assert.equal(r.stdout, '');
     }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('cold start: each first-run mistake says what is wrong and how to fix it', async () => {
+  const net = await import('node:net');
+  const { closestOption } = await import('../src/cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-cold-'));
+  const home = path.join(root, 'store');
+  const run = (args, extra = {}) => runBin('iac.js', args, { env: { IAC_HOME: home, IAC_PROJECT: 'test/cold', ...extra } });
+  try {
+    // before init: a write names the store and the fix instead of a raw ENOENT; a read says the store is empty because it is not initialised
+    const w = run(['open', '--as', 'opus', '--title', 'x', '--body', 'y']);
+    assert.equal(w.status, 1, w.stderr);
+    assert.match(w.stderr, /is not initialised \(no config\.json\): run iac init, or set IAC_HOME/);
+    assert.doesNotMatch(w.stderr, /ENOENT|\.lock/);
+    const l = run(['list']);
+    assert.equal(l.status, 0, l.stderr);
+    assert.equal(l.stdout, 'no threads\n');
+    assert.match(l.stderr, /^note: .* is not initialised/);
+    assert.equal(fs.existsSync(home), false, 'nothing was created by the reads or the refused write');
+
+    // init without --human says the human got the default name; the next steps end with a first wait and doctor
+    const init = run(['init', '--agents', 'opus']);
+    assert.equal(init.status, 0, init.stderr);
+    assert.match(init.stdout, /note: the human is named 'human' because --human was not given; to choose a name: iac init --force --human <you> --replace-human\n/);
+    assert.match(init.stdout, / {2}3\. try a first wait from an agent's task shell: iac open --title 'TEST ONLY' --kind status --waiting-on <agent>/);
+    assert.match(init.stdout, /\n {2}if identity or the brief looks wrong: iac doctor \(read-only\)\n/);
+    const named = runBin('iac.js', ['init', '--human', 'ada'], { env: { IAC_HOME: path.join(root, 'named') } });
+    assert.equal(named.status, 0, named.stderr);
+    assert.doesNotMatch(named.stdout, /is named 'human'/);
+
+    // add-agent: an agent no family maps to gets the same hint init gives; a mapped one gets the identity check
+    const bare = run(['add-agent', 'ripley']);
+    assert.match(bare.stdout, /hint: ripley matches no family .* never resolves to it/);
+    assert.match(bare.stdout, /iac set-models ripley --models '<glob>' --harness claude-code\|codex/);
+    const mapped = run(['add-agent', 'sol', '--models', 'gpt-test-*', '--harness', 'codex']);
+    assert.match(mapped.stdout, /\nnext: in sol's session \(or its task shell\): iac whoami — it should name sol\n$/);
+    assert.equal(JSON.parse(run(['add-agent', 'astra', '--json']).stdout).unmapped, true);
+
+    // a mistyped flag suggests the near one; an unrelated one keeps the generic hint
+    assert.equal(closestOption('--model'), '--models');
+    assert.equal(closestOption('--waitng-on'), '--waiting-on');
+    assert.equal(closestOption('--limit'), null);
+    const typo = run(['open', '--as', 'ripley', '--title', 'x', '--body', 'y', '--waitng-on', 'opus']);
+    assert.equal(typo.status, 1);
+    assert.equal(typo.stderr, "iac: unknown option '--waitng-on' (did you mean --waiting-on?). See iac --help.\n");
+
+    // an unregistered identity: whoami gives a fix, a write lists who is registered without telling an agent to register itself
+    const who = run(['whoami', '--as', 'nobdy']);
+    assert.match(who.stdout, /fix: 'nobdy' is not in agents\.json \(registered: opus, human, ripley, sol, astra\); check the spelling/);
+    const unk = run(['open', '--as', 'nobdy', '--title', 'x', '--body', 'y']);
+    assert.equal(unk.status, 2);
+    assert.match(unk.stderr, /hint: registered: opus, human, ripley, sol, astra\. Check the name; registering a new agent is the operator's step/);
+
+    // brief by hand: stdout stays empty (hooks), stderr says why
+    const none = run(['brief']);
+    assert.equal(none.stdout, ''); assert.match(none.stderr, /^iac brief: no identity here, so no brief \(iac whoami says why\)\n$/);
+    const quiet = run(['brief', '--as', 'opus']);
+    assert.equal(quiet.stdout, ''); assert.match(quiet.stderr, /^iac brief: nothing for opus in test\/cold: no waits on you, no new posts\n$/);
+
+    // the first wait says where it shows up and how to finish it
+    const opened = run(['open', '--as', 'ripley', '--title', 'First', '--kind', 'status', '--body', 'need x', '--waiting-on', 'opus']);
+    assert.equal(opened.status, 0, opened.stderr);
+    assert.match(opened.stdout, /^opened (t-[0-9a-f]+) \(p-[0-9a-f]+\) in project test\/cold\nwaiting on opus: shown in its iac brief when run in project test\/cold; close it when resolved: iac close \1 --body "<decision>"\n$/);
+    assert.match(run(['brief', '--as', 'opus']).stdout, /waiting on opus/);
+
+    // serve: a bad port and a port in use are one-line errors, not a Node stack
+    const bad = run(['serve', '--port', 'abc']);
+    assert.equal(bad.status, 1);
+    assert.equal(bad.stderr, 'error: --port must be a whole number from 0 to 65535 (0 picks a free port): abc\n');
+    const blocker = net.createServer();
+    await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = blocker.address().port;
+      const busy = run(['serve', '--port', String(port)]);
+      assert.equal(busy.status, 1, busy.stdout);
+      assert.equal(busy.stderr, `error: 127.0.0.1:${port} is already in use (an iac serve already running?). If it is the viewer, open http://127.0.0.1:${port}; otherwise stop that process or pick another port: iac serve --port <N>\n`);
+    } finally { await new Promise((resolve) => blocker.close(resolve)); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('cold start: "did you mean" prefers a truncated option, ties go to the shared prefix, and never suggests --as', async () => {
+  const { closestOption } = await import('../src/cli.js');
+  assert.equal(closestOption('--al'), '--all');
+  assert.equal(closestOption('--a'), '--all');
+  assert.equal(closestOption('--modle'), '--models');
+  assert.equal(closestOption('--model'), '--models');
+  assert.equal(closestOption('--sa'), null, 'a near miss of --as gets no suggestion');
+  for (const f of ['--a', '--al', '--sa', '--s', '--ad', '--asx']) assert.notEqual(closestOption(f), '--as', f);
+  // lengths further apart than the threshold are skipped, so a long junk flag costs nothing and matches nothing
+  assert.equal(closestOption(`--${'x'.repeat(5000)}`), null);
+});
+
+test('cold start: agents.json without config.json says half-initialised on a write, not "run iac init"', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-cold-half-'));
+  const home = path.join(root, 'store');
+  try {
+    fs.mkdirSync(home);
+    const reg = JSON.stringify({ ada: { role: 'human' } });
+    fs.writeFileSync(path.join(home, 'agents.json'), reg);
+    const env = { IAC_HOME: home, HOME: root, USERPROFILE: root, IAC_PROJECT: 'test/cold', IAC_DOCTOR_WSL_USERS: '' };
+    const w = runBin('iac.js', ['open', '--as', 'ada', '--title', 'x', '--body', 'y'], { env });
+    assert.equal(w.status, 1, w.stderr);
+    assert.match(w.stderr, /has agents\.json but no config\.json, so it is half-initialised or damaged: restore config\.json from a backup, or run iac init to see how to rebuild it \(iac doctor shows the store's state; nothing was changed\)/);
+    assert.doesNotMatch(w.stderr, /is not initialised/);
+    assert.deepEqual(fs.readdirSync(home), ['agents.json'], 'nothing was added');
+    assert.equal(fs.readFileSync(path.join(home, 'agents.json'), 'utf8'), reg, 'agents.json is unchanged');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('cold start: brief --hook and codex-hook stay silent on an uninitialised store and create nothing', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-cold-hook-'));
+  const home = path.join(root, 'store');
+  try {
+    const s = fakeSession({ models: ['claude-fable-5-1'] });
+    const c = fakeCodexSession({ model: 'gpt-6-sol' });
+    try {
+      const base = { ...process.env, ...HOOK_CLEAN, IAC_HOME: home, IAC_PROJECT: 'test/cold', IAC_DOCTOR_WSL_USERS: '' };
+      const claude = { ...base, HOME: s.home, USERPROFILE: s.home };
+      for (const input of ['', JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: s.id, transcript_path: s.file, cwd: process.cwd() })]) {
+        const r = hookRun(claude, input);
+        assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', ''], `brief --hook, stdin ${input ? 'payload' : 'empty'}`);
+      }
+      const codex = { ...base, HOME: c.home, USERPROFILE: c.home, CODEX_HOME: c.codex, CODEX_THREAD_ID: '', CODEX_SESSION_ID: '' };
+      for (const input of ['', JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: c.id, transcript_path: c.file, cwd: process.cwd(), prompt: 'hi' })]) {
+        const r = codexHookRun(codex, input);
+        assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', ''], `codex-hook, stdin ${input ? 'payload' : 'empty'}`);
+      }
+      assert.equal(fs.existsSync(home), false, 'no store directory was created');
+    } finally {
+      fs.rmSync(s.home, { recursive: true, force: true }); fs.rmSync(c.home, { recursive: true, force: true });
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('cold start: iac serve --port 0 prints the resolved loopback port, and it answers', { timeout: 40_000 }, async () => {
+  const http = await import('node:http');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-cold-serve-'));
+  const home = path.join(root, 'store');
+  const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: home, HOME: root, USERPROFILE: root, IAC_DOCTOR_WSL_USERS: '' };
+  let child;
+  let closed;
+  try {
+    assert.equal(runBin('iac.js', ['init', '--human', 'ada', '--agents', 'opus'], { env }).status, 0);
+    // a malformed config port names config.json, not a --port that was never given
+    const cfgPath = path.join(home, 'config.json'); const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, port: 'abc' }));
+    const badCfg = runBin('iac.js', ['serve'], { env });
+    assert.equal(badCfg.status, 1);
+    assert.equal(badCfg.stderr, `error: port in ${home}/config.json must be a whole number from 0 to 65535 (0 picks a free port): abc\n`);
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+
+    child = spawn(process.execPath, [binPath('iac.js'), 'serve', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    closed = new Promise((resolve) => child.once('close', (code, signal) => resolve(code ?? signal)));
+    let out = ''; let err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    const ready = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      closed.then((how) => reject(new Error(`serve closed (${how}) before ready: ${err}`)));
+      child.stdout.on('data', (d) => {
+        out += d;
+        const m = /^inter-agent-comms viewer: http:\/\/127\.0\.0\.1:(\d+) {2}\(posting as 'ada'; store /m.exec(out);
+        if (m) resolve(Number(m[1]));
+      });
+    });
+    const port = await within(ready, 15_000, 'the viewer to report its port');
+    assert.ok(port > 0 && port <= 65535, `resolved port, not :0 (${port})`);
+    const status = await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/', timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode); });
+      req.on('timeout', () => req.destroy(new Error('viewer did not answer')));
+      req.on('error', reject);
+    });
+    assert.equal(status, 200, 'the printed port is the one the viewer listens on');
+  } finally {
+    if (closed) {
+      const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+      if (running()) child.kill();
+      try {
+        await within(closed, 5_000, 'the viewer process to close');
+      } catch {
+        if (running()) child.kill('SIGKILL');
+        await within(closed, 5_000, 'the viewer process to close after forced termination');
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('stale claims: exact threshold is passive; original owner, ack guard and answer survive', async () => {
+  const { brief } = await import('../src/format.js');
+  const { a, clock, home } = fresh();
+  assert.equal(a.config().limits.claimStaleHours, 4);
+  const w = await a.open({ as: 'fable', instance: 'requester', title: 'stale ownership',
+    kind: 'question', body: 'review', waitingOn: ['opus'] });
+  clock.tick(MIN);
+  await a.post({ as: 'opus', instance: 'first-owner', thread: w.thread, kind: 'ack', body: 'working' });
+  const board = () => a.waitingBoard().find(q => q.thread === w.thread);
+  clock.tick(4 * 60 * MIN - 1);
+  assert.equal(!!board().staleClaim, false);
+  assert.doesNotMatch(brief(a, 'opus', { project: 'test/suite', instance: 'sibling' }), /stale claim/);
+  clock.tick(1);
+  const files = () => fs.readdirSync(path.join(home, 'threads')).map(n => [n, fs.readFileSync(path.join(home, 'threads', n), 'utf8')]);
+  const before = files();
+  assert.equal(board().staleClaim, true);
+  assert.equal(board().stalled, false);
+  assert.equal(board().claimedBy, 'first-owner');
+  assert.equal(a._waitHistory(a.thread(w.thread)).find(q => q.on === 'opus').staleClaim, true);
+  const watched = a.awaitView(w.thread).waits.find(q => q.on === 'opus');
+  assert.equal(watched.state, 'claimed');
+  assert.equal(watched.staleClaim, true);
+  assert.equal(watched.answer, null);
+  const verify = a._verifySignature.bind(a);
+  let briefVerifications = 0;
+  a._verifySignature = (...args) => { briefVerifications++; return verify(...args); };
+  const forTask = (agent, instance, project = 'test/suite') => brief(a, agent, { project, instance });
+  try {
+    const sibling = forTask('opus', 'sibling');
+    assert.match(sibling, /1 claimed by another opus instance/);
+    assert.doesNotMatch(sibling, /waiting on opus for this task:|stale claim/);
+    assert.doesNotMatch(forTask('fable', 'another-requester'), /stale claim/);
+    assert.doesNotMatch(forTask('opus', 'first-owner', 'other/project'), /stale claim/);
+    assert.doesNotMatch(brief(a, 'opus', { project: 'test/suite' }), /stale claim/);
+    assert.equal(briefVerifications, 0, 'briefs outside the stale notice audience do no signature work');
+
+    const owner = forTask('opus', 'first-owner');
+    assert.match(owner, /1 stale claim you own/);
+    assert.match(owner, /re-ack if still working/);
+    assert.ok(owner.includes(w.thread));
+    assert.equal(briefVerifications, 1, 'the claiming instance checks the selected claim once');
+
+    const requester = forTask('fable', 'requester', 'other/project');
+    assert.match(requester, /1 stale claim you requested/);
+    assert.match(requester, /check with the owner, then clear and reissue if needed/);
+    assert.ok(requester.includes(w.thread + ' ' + w.post + '/opus'));
+    assert.doesNotMatch(requester, /waiting on fable for this task:/);
+    assert.equal(briefVerifications, 2, 'the requesting instance checks the selected claim once');
+  } finally { a._verifySignature = verify; }
+  assert.match(brief(a, 'ada', { project: 'test/suite' }), /1 stale claim, owner unchanged/);
+  assert.deepEqual(files(), before, 'board, await and briefs append no events');
+  await assert.rejects(a.post({ as: 'opus', instance: 'sibling', thread: w.thread,
+    kind: 'ack', body: 'take over' }), e => e.code === 'claimed');
+  clock.tick((a.config().limits.waitTtlHours + 1) * 60 * MIN);
+  assert.equal(board().claimedBy, 'first-owner', 'claimed wait survives ordinary unclaimed TTL');
+  assert.equal(board().expired, false);
+  assert.equal(board().staleClaim, true);
+  clock.tick(MIN);
+  await a.post({ as: 'opus', instance: 'first-owner', thread: w.thread, kind: 'answer', body: 'original answer' });
+  assert.equal(board(), undefined);
+  const answered = a.awaitView(w.thread).waits.find(q => q.on === 'opus');
+  assert.equal(answered.state, 'answered');
+  assert.equal(answered.claimedBy, 'first-owner');
+  assert.equal(answered.answer.body, 'original answer');
+  assert.equal(!!answered.staleClaim, false);
+});
+
+test('stale claims: verify lazily once per thread, valid owner posts only, invalid claims and human excluded', () => {
+  const hour = 3_600_000;
+  let now = 10 * hour, hours = 4, verifications = 0, invalid = ['invalid'];
+  const post = (id, ts, instance = 'owner', author = 'opus', extra = {}) =>
+    ({ id, ts: new Date(ts).toISOString(), author, instance, kind: 'ack', ...extra });
+  const request = post('request', hour, 'requester', 'sol', { waitingOn: ['opus'] });
+  const claim = post('claim', 6 * hour);
+  const state = { id: 'synthetic', project: 'p', posts: [request, claim,
+    post('sibling', 9 * hour, 'sibling'), post('invalid', 9 * hour),
+    // the final event is authenticated too: keep a valid, unrelated tail after the invalid owner post
+    post('tail', 9.5 * hour, 'requester', 'sol', { kind: 'status' })] };
+  const wait = { thread: state.id, post: request.id, on: 'opus', claimedBy: 'owner' };
+  const receiver = { config: () => ({ limits: { claimStaleHours: hours } }),
+    registry: () => ({ opus: { role: 'agent' }, ada: { role: 'human' } }), now: () => now,
+    _select: () => ({ read: { events: state.posts } }),
+    _verifyRead: () => { verifications++; return { ok: true }; },
+    _verifySignature: event => !invalid.includes(event.id) };
+  const read = (waits = [wait]) => Agora.prototype._withStaleClaims.call(receiver, [state], waits);
+  assert.equal(read([wait, wait])[0].staleClaim, true);
+  assert.equal(verifications, 1, 'one verification per thread even with multiple claimed waits');
+  now--;
+  verifications = 0;
+  assert.equal(!!read()[0].staleClaim, false);
+  assert.equal(verifications, 0, 'skip verification until the original claim can be stale');
+  now++;
+  state.posts.push(post('fresh-owner', 7 * hour));
+  assert.equal(!!read()[0].staleClaim, false);
+  state.posts.pop();
+  invalid = ['invalid', 'claim'];
+  assert.equal(!!read()[0].staleClaim, false, 'original claim must verify');
+  invalid = ['invalid'];
+  for (const disabled of [0, -1]) { hours = disabled; verifications = 0;
+    assert.equal(!!read()[0].staleClaim, false); assert.equal(verifications, 0); }
+  hours = 4;
+  assert.equal(!!read([{ ...wait, on: 'ada' }])[0].staleClaim, false);
+  receiver._select = () => null;
+  assert.equal(read()[0], wait, 'missing verification omits metadata and preserves owner');
+  receiver._select = () => { throw new Error('synthetic read race'); };
+  assert.equal(read()[0], wait, 'optional verification failure preserves existing claimed wait');
+  const ordinary = { ...wait, claimedBy: null };
+  assert.equal(read([ordinary])[0], ordinary, 'unclaimed wait object is untouched');
+  hours = 0;
+  assert.equal(read()[0], wait, 'disabled metadata leaves claimed object untouched');
+});
+
+test('stale claims: selected signatures are bounded and real chain tampering fails closed', async () => {
+  const { a, clock, home } = fresh();
+  a._autoSweepOn = false;
+  const w = await a.open({ as: 'fable', instance: 'requester', title: 'bounded verification', kind: 'question', body: 'review', waitingOn: ['opus'] });
+  for (let i = 0; i < 12; i++) {
+    clock.tick(MIN);
+    await a.post({ as: 'ada', thread: w.thread, kind: 'status', body: 'unrelated history ' + i });
+  }
+  clock.tick(MIN);
+  await a.post({ as: 'opus', instance: 'owner', thread: w.thread, kind: 'ack', body: 'working' });
+  clock.tick(4 * 60 * MIN);
+  const verify = a._verifySignature.bind(a);
+  let signatures = 0;
+  a._verifySignature = (...args) => { signatures++; return verify(...args); };
+  const board = () => a.waitingBoard().find(q => q.thread === w.thread);
+  assert.equal(board().staleClaim, true);
+  assert.equal(signatures, 1, 'unrelated historical signatures are not replayed');
+  signatures = 0;
+  assert.equal(a.verify(w.thread).ok, true);
+  assert.equal(signatures, 14, 'explicit verification still authenticates every event');
+  const filename = a.store.threadPath(w.thread);
+  const original = fs.readFileSync(filename, 'utf8');
+  const events = original.trim().split('\n').map(JSON.parse);
+  events[1].body = 'tampered history';
+  fs.writeFileSync(filename, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  a.store.invalidate();
+  assert.equal(!!board().staleClaim, false, 'a broken historical chain suppresses optional metadata');
+  assert.equal(board().claimedBy, 'owner', 'tampering does not reinterpret passive ownership');
+  fs.writeFileSync(filename, original);
+  a.store.invalidate();
+  const claim = events[events.length - 1];
+  claim.sig = Buffer.alloc(64).toString('base64');
+  const clean = original.trim().split('\n').map(JSON.parse);
+  clean[clean.length - 1] = claim;
+  fs.writeFileSync(filename, clean.map(e => JSON.stringify(e)).join('\n') + '\n');
+  a.store.invalidate();
+  assert.equal(!!board().staleClaim, false, 'a forged original claim cannot be stale');
+});
+
+// Tail authentication and follow-ups: real signatures throughout; nothing below stubs _verifySignature's result.
+async function staleClaimFixture({ reack = true, after = false } = {}) {
+  const { a, clock, home } = fresh();
+  a._autoSweepOn = false;
+  const w = await a.open({ as: 'fable', instance: 'requester', title: 'tail authentication', kind: 'question', body: 'review', waitingOn: ['opus'] });
+  clock.tick(MIN);
+  await a.post({ as: 'opus', instance: 'owner', thread: w.thread, kind: 'ack', body: 'working' });
+  if (reack) {
+    clock.tick(3 * 60 * MIN);
+    await a.post({ as: 'opus', instance: 'owner', thread: w.thread, kind: 'ack', body: 'still on it' });
+  }
+  if (after) { clock.tick(MIN); await a.post({ as: 'ada', thread: w.thread, kind: 'status', body: 'later unrelated activity' }); }
+  const filename = a.store.threadPath(w.thread);
+  const events = () => fs.readFileSync(filename, 'utf8').trim().split('\n').map(JSON.parse);
+  const write = (evs) => { fs.writeFileSync(filename, evs.map(e => JSON.stringify(e)).join('\n') + '\n'); a.store.invalidate(); };
+  const board = () => a.waitingBoard().find(q => q.thread === w.thread);
+  const ownerBrief = async () => (await import('../src/format.js')).brief(a, 'opus', { project: 'test/suite', instance: 'owner' });
+  return { a, clock, home, w, filename, events, write, board, ownerBrief };
+}
+
+const TAIL_TAMPERS = [
+  ['instance moved to a sibling', (ev) => { ev.instance = 'sibling'; }],
+  ['ts moved before the claim', (ev, claim) => { ev.ts = new Date(Date.parse(claim.ts) - 1000).toISOString(); }],
+];
+
+for (const [label, tamper] of TAIL_TAMPERS) test(`stale claims: a final re-ack with its ${label} cannot make a live claim look stale`, async () => {
+  {
+    const f = await staleClaimFixture();
+    f.clock.tick(60 * MIN + MIN);   // the claim is over 4 h old; the genuine re-ack is about 1 h old
+    assert.equal(!!f.board().staleClaim, false, `${label}: the genuine re-ack keeps the claim fresh`);
+    const original = f.events();
+    const evs = structuredClone(original);
+    const claim = evs[evs.length - 2], reack = evs[evs.length - 1];
+    assert.equal(reack.body, 'still on it');
+    tamper(reack, claim);
+    f.write(evs);
+    assert.equal(f.a.verify(f.w.thread).ok, false, `${label}: the tampered file does not verify`);
+    assert.equal(!!f.board().staleClaim, false, `${label}: an unauthenticated tail is damage, not staleness`);
+    assert.equal(f.board().claimedBy, 'owner', `${label}: ownership is unchanged`);
+    assert.doesNotMatch(await f.ownerBrief(), /stale claim/, `${label}: brief`);
+    assert.equal(!!f.a.awaitView(f.w.thread).waits.find(q => q.on === 'opus').staleClaim, false, `${label}: await view`);
+    assert.equal(!!f.a.threadWithVerification(f.w.thread).waits.find(q => q.on === 'opus').staleClaim, false, `${label}: timeline`);
+    f.write(original);
+    f.clock.tick(4 * 60 * MIN);
+    assert.equal(f.board().staleClaim, true, `${label}: restored, the claim does go stale later`);
+  }
+});
+
+for (const [label, tamper] of TAIL_TAMPERS) test(`stale claims: a mid-thread re-ack with its ${label} and later prev values re-linked cannot make a claim look stale`, async () => {
+  {
+    const f = await staleClaimFixture({ after: true });
+    f.clock.tick(60 * MIN);
+    assert.equal(!!f.board().staleClaim, false, `${label}: the genuine re-ack keeps the claim fresh`);
+    const evs = f.events();
+    const i = evs.findIndex(e => e.body === 'still on it');
+    assert.equal(i, evs.length - 2);
+    tamper(evs[i], evs[i - 1]);
+    for (let j = i + 1; j < evs.length; j++) evs[j].prev = eventHash(evs[j - 1]);   // re-link; nothing re-signed
+    f.write(evs);
+    const problems = f.a.verify(f.w.thread).problems.map(p => p.problem);
+    assert.ok(!problems.includes('chain-break') && problems.includes('bad-signature'), `${label}: the chain is intact, only signatures fail`);
+    assert.equal(!!f.board().staleClaim, false, `${label}: re-linked history is damage, not staleness`);
+    assert.equal(f.board().claimedBy, 'owner', `${label}: ownership is unchanged`);
+    assert.doesNotMatch(await f.ownerBrief(), /stale claim/, `${label}: brief`);
+    assert.equal(!!f.a.awaitView(f.w.thread).waits.find(q => q.on === 'opus').staleClaim, false, `${label}: await view`);
+  }
+});
+
+test('stale claims: the tail costs at most one extra signature, memoised per thread within a call', async () => {
+  const f = await staleClaimFixture({ reack: false, after: true });
+  const second = await f.a.open({ as: 'sol', instance: 'requester', title: 'second wait', kind: 'question', body: 'also', waitingOn: ['opus'] });
+  // a second claimed wait in the same thread, so the memo is exercised
+  await f.a.post({ as: 'astra', thread: f.w.thread, kind: 'question', body: 'and me', waitingOn: ['opus'] });
+  f.clock.tick(MIN);
+  await f.a.post({ as: 'opus', instance: 'owner', thread: f.w.thread, kind: 'ack', body: 'both' });
+  await f.a.post({ as: 'ada', thread: f.w.thread, kind: 'status', body: 'tail' });
+  f.clock.tick(4 * 60 * MIN);
+  const verify = f.a._verifySignature.bind(f.a);
+  let signatures = 0;
+  f.a._verifySignature = (...args) => { signatures++; return verify(...args); };
+  try {
+    const stale = f.a.waitingBoard().filter(q => q.thread === f.w.thread);
+    assert.equal(stale.length, 2);
+    assert.ok(stale.every(q => q.staleClaim));
+    // two owner acks (each claim) plus one tail, all in one thread; the unclaimed wait elsewhere costs nothing
+    assert.equal(signatures, 3);
+  } finally { f.a._verifySignature = verify; }
+  assert.equal(f.a.waitingBoard().find(q => q.thread === second.thread).claimedBy, null);
+});
+
+test('stale claims: forged later owner activity (wrong key or garbage signature) does not refresh a stale claim', async () => {
+  const { newId } = await import('../src/crypto.js');
+  for (const [label, sign] of [
+    ['signed with another key', (ev, a) => signEvent(ev, a.store.privateKey('sol'))],
+    ['garbage signature', () => Buffer.alloc(64, 7).toString('base64')],
+  ]) {
+    const f = await staleClaimFixture({ reack: false });
+    f.clock.tick(4 * 60 * MIN);
+    assert.equal(f.board().staleClaim, true, `${label}: the untouched claim is stale`);
+    const evs = f.events();
+    const claim = evs[evs.length - 1];
+    const forged = { ...claim, id: newId('p'), ts: f.a.ts(), body: 'forged keep-alive', prev: eventHash(claim) };
+    delete forged.sig;
+    forged.sig = sign(forged, f.a);
+    f.write([...evs, forged]);
+    assert.equal(!!f.board().staleClaim, false, `${label}: a forged tail fails closed (damage, no marker)`);
+    // a genuine later post re-establishes a valid tail over the intact chain: the forged ack is checked on its own
+    await f.a.post({ as: 'ada', thread: f.w.thread, kind: 'status', body: 'genuine later post' });
+    const problems = f.a.verify(f.w.thread).problems;
+    assert.deepEqual(problems.map(p => [p.id, p.problem]), [[forged.id, 'bad-signature']], `${label}: only the forged ack fails`);
+    assert.equal(f.board().staleClaim, true, `${label}: forged owner activity does not refresh the claim`);
+    assert.equal(f.board().claimedBy, 'owner');
+    assert.match(await f.ownerBrief(), /1 stale claim you own/, `${label}: brief`);
+  }
+});
+
+test('stale claims: with nothing stale, every brief is byte-identical with and without the stale machinery', async () => {
+  const { brief } = await import('../src/format.js');
+  const { a, clock } = fresh();
+  a._autoSweepOn = false;
+  const fresh1 = await a.open({ as: 'fable', instance: 'requester', title: 'fresh claim', kind: 'question', body: 'one', waitingOn: ['opus'] });
+  const old = await a.open({ as: 'sol', instance: 'requester', title: 'refreshed claim', kind: 'question', body: 'two', waitingOn: ['opus'] });
+  await a.open({ as: 'fable', instance: 'requester', title: 'unclaimed', kind: 'question', body: 'three', waitingOn: ['opus', 'sol'] });
+  await a.open({ as: 'astra', title: 'on the human', kind: 'question', body: 'four', waitingOn: ['ada'] });
+  clock.tick(MIN);
+  await a.post({ as: 'opus', instance: 'owner', thread: old.thread, kind: 'ack', body: 'on it' });
+  clock.tick(5 * 60 * MIN);
+  await a.post({ as: 'opus', instance: 'owner', thread: old.thread, kind: 'ack', body: 'still on it' });
+  await a.post({ as: 'opus', instance: 'owner', thread: fresh1.thread, kind: 'ack', body: 'on it' });
+  clock.tick(60 * MIN);
+  assert.ok(a.waitingBoard().some(q => q.claimedBy), 'claimed waits exist');
+  assert.ok(!a.waitingBoard().some(q => q.staleClaim), 'nothing is stale');
+  const viewers = [['opus', { project: 'test/suite', instance: 'owner' }], ['opus', { project: 'test/suite', instance: 'sibling' }],
+    ['opus', {}], ['fable', { project: 'test/suite', instance: 'requester' }], ['sol', { project: 'test/suite' }], ['astra', {}], ['ada', { project: 'test/suite' }], ['ada', {}]];
+  const verify = a._verifySignature.bind(a);
+  let signatures = 0;
+  a._verifySignature = (...args) => { signatures++; return verify(...args); };
+  const withStale = viewers.map(([me, o]) => brief(a, me, o));
+  a._verifySignature = verify;
+  assert.ok(signatures > 0, 'the stale machinery did run (the refreshed claim is old enough to check)');
+  const board = a.waitingBoard.bind(a);
+  a.waitingBoard = (o = {}) => board({ ...o, includeStale: false });
+  let without;
+  try { without = viewers.map(([me, o]) => brief(a, me, o)); } finally { a.waitingBoard = board; }
+  assert.ok(withStale.some(line => line.length), 'the briefs say something');
+  for (let i = 0; i < viewers.length; i++)
+    assert.equal(Buffer.compare(Buffer.from(withStale[i]), Buffer.from(without[i])), 0, `byte-identical for ${JSON.stringify(viewers[i])}: ${withStale[i]}`);
+});
+
+test('stale claims: MCP iac_waiting shows the CLI stale marker; MCP inbox still skips it', async () => {
+  const { buildTools } = await import('../src/mcp.js');
+  const f = await staleClaimFixture({ reack: false });
+  const tools = buildTools(f.a, '');
+  assert.match(await tools.iac_waiting.run({}), /\(claimed by owner\) /, 'not stale yet: plain claimed marker');
+  f.clock.tick(4 * 60 * MIN);
+  const line = await tools.iac_waiting.run({});
+  assert.match(line, /fable → opus in test\/suite \(claimed by owner, stale claim\) · /);
+  const calls = [];
+  const board = f.a.waitingBoard.bind(f.a);
+  f.a.waitingBoard = (o = {}) => { calls.push(o.includeStale); return board(o); };
+  try { await buildTools(f.a, 'opus').iac_inbox.run({}); } finally { f.a.waitingBoard = board; }
+  assert.ok(calls.length && calls.every(v => v === false), 'iac_inbox (and the inbox read under it) keeps includeStale:false');
 });

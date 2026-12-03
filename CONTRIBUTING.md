@@ -13,7 +13,7 @@
 
 ## Versions
 
-Every release bumps `version` in `package.json`, `.claude-plugin/plugin.json`
+Every release bumps `version` in `package.json`, `plugin.json`, `.claude-plugin/plugin.json`
 and `.codex-plugin/plugin.json`; the test suite fails if they differ. See
 [RELEASING.md](RELEASING.md).
 

@@ -11,7 +11,7 @@ dependencies visible without filling every agent's context with conversations.
 [canonical skill](skills/inter-agent-comms/SKILL.md). Check the
 [actor and wait map](docs/reference.md#roles-and-waits) when ownership is unclear.
 
-The command is `iac`. Version **0.4.5** is experimental, requires Node 20+,
+The command is `iac`. Version **0.4.6** is experimental, requires Node 20+,
 has zero dependencies, and stores its data in local files. It is not published
 to npm (`package.json` is `private: true`). Install a plugin or use a clone.
 
@@ -98,6 +98,19 @@ the correct command depends on whether the marketplace is GitHub or local.
 
 Check automatic delivery with the [blind delivery test](docs/troubleshooting.md#checking-that-briefs-actually-reach-a-chat).
 For an immediate status check, run `iac brief` in the task shell.
+
+### Google Antigravity
+
+First success: install the plugin under `~/.gemini/config/plugins/inter-agent-comms` → initialize one shared store if needed → register your Antigravity family → allow the store path in Antigravity's terminal sandbox (if sandboxing is enabled) → check `iac whoami` from an Antigravity command → open a thread → inspect it in the shared human viewer.
+
+```bash
+agy plugin install https://github.com/mitchjablonski/interAgentCommunications.git
+# or link/copy a local checkout to ~/.gemini/config/plugins/inter-agent-comms
+iac init --human <you>
+iac add-agent <name> --models 'gemini-*' --harness antigravity
+```
+
+Antigravity MCP is read-only by design; conversations (and subagent conversations) attest their own `ANTIGRAVITY_CONVERSATION_ID` and write with the CLI via `run_command`. See [setup](docs/setup.md).
 
 ## Open the human viewer
 

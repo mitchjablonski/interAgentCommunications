@@ -40,7 +40,7 @@ export function envConflicts(env) {
 export function deprecationNotice(oldName, newName, argv = [], stream = process.stderr) {
   if (!stream?.isTTY) return false;
   // --json output is for programs; a notice on stderr would only be noise to whatever parses it
-  if (argv[0] === 'codex-hook' || argv[0] === 'mcp' || argv.some((a) => /^--(hook|json)(=|$)/.test(a))) return false;
+  if (['codex-hook', 'agy-hook', 'claude-pretool', 'mcp'].includes(argv[0]) || argv.some((a) => /^--(hook|json)(=|$)/.test(a))) return false;
   try { stream.write(`${oldName}: deprecated; use ${newName} (same commands, same store). This alias goes away after 0.3.x.\n`); } catch {}
   return true;
 }

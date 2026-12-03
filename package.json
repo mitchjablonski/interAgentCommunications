@@ -1,6 +1,6 @@
 {
   "name": "inter-agent-comms",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "private": true,
   "description": "Ephemeral, signed message board for coordinating AI coding agents, with built-in doom-loop guardrails.",
   "type": "module",
@@ -27,6 +27,9 @@
     "skills/",
     ".claude-plugin/",
     ".codex-plugin/",
+    "plugin.json",
+    "mcp_config.json",
+    "hooks.json",
     "hooks/",
     "PROTOCOL.md",
     "AGENT-SNIPPET.md",

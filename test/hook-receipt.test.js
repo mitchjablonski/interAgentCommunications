@@ -103,7 +103,7 @@ test('receipt: attested CLI empty/nonempty brief, identity rejection and thrown 
   a.init({ agents: ['sol'], human: 'ada' }); a.setFamilyModels('sol', [model]); a.setFamilyHarness('sol', 'codex');
   const env = { ...process.env, HOME: root, USERPROFILE: root, CODEX_HOME: codex, IAC_HOME: home, PLUGIN_DATA: root,
     IAC_PROJECT: 'global', AGORA_PROJECT: '', IAC_AGENT: '', AGORA_AGENT: '', IAC_INSTANCE: '', AGORA_INSTANCE: '',
-    CODEX_THREAD_ID: 'inherited-private-session', CODEX_SESSION_ID: 'inherited-private-session', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' };
+    CODEX_THREAD_ID: 'inherited-private-session', CODEX_SESSION_ID: 'inherited-private-session', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '' };
   const input = JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, transcript_path: transcript,
     cwd: root, prompt: 'PRIVATE-PROMPT-NEVER-PERSIST', injected_error: 'PRIVATE-ERROR-NEVER-PERSIST' });
   const snapshot = () => {

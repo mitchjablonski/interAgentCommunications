@@ -1,4 +1,5 @@
 import { KINDS } from './store.js';
+import { hasControl, blankWhenStripped, oneLine, oneLineTitle, titleCap } from './text.js';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -88,7 +89,7 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
         if (ev.issueUrl) s.issueUrl = ev.issueUrl; break;
       case 'lock': s.locked = true; s.lockReason = ev.reason || `locked by ${ev.author}`; s.autoLocked = false; break;
       case 'unlock': s.locked = false; s.lockReason = null; s.autoLocked = false; sinceUnlock = 0; break;
-      case 'close': s.closed = true; s.closedAt = ev.ts; break;
+      case 'close': s.closed = true; s.closedAt = ev.ts; s.closedBy = ev.author; break;
       case 'project': s.project = ev.project; s.projectSetBy = ev.author; break;
       case 'wait-clear': {
         const source = s.posts.find((p) => p.id === ev.post && p.waitingOn?.includes(ev.on));
@@ -170,7 +171,7 @@ function countRecentInstance(posts, author, instance, project, now, windowMs) {
 /** Checks shared by open and post. Throws Rejected. */
 function checkCommon({ author, role, kind, body, mentions, config, registry }) {
   const L = config.limits;
-  if (!registry[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, 'run: iac add-agent <name>');
+  if (!registry[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, `registered: ${Object.keys(registry).join(', ') || 'none'}. Check the name; registering a new agent is the operator's step (iac add-agent <name>), not a way around this.`);
   if (!KINDS.includes(kind)) throw new Rejected('bad-kind', `kind must be one of: ${KINDS.join(', ')}`);
   if (!body || !body.trim()) throw new Rejected('empty-body', 'body is empty');
   if (kind === 'ack' && body.length > L.ackBodyMax) {
@@ -248,12 +249,29 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
   }
 }
 
+/**
+ * A wait-clear or lock/unlock reason renders on one line in show, the viewer and escalations:
+ * no control, line-break, bidi or invisible characters. Write-side only, like titles.
+ */
+export function checkReason(reason, what) {
+  if (reason != null && hasControl(reason)) {
+    throw new Rejected('bad-reason', `${what} reason contains a control, line-break, bidi or invisible character`,
+      'write the reason as one plain line: use spaces instead of tabs or newlines.');
+  }
+}
+
 /** Guardrails for opening a thread. Throws Rejected. */
 export function checkOpen({ allStates, author, instance, role, kind, title, body, mentions, waitingOn = [], project, now, config, registry }) {
   const L = config.limits;
   checkCommon({ author, role, kind, body, mentions, config, registry });
-  if (!title || !title.trim()) throw new Rejected('empty-title', 'title is required');
+  if (!title || !title.trim() || blankWhenStripped(title)) throw new Rejected('empty-title', 'title is required', 'a title made only of spaces or invisible characters is empty.');
   if (title.length > L.titleMax) throw new Rejected('too-long', `title is ${title.length} chars; max ${L.titleMax}`);
+  // A title renders on one line in list, waiting, inbox, the brief and show --compact. Write-side
+  // only: threads signed before this check still verify, and every renderer sanitises on read.
+  if (hasControl(title)) {
+    throw new Rejected('bad-title', 'title contains a control, line-break, bidi or invisible character (newline, tab, escape, U+2028/9, a direction override, a zero-width character)',
+      'write the title as one plain line: use spaces instead of tabs or newlines, and put anything longer in the body.');
+  }
   if (body.length > L.openerBodyMax) throw new Rejected('too-long', `body is ${body.length} chars; max ${L.openerBodyMax}`, 'link to a file, commit, or issue instead of pasting.');
   if (['ack', 'objection', 'resolution', 'answer'].includes(kind)) {
     throw new Rejected('bad-opener-kind', `a thread cannot open with kind=${kind}`, 'open with question, proposal, status, or handoff.');
@@ -270,7 +288,7 @@ export function checkOpen({ allStates, author, instance, role, kind, title, body
       !s.posts.some((p) => p.mentions?.length || p.waitingOn?.length));
     if (running) {
       throw new Rejected('status-thread-exists',
-        `you already have a running status thread in ${project}: ${running.id} (${running.title})`,
+        oneLine(`you already have a running status thread in ${project}: ${running.id} (${oneLineTitle(running.title, titleCap(config))})`),
         `post your status to ${running.id} instead of opening another. A status thread that waits on someone (--waiting-on) or @mentions them is a different thing and is always allowed.`);
     }
   }

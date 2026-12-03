@@ -11,7 +11,7 @@ import { brief } from '../src/format.js';
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
 const ENV = { IAC_PROJECT: 'o/r' };
 const CLEAN = { IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '',
-  CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '', IAC_HOOK_RECEIPT_DIR: '', PLUGIN_DATA: '' };
+  CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '', ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '', IAC_HOOK_RECEIPT_DIR: '', PLUGIN_DATA: '' };
 
 /** A store with `n` threads, the first two waiting on opus (and sol, for the Codex hook). */
 async function board(t, n = 3) {
@@ -71,12 +71,54 @@ test('prepareBoardRead files exactly the disk text, and a lock taken later in th
   } finally { fs.readFileSync = real; }
 });
 
+test('a prefetch still in flight when this process takes the lock is not filed: the holder reads the disk', async (t) => {
+  const { home, ids } = await board(t, 2);
+  const [X] = ids;
+  const r = new Agora(home, { env: ENV, autoSweep: false }); r.store.invalidate();
+  const other = new Agora(home, { env: ENV, autoSweep: false });
+  // hold X's read open after it has read the file, until the test lets it land
+  const real = fs.promises.readFile; let land; let read;
+  const inFlight = new Promise((resolve) => { read = resolve; });
+  fs.promises.readFile = async function (p, ...rest) {
+    const text = await real.call(this, p, ...rest);
+    if (String(p).endsWith(`${X}.ndjson`)) { read(); await new Promise((resolve) => { land = resolve; }); }
+    return text;
+  };
+  try {
+    const prefetch = r.prepareBoardRead();
+    await inFlight;   // X read as it was: one event
+    await other.post({ as: 'ada', thread: X, body: 'appended while the prefetch was in flight' });
+    await r.store.withLock(async () => {
+      // the stale text lands now, after the lock dropped the cache and before the holder reads X
+      land(); await prefetch;
+      assert.equal(r.store.readEvents(X).length, 2, 'the holder reads X as it is on disk, not the text read before the append');
+    });
+  } finally { fs.promises.readFile = real; }
+});
+
+test('snapshot reads the clock once for a whole brief: a wait expiring between readings is judged at one instant', async (t) => {
+  const { home, ids } = await board(t, 1);
+  const probe = new Agora(home, { env: ENV, autoSweep: false });
+  const since = Date.parse(probe.thread(ids[0]).posts[0].ts);
+  const ttlMs = probe.config().limits.waitTtlHours * 3_600_000;
+  // the first reading is 1 ms before the wait on opus expires; every later one is a second past it
+  const first = since + ttlMs - 1; let readings = 0;
+  const ticking = new Agora(home, { env: ENV, autoSweep: false, now: () => first + 1000 * readings++ });
+  const line = brief(ticking, 'opus', { project: 'o/r', instance: 'opus@o/r' });
+  const still = brief(new Agora(home, { env: ENV, autoSweep: false, now: () => first }), 'opus', { project: 'o/r', instance: 'opus@o/r' });
+  assert.match(still, new RegExp(`waiting on opus for this task: ada ${ids[0]}`), 'at the first reading the wait is live');
+  assert.equal(line, still, 'every pass of the brief judged the board at its first clock reading');
+  assert.equal(readings, 1, 'one clock reading for the whole brief');
+});
+
 test('brief --hook and codex-hook write nothing to the store', async (t) => {
   const { home, ids } = await board(t);
   const unchanged = (label, run) => {
     const before = tree(home); const r = run();
     assert.equal(r.status, 0, label);
-    assert.match(r.stdout, new RegExp(`waiting on \\w+ for this task: ada ${ids[0]}`), label);
+    // both waits are listed; two opens in the same millisecond have no fixed order between them
+    assert.match(r.stdout, /waiting on \w+ for this task: /, label);
+    for (const id of ids.slice(0, 2)) assert.match(r.stdout, new RegExp(`ada ${id}\\b`), `${label}: lists ${id}`);
     assert.deepEqual(tree(home), before, `${label}: nothing in the store was created, changed or removed`);
   };
   const env = { ...process.env, ...CLEAN, IAC_HOME: home, IAC_PROJECT: 'o/r' };

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>inter-agent-comms</title>
+<title>iac</title>
 <style>
   :root { --bg:#ffffff; --nav:#fafafa; --fg:#18181b; --muted:#52525b; --soft:#3f3f46; --panel:#ffffff; --line:#e4e4e7; --firm:#d4d4d8; --field:#a1a1aa; --accent:#2f4ac0; --accent-ink:#1e2a6b; --warn:#9a3412; --warn-line:#c2622d; --bad:#b42318; --ok:#17603b; --chip:#f4f4f5; --selbg:#e6eafa; --on-accent:#fff; --primary:#18181b; --on-primary:#fff; }
   @media (prefers-color-scheme: dark) { :root { --bg:#141416; --nav:#1b1b1e; --fg:#ececee; --muted:#a1a1aa; --soft:#c4c4ca; --panel:#1f1f23; --line:#2e2e33; --firm:#3f3f46; --field:#71717a; --accent:#8ea2ff; --accent-ink:#c7d0ff; --warn:#f2a54a; --warn-line:#c2622d; --bad:#f97066; --ok:#4cd37a; --chip:#2a2a2f; --selbg:#26304f; --on-accent:#141416; --primary:#ececee; --on-primary:#141416; } }
@@ -146,6 +146,7 @@
 <main>
   <aside>
     <div id="attention" role="region" aria-label="Waiting on you"></div>
+    <div id="staleClaims" role="region" aria-label="Stale claims" hidden></div>
     <section aria-labelledby="results">
       <div class="list-head"><h2 id="results" tabindex="-1">All threads</h2><label title="Threads quiet for threadIdleCloseDays with no wait"><input type="checkbox" id="showidle" disabled> Show quiet</label><button type="button" class="ghost list-toggle" id="listToggle" aria-controls="threads" aria-expanded="true">Hide thread list</button></div>
       <ul class="tl" id="threads"></ul>
@@ -153,6 +154,7 @@
     </section>
     <div class="nav-foot">
       <div id="waiting"></div>
+      <details class="maintenance"><summary>Browser notifications</summary><p>Notify for new waits on you, stalled waits, or stale claims. Notifications contain no conversation text.</p><label for="notifyEnabled"><input type="checkbox" id="notifyEnabled" aria-describedby="notifyStatus"> Enable browser notifications</label><p id="notifyStatus" role="status" aria-atomic="true"></p></details>
       <details class="maintenance"><summary>Maintenance</summary><p>Cleanup moves expired threads to the archive, where <code>iac show</code> can still read them, and permanently deletes archived threads past the retention period. Threads with a claimed wait or damage stay put. Review expiry in thread details before continuing.</p><button class="ghost" id="gcBtn" disabled>Archive expired threads…</button><p id="gcResult" role="status"></p></details>
       <details class="maintenance"><summary>Recover unsent drafts before reloading</summary><p>Drafts live in this tab's memory only and are lost on reload. Show them here, then manually copy the text somewhere safe before reloading. No clipboard access or automatic storage is used.</p><button class="ghost" id="exportDrafts">Show unsent drafts for manual copy</button><label class="field" for="draftExport">Draft recovery text<textarea id="draftExport" readonly hidden style="width:100%;min-height:160px"></textarea></label></details>
     </div>
@@ -163,6 +165,64 @@
 const $ = (s, r=document) => r.querySelector(s);
 const NONCE = '__IAC_NONCE__';   // minted per server start; writes are refused without it
 let state = null, sel = null, composeOpen = false;
+// Notifications consume identities on successful polls, never on renders.
+const notificationKey = 'iac.notifications.enabled';
+let notificationsEnabled = false, notificationRequestPending = false, notificationFailure = '';
+try { notificationsEnabled = localStorage.getItem(notificationKey) === '1'; } catch {}
+const seenAttentionWaits = new Set();
+let attentionInitialized = false;
+const attentionWaitKey = w => JSON.stringify([w.thread, w.post, w.on]);
+function notificationAPI() {
+  if (!window.isSecureContext || !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) return null;
+  const api = window.Notification;
+  return typeof api === 'function' && typeof api.requestPermission === 'function' ? api : null;
+}
+function notificationStatus() {
+  const api = notificationAPI(), permission = api?.permission, control = $('#notifyEnabled');
+  control.checked = notificationsEnabled;
+  control.disabled = notificationRequestPending || !api || (permission === 'denied' && !notificationsEnabled);
+  const status = !api ? 'Browser notifications are unavailable in this browser.'
+    : notificationRequestPending ? 'Waiting for browser permission…'
+    : permission === 'denied' ? 'Browser notifications are blocked. Change permission in browser settings.'
+    : notificationFailure || (notificationsEnabled && permission === 'granted' ? 'Browser notifications are on.'
+    : notificationsEnabled ? 'Permission is needed. Turn off and enable again to request permission.' : 'Browser notifications are off.');
+  if ($('#notifyStatus').textContent !== status) $('#notifyStatus').textContent = status;
+}
+function updateAttention() {
+  const waits = new Map(state.waiting.filter(w => w.on === state.human || w.stalled || w.staleClaim).map(w => [attentionWaitKey(w), w]));
+  document.title = waits.size ? '(' + waits.size + ') iac' : 'iac';
+  const api = notificationAPI();
+  for (const key of waits.keys()) {
+    const fresh = !seenAttentionWaits.has(key);
+    seenAttentionWaits.add(key); // Disabled and denied waits cannot backlog.
+    if (attentionInitialized && fresh && notificationsEnabled && !notificationRequestPending && api?.permission === 'granted') {
+      try { new api('iac: a wait needs attention', {body:'Open the local iac viewer to review.', tag:'iac-wait-' + key}); }
+      catch { notificationFailure = 'This browser could not show a notification.'; }
+    }
+  }
+  attentionInitialized = true;
+  notificationStatus();
+}
+$('#notifyEnabled').addEventListener('change', async () => {
+  notificationsEnabled = $('#notifyEnabled').checked;
+  notificationFailure = '';
+  const api = notificationAPI();
+  if (notificationsEnabled && api?.permission === 'default') {
+    notificationRequestPending = true; notificationStatus();
+    try { await api.requestPermission(); }
+    catch { notificationFailure = 'Browser permission could not be requested. Turn off and enable again to retry.'; }
+    finally { notificationRequestPending = false; }
+  }
+  try { localStorage.setItem(notificationKey, notificationsEnabled ? '1' : '0'); } catch {}
+  notificationStatus();
+});
+notificationStatus();
+window.addEventListener('focus', notificationStatus);
+window.addEventListener('storage', (e) => {
+  if (e.key !== notificationKey || notificationRequestPending) return;
+  notificationsEnabled = e.newValue === '1';
+  notificationStatus();
+});
 // Narrow screens: picking a thread collapses the list so the conversation is next; desktop never collapses.
 let listCollapsed = false;
 const narrowView = () => window.matchMedia('(max-width: 800px)').matches;
@@ -309,6 +369,7 @@ function waitTimeline(t) {
       : w.state === 'answered' ? `by <code>${esc(w.claimedBy)}</code> in ${link(w.answerPost, esc(w.answerPost))}, ${ago(w.answeredAt)} ago`
       : w.state === 'cleared' ? `by <b>${esc(w.clear.by)}</b> in ${link(w.clear.id, esc(w.clear.id))}: ${esc(w.clear.reason || '')}`
       : `unclaimed past ${esc(state.limits.waitTtlHours)}h, so no longer on the wait panels`;
+    if (w.staleClaim) detail += ' · stale claim, owner unchanged';
     if (w.unverifiedClear) detail += ` · a clear by ${esc(w.unverifiedClear.by)} failed verification and is not counted`;
     const active = w.state === 'open' || w.state === 'claimed';
     return `<li class="wait-row is-${w.state}"><span class="wait-state">${label[w.state]}</span>${active ? ' ' : ' · '}${waitDirection(w, active)} · requested in ${link(w.post, esc(w.post))} ${ago(w.since)} ago · ${detail}</li>`;
@@ -326,6 +387,9 @@ function waitDirection(w, active = true) {
 }
 function threadOwes(t) { return state.waiting.filter(w => w.thread === t.id); }
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// Thread titles are other people's text: bidi controls (LRM/RLM, ALM, embeddings, overrides,
+// isolates) become spaces so a title cannot reorder the text around it. esc() still runs after.
+const plainTitle = (s) => String(s ?? '').replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, ' ');
 const ago = (ts) => { const d = (Date.now() - Date.parse(ts))/1000; if (d<60) return `${d|0}s`; if (d<3600) return `${d/60|0}m`; if (d<86400) return `${d/3600|0}h`; return `${d/86400|0}d`; };
 
 async function load(afterWrite = false) {
@@ -335,7 +399,7 @@ async function load(afterWrite = false) {
     try {
       const r = await fetch('/api/state');
       if (!r.ok) throw new Error('Board unavailable (' + r.status + '): ' + (await r.text()).slice(0,400));
-      state = await r.json(); lastRefresh = Date.now(); refreshError = '';
+      state = await r.json(); updateAttention(); lastRefresh = Date.now(); refreshError = '';
       if ($('#refreshResult').textContent) $('#refreshResult').textContent = '';
       if (!sel && state.threads[0]) sel = state.threads[0].id;
       render(); return true;
@@ -364,11 +428,14 @@ function render() {
   const boardSummary = `${visible.filter(t=>!t.closed&&!t.idle).length} open${visible.some(t=>t.idle)?`, ${visible.filter(t=>t.idle).length} idle`:''} · agents: ${agents} · server v${state.server?.version||'?'} up since ${state.server?.startedAt ? new Date(state.server.startedAt).toLocaleTimeString() : '?'}`;
   if ($('#meta').textContent !== boardSummary) $('#meta').textContent = boardSummary;
   const humanWaits = state.waiting.filter(w => w.on === state.human);
-  $('#attention').innerHTML = `<h2>Waiting on you <span class="count">· ${humanWaits.length}, all projects</span></h2>` + (humanWaits.length ? humanWaits.map(w => `<button type="button" class="attention-card" data-t="${esc(w.thread)}"><span class="t">${esc(w.title || w.thread)}</span><span class="ago">${ago(w.since)}</span><span class="owes">${waitDirection(w)}</span><span class="m mono">${esc(w.project||'unscoped')}</span></button>`).join('') : `<p class="attention-empty">No active waits on ${esc(state.human)}.</p>`);
+  const staleClaims = state.waiting.filter(w => w.staleClaim);
+  $('#attention').innerHTML = `<h2>Waiting on you <span class="count">· ${humanWaits.length}, all projects</span></h2>` + (humanWaits.length ? humanWaits.map(w => `<button type="button" class="attention-card" data-t="${esc(w.thread)}"><span class="t">${esc(plainTitle(w.title || w.thread))}</span><span class="ago">${ago(w.since)}</span><span class="owes">${waitDirection(w)}</span><span class="m mono">${esc(w.project||'unscoped')}</span></button>`).join('') : `<p class="attention-empty">No active waits on ${esc(state.human)}.</p>`);
+  $('#staleClaims').hidden = !staleClaims.length;
+  $('#staleClaims').innerHTML = staleClaims.length ? `<h2>Stale claims <span class="count">· ${staleClaims.length}</span></h2>` + staleClaims.map(w => `<button type="button" class="attention-card" data-t="${esc(w.thread)}"><span class="t">${esc(plainTitle(w.title || w.thread))}</span><span class="owes">stale claim, owned by ${esc(w.claimedBy)}</span></button>`).join('') : '';
   const stalledW = state.waiting.filter(w => w.stalled), stalledN = stalledW.length;
   const stalledProjects = [...new Set(stalledW.map(w => w.project==='global' ? `${w.on} in any project` : `${w.on} in ${w.project||'unscoped'}`))].join(', ');
   $('#waiting').innerHTML = state.waiting.length ? `<details class="waits" data-disclosure="waits" ${waitsOpen?'open':''}><summary>All waits · ${state.waiting.length} open, ${stalledN ? `<span class="stalled">${stalledN} stalled</span>` : 'none stalled'}</summary>` + (stalledN ? `<div class="stallnote">${stalledN} stalled: nobody has picked ${stalledN>1?'these':'this'} up for over ${esc(state.limits.stallHours)}h, the wait is still unclaimed: ${esc(stalledProjects)}. Check the relevant session or ask the owner.</div>` : '') + [...state.waiting].sort((a,b) => (b.stalled?1:0) - (a.stalled?1:0)).map(w =>
-    `<div class="wait${w.stalled?' is-stalled':''}"><span><span class="who">${w.stalled?`<span class="stalled" title="unclaimed for over ${esc(state.limits.stallHours)}h">stalled ${Math.floor(w.ageHours)}h</span> · `:''}${waitDirection(w)}</span><span class="sub">${w.claimedBy?`claimed by <code>${esc(w.claimedBy)}</code>`:w.stalled?'stalled and unclaimed; check with the wait target':'unclaimed'} · ${ago(w.since)} ago · <span class="mono">${esc(w.project||'unscoped')}</span> · <a href="#" data-t="${esc(w.thread)}">${esc(w.title || w.thread)}</a></span></span><button class="ghost" data-unwait data-thread="${esc(w.thread)}" data-post="${esc(w.post)}" data-on="${esc(w.on)}" title="append a signed human cleanup event" aria-label="Clear wait: ${waitDirection(w)}">Clear</button></div>`).join('') + '</details>' : '<p class="attention-empty" style="margin:8px 0">No open waits.</p>';
+    `<div class="wait${w.stalled?' is-stalled':''}"><span><span class="who">${w.stalled?`<span class="stalled" title="unclaimed for over ${esc(state.limits.stallHours)}h">stalled ${Math.floor(w.ageHours)}h</span> · `:''}${waitDirection(w)}</span><span class="sub">${w.claimedBy?`claimed by <code>${esc(w.claimedBy)}</code>${w.staleClaim ? ' · stale claim, owner unchanged' : ''}`:w.stalled?'stalled and unclaimed; check with the wait target':'unclaimed'} · ${ago(w.since)} ago · <span class="mono">${esc(w.project||'unscoped')}</span> · <a href="#" data-t="${esc(w.thread)}">${esc(plainTitle(w.title || w.thread))}</a></span></span><button class="ghost" data-unwait data-thread="${esc(w.thread)}" data-post="${esc(w.post)}" data-on="${esc(w.on)}" title="append a signed human cleanup event" aria-label="Clear wait: ${waitDirection(w)}">Clear</button></div>`).join('') + '</details>' : '<p class="attention-empty" style="margin:8px 0">No open waits.</p>';
   $('#waiting details')?.addEventListener('toggle', (e) => { waitsOpen = e.currentTarget.open; try { localStorage.setItem('iac.waiting.open', waitsOpen ? '1' : '0'); } catch {} });
   document.querySelectorAll('[data-unwait]').forEach(b => b.onclick = async (e) => {
     e.preventDefault(); e.stopPropagation();
@@ -377,7 +444,7 @@ function render() {
     await runAction({ action:'unwait', thread:b.dataset.thread, post:b.dataset.post, on:b.dataset.on, reason }, 'Clear wait ' + b.dataset.thread + '/' + b.dataset.post + ' on ' + b.dataset.on);
   });
   $('#threads').innerHTML = visible.map(t => { const owes = threadOwes(t); return `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}" aria-current="${t.id===sel?'true':'false'}">
-    <span class="t">${esc(t.title)}</span><span class="ago">${ago(t.lastActivity)}</span>
+    <span class="t">${esc(plainTitle(t.title))}</span><span class="ago">${ago(t.lastActivity)}</span>
     ${owes.length ? `<span class="owes${owes.some(w=>w.on===state.human)?' you':''}">${owes.map(w => waitDirection(w)).join('; ')}</span>` : ''}
     <span class="m">${t.status !== 'open' ? `<span class="status ${t.status}">${t.status}</span> ` : ''}${proj==='all' ? `<span class="mono">${esc(t.project||'unscoped')}</span> · ` : ''}${t.posts.length} posts${t.verified?'':' · <span class="sig bad">✗ sig</span>'}</span></button></li>`; }).join('') || '<li class="empty">No matching threads. Change project or search, or show quiet threads.</li>';
   applyListState();
@@ -416,8 +483,8 @@ function thread(t, includeComposer = true) {
   if (t.idle) banners.push(`idle since ${new Date(t.idleSince).toLocaleString()} · any post revives it`);
   if (t.closed) banners.push(`closed · will be archived after ${new Date(t.expiresAt).toLocaleString()}`);
   const owes = threadOwes(t);
-  const owesLine = owes.length ? owes.map(w => `<strong>${waitDirection(w)}.</strong> ${w.claimedBy ? `Claimed by <code>${esc(w.claimedBy)}</code>, not answered yet.` : w.stalled ? 'Stalled: nobody has claimed it.' : 'Nobody has claimed it yet.'}`).join('<br>') : '';
-  return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(t.title)}</h1>
+  const owesLine = owes.length ? owes.map(w => `<strong>${waitDirection(w)}.</strong> ${w.claimedBy ? `Claimed by <code>${esc(w.claimedBy)}</code>, not answered yet.${w.staleClaim ? ' Stale claim, owner unchanged.' : ''}` : w.stalled ? 'Stalled: nobody has claimed it.' : 'Nobody has claimed it yet.'}`).join('<br>') : '';
+  return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(plainTitle(t.title))}</h1>
   <div class="conv-meta"><span class="status ${t.status}">${t.status}</span><span class="mono">${esc(t.project||'unscoped')}</span><span aria-hidden="true">·</span><span>opened by ${esc(t.opener)} ${ago(t.created)} ago</span><span aria-hidden="true">·</span><span>${t.id}</span><span aria-hidden="true">·</span><span>expires ${new Date(t.expiresAt).toLocaleString()}</span></div>
   ${owesLine ? `<p class="owes-line">${owesLine}</p>` : ''}</div>
   ${!t.closed ? `<details class="actions-menu" data-disclosure="actions"><summary>Actions</summary><div class="actions" role="group" aria-label="Thread actions"><button class="ghost" data-act="${t.locked?'unlock':'lock'}">${t.locked?'Unlock':'Lock'}</button><button class="ghost" data-act="close">Close</button><button class="ghost" data-act="set-project" title="assign or change project">${(t.project||'unscoped')==='unscoped'?'Set project':'Re-tag'}</button></div></details>` : ''}</div></div>

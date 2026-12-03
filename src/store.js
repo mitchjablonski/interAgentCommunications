@@ -62,6 +62,7 @@ export const DEFAULT_CONFIG = {
     // that project, which usually means no session of theirs is running there. Derived
     // only (no events, no escalation); it keeps showing until claimed, answered or expired.
     stallHours: 12,
+    claimStaleHours: 4,
   },
 };
 
@@ -76,24 +77,99 @@ export const LEGACY_STORE_DIR = '.agora';
  * ~/.agora if initialised > (WSL) C:\\Users\\<name>\\.inter-agent-comms, then \\.agora, if initialised >
  * ~/.inter-agent-comms. An initialised legacy store is used where it is; nothing is ever moved.
  * The WSL step lets agents in WSL and in native Windows share one board when the store was
- * initialised on the Windows side.
+ * initialised on the Windows side. It is skipped when HOME is overridden (homeOverridden): a
+ * sandboxed run must not pick up the real user's Windows-side store.
  */
-export function resolveHomeWhy(explicit, env = process.env, { homedir = os.homedir(), wslUsers = process.platform === 'linux' ? '/mnt/c/Users' : null, username } = {}) {
+/** Where WSL sees the Windows user directories; null off Linux. */
+export const WSL_USERS = process.platform === 'linux' ? '/mnt/c/Users' : null;
+
+/**
+ * True when env.HOME is set and is not the real user's home (os.userInfo().homedir, or the
+ * injected `userHome`): a sandboxed run under a temp HOME. Such a run never falls back to, or
+ * scans, the Windows-side per-user directories, which belong to the real user. A HOME that
+ * resolves (realpath) to the user's home is not overridden. When HOME is set but the account
+ * home cannot be read (no passwd entry), it counts as overridden: fail closed.
+ */
+export function homeOverridden(env = process.env, userHome) {
+  if (!env.HOME) return false;
+  if (userHome === undefined) try { userHome = os.userInfo().homedir; } catch { return true; }
+  if (!userHome) return true;   // HOME supplied but no account home to compare it with: treat as a sandbox
+  if (path.resolve(env.HOME) === path.resolve(userHome)) return false;
+  // a symlinked or relocated spelling of the same home is the real user, not a sandbox
+  try { return fs.realpathSync(env.HOME) !== fs.realpathSync(userHome); } catch { return true; }
+}
+
+/**
+ * True when IAC_HOME (or AGORA_HOME) names a store outside the user's own directories (the
+ * account home, or the user's Windows-side directory under the WSL users root): a sandbox or
+ * test store. Doctor does not scan the Windows side for such a run. A store inside the user's
+ * own directories (the usual ~/.inter-agent-comms or /mnt/c/Users/<you>/.agora) is not a
+ * redirect. True when the account home cannot be read.
+ */
+export function storeRedirected(env = process.env, { userHome, wslUsers = WSL_USERS, username } = {}) {
+  const src = envSource(env, 'HOME');
+  if (!src) return false;
+  if (userHome === undefined) try { userHome = os.userInfo().homedir; } catch { return true; }
+  if (!userHome) return true;
+  if (username === undefined) try { username = os.userInfo().username; } catch { username = undefined; }
+  const inside = (p, r) => { const rel = path.relative(r, p); return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel)); };
+  const target = path.resolve(env[src]);
+  // A store spelled inside the Windows users tree is judged by spelling alone: deciding whether
+  // that tree may be scanned must not touch it. Only the user's own directory there is theirs.
+  const win = wslUsers ? path.resolve(wslUsers) : null; const mine = win && username ? path.resolve(path.posix.join(wslUsers, username)) : null;
+  if (win && inside(target, win)) return !(mine && inside(target, mine));
+  // Anywhere else, judge where the store really is: its resolved location when it exists, else its spelling.
+  let where = target; try { where = fs.realpathSync(target); } catch { /* not created yet: judge the spelling */ }
+  if (win && inside(where, win)) return !(mine && inside(where, mine));
+  const homes = [path.resolve(userHome)];
+  try { homes.push(fs.realpathSync(userHome)); } catch { /* keep the spelling */ }
+  return !homes.some((h) => inside(where, h));
+}
+
+function probeStoreConfig(d) {
+  const cfg = path.join(d, 'config.json');
+  try {
+    if (!fs.statSync(cfg).isFile()) return 'unreadable';
+    fs.readFileSync(cfg, 'utf8');
+    return 'present';
+  } catch (e) {
+    return e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'absent' : 'unreadable';
+  }
+}
+
+export function resolveHomeWhy(explicit, env = process.env, { homedir = os.homedir(), wslUsers = WSL_USERS, username, userHome } = {}) {
   if (explicit) return { home: explicit, why: '--home' };
   const src = envSource(env, 'HOME');
   if (src) return { home: env[src], why: src };
-  const init = (d) => fs.existsSync(path.join(d, 'config.json'));
+  let firstUnreadable = null;
+  const skipped = [];
+  const rememberUnreadable = (home, why, label) => {
+    skipped.push(label);
+    if (!firstUnreadable) firstUnreadable = { home, why };
+  };
   const local = path.join(homedir, STORE_DIR);
-  if (init(local)) return { home: local, why: `initialised ~/${STORE_DIR}` };
+  const localState = probeStoreConfig(local);
+  if (localState === 'present') return { home: local, why: `initialised ~/${STORE_DIR}` };
+  if (localState === 'unreadable') rememberUnreadable(local, `unreadable ~/${STORE_DIR}`, `~/${STORE_DIR}`);
   const legacy = path.join(homedir, LEGACY_STORE_DIR);
-  if (init(legacy)) return { home: legacy, why: `initialised legacy ~/${LEGACY_STORE_DIR} (used in place)` };
-  if (wslUsers && fs.existsSync(wslUsers)) {
+  const legacyState = probeStoreConfig(legacy);
+  if (legacyState === 'present') {
+    const skipNote = skipped.length ? `; skipped unreadable ${skipped.join(', ')}` : '';
+    return { home: legacy, why: `initialised legacy ~/${LEGACY_STORE_DIR} (used in place${skipNote})` };
+  }
+  if (legacyState === 'unreadable') rememberUnreadable(legacy, `unreadable legacy ~/${LEGACY_STORE_DIR}`, `legacy ~/${LEGACY_STORE_DIR}`);
+  if (wslUsers && !homeOverridden(env, userHome) && fs.existsSync(wslUsers)) {
     let name = username || 'unknown'; if (!username) try { name = os.userInfo().username; } catch {}
     for (const [dir, label] of [[STORE_DIR, ''], [LEGACY_STORE_DIR, 'legacy ']]) {
       const win = path.posix.join(wslUsers, name, dir);
-      if (init(win)) return { home: win, why: `initialised ${label}Windows-side store (WSL)${label ? ', used in place' : ''}` };
+      const winState = probeStoreConfig(win);
+      if (winState === 'present') {
+        const skipNote = skipped.length ? ` (skipped unreadable ${skipped.join(', ')})` : '';
+        return { home: win, why: `initialised ${label}Windows-side store (WSL)${label ? ', used in place' : ''}${skipNote}` };
+      }
     }
   }
+  if (firstUnreadable) return firstUnreadable;
   return { home: local, why: 'default (no store initialised yet)' };
 }
 
@@ -336,6 +412,17 @@ export class Store {
     });
   }
 
+  assertConfigReadable() {
+    const p = path.join(this.home, 'config.json');
+    try {
+      if (!fs.statSync(p).isFile()) throw Object.assign(new Error(`${p} is not a file`), { code: 'EISDIR' });
+      fs.readFileSync(p, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;
+      throw new Error(`${this.home} config.json cannot be read (${e.code || e.message}); refusing to write with default limits and family rules`);
+    }
+  }
+
   config() {
     // a config.json that parses but is not an object (null, an array, a number) is treated
     // like unparseable JSON: readJson's fallback, the defaults
@@ -447,8 +534,11 @@ export class Store {
    * Read paths (brief, see Agora.prepareBoardRead) do not, and see each file as it was when
    * read, as their synchronous reads always have; taking the lock later in the same process
    * drops these entries (invalidate), and READS_GEN keeps a read still in flight then from
-   * being filed, so a writer's guards never read them. The automatic sweep (which passes `ids`, the candidates it chose) does not, and uses the
-   * text only to choose: it decides each thread again from a read taken under the lock.
+   * being filed. So a writer's guards never read text older than their lock: what they see
+   * was read after invalidate() ran as the lock was taken, while no other writer can change
+   * the file. The automatic sweep does not use this cache: it reads its candidates with
+   * readThreadTexts into a private map, without the lock, uses that text only to choose,
+   * and decides each thread again from a read taken under the lock.
    */
   async prefetchThreads({ concurrency = 16, ids = this.threadIds() } = {}) {
     let next = 0;
@@ -700,6 +790,21 @@ export class Store {
       } catch (e) { if (e.code !== 'ENOENT') throw e; } finally { if (fd !== undefined) fs.closeSync(fd); }
       fs.appendFileSync(p, line, { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND });   // ENOENT if gone
     });
+  }
+  /**
+   * Stat thread files concurrently, `concurrency` at a time: id -> { size, mtimeMs }, null when
+   * gone, or { error } when the stat failed some other way. Not cached; read-only.
+   */
+  async threadStats(ids, { concurrency = 16 } = {}) {
+    const out = new Map(); let next = 0;
+    const worker = async () => {
+      while (next < ids.length) {
+        const id = ids[next++];
+        try { const st = await fs.promises.stat(this.threadPath(id)); out.set(id, { size: st.size, mtimeMs: st.mtimeMs }); } catch (e) { out.set(id, e.code === 'ENOENT' ? null : { error: e.code || 'EIO' }); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, ids.length)) }, worker));
+    return out;
   }
   /** The thread file's stat straight from disk (size, mtimeMs), or null when it is gone. */
   threadStat(id) { try { return fs.statSync(this.threadPath(id)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }

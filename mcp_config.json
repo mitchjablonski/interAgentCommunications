@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "iac": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/bin/iac-mcp.js", "--antigravity"]
+    }
+  }
+}

@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const HOOK_RECEIPT_FILE = 'iac-codex-hook-receipt.json';
+export const AGY_HOOK_RECEIPT_FILE = 'iac-agy-hook-receipt.json';
 const STATUSES = new Set(['no-payload', 'ignored-event', 'unattested-session', 'identity-rejected', 'brief-empty', 'brief-emitted', 'failure']);
 
 // Why a session went unattested; written only with that status. Fixed enum, never a value.
 export const REASONS = new Set(['no-session-id', 'bad-session-id', 'no-transcript-path', 'no-codex-home',
   'rollout-not-found', 'rollout-ambiguous', 'transcript-unresolvable', 'transcript-mismatch']);
+export const AGY_REASONS = new Set(['no-session-id', 'bad-session-id', 'no-transcript-path', 'no-app-dir',
+  'transcript-not-found', 'transcript-ambiguous', 'transcript-unresolvable', 'transcript-mismatch']);
 
 // Runtime-owned ancestors must remain stable during this operation. Node has no portable
 // dirfd-relative rename, so this is defensive local diagnostics, not an adversarial sandbox.
@@ -26,16 +29,16 @@ function safeDirectory(value) {
   return resolved;
 }
 
-function safeTarget(file) {
+function safeTarget(file, eventName = 'codex-hook-invocation', reasons = REASONS) {
   try {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || !(stat.mode & 0o222) || stat.size > 200) return false;
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
     const keys = Object.keys(value).join(',');
     const reasonOk = keys === 'schema,event,status,timestamp' ||
-      (keys === 'schema,event,status,reason,timestamp' && value.status === 'unattested-session' && REASONS.has(value.reason));
+      (keys === 'schema,event,status,reason,timestamp' && value.status === 'unattested-session' && reasons.has(value.reason));
     return reasonOk && value.schema === 1 &&
-      value.event === 'codex-hook-invocation' && STATUSES.has(value.status) &&
+      value.event === eventName && STATUSES.has(value.status) &&
       typeof value.timestamp === 'string' && new Date(value.timestamp).toISOString() === value.timestamp;
   } catch (e) { return e.code === 'ENOENT'; }
 }
@@ -45,34 +48,43 @@ function sameFile(file, expected) {
   catch { return false; }
 }
 
-/** Best-effort, content-free last invocation only. Never receives stdin or identity data. */
-export function writeHookReceipt(status, env = process.env, reason) {
+function writePluginHookReceipt(status, env, reason, { fileName, eventName, reasons }) {
   let fd; let temporary; let owned = false; let staged;
   try {
     if (!STATUSES.has(status)) return;
-    if (reason !== undefined && !(status === 'unattested-session' && REASONS.has(reason))) reason = undefined;
+    if (reason !== undefined && !(status === 'unattested-session' && reasons.has(reason))) reason = undefined;
     const base = safeDirectory(env.PLUGIN_DATA); if (!base) return;
     const child = path.join(base, 'iac-hook-receipt');
     try { fs.mkdirSync(child, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') return; }
     const directory = safeDirectory(child); if (!directory) return;
-    const target = path.join(directory, HOOK_RECEIPT_FILE);
+    const target = path.join(directory, fileName);
     temporary = `${target}.tmp`;
-    if (!safeTarget(target)) return;
+    if (!safeTarget(target, eventName, reasons)) return;
     // One fixed exclusive staging slot bounds retention and makes concurrent invocations skip.
     // An abandoned slot is left alone; never remove a file owned by another invocation.
     fd = fs.openSync(temporary, 'wx', 0o600); owned = true;
     const stat = fs.fstatSync(fd); staged = stat;
     if (!stat.isFile() || stat.nlink !== 1) return;
-    const receipt = { schema: 1, event: 'codex-hook-invocation', status, ...(reason ? { reason } : {}), timestamp: new Date().toISOString() };
+    const receipt = { schema: 1, event: eventName, status, ...(reason ? { reason } : {}), timestamp: new Date().toISOString() };
     fs.writeFileSync(fd, `${JSON.stringify(receipt)}\n`); fs.fsyncSync(fd);
     fs.closeSync(fd); fd = undefined;
-    if (safeDirectory(child) !== directory || !safeTarget(target) || !sameFile(temporary, staged)) return;
+    if (safeDirectory(child) !== directory || !safeTarget(target, eventName, reasons) || !sameFile(temporary, staged)) return;
     fs.renameSync(temporary, target); owned = false;
   } catch {} // Diagnostics must never change hook output or exit status.
   finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
     if (owned && staged && sameFile(temporary, staged)) { try { fs.unlinkSync(temporary); } catch {} }
   }
+}
+
+/** Best-effort, content-free last invocation only. Never receives stdin or identity data. */
+export function writeHookReceipt(status, env = process.env, reason) {
+  writePluginHookReceipt(status, env, reason, { fileName: HOOK_RECEIPT_FILE, eventName: 'codex-hook-invocation', reasons: REASONS });
+}
+
+/** Content-free receipt for Antigravity hooks (`iac agy-hook`), stored separately from Codex's. */
+export function writeAntigravityHookReceipt(status, env = process.env, reason) {
+  writePluginHookReceipt(status, env, reason, { fileName: AGY_HOOK_RECEIPT_FILE, eventName: 'antigravity-hook-invocation', reasons: AGY_REASONS });
 }
 
 // ---- Claude `brief --hook` receipts -------------------------------------------------

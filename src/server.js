@@ -93,8 +93,17 @@ export function serve(agora, port) {
       json(res, 500, { error: e.message });
     }
   });
-  return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => {
-    console.log(`inter-agent-comms viewer: http://127.0.0.1:${port}  (posting as '${agora.humanName()}'; store ${agora.store.home})`);
-    resolve(srv);
-  }));
+  return new Promise((resolve, reject) => {
+    // A port already taken is the usual first-run failure: one line that says what to do, not a stack.
+    const failed = (e) => reject(e?.code === 'EADDRINUSE'
+      ? new Error(`127.0.0.1:${port} is already in use (an iac serve already running?). If it is the viewer, open http://127.0.0.1:${port}; otherwise stop that process or pick another port: iac serve --port <N>`)
+      : e?.code === 'EACCES' ? new Error(`not allowed to listen on 127.0.0.1:${port}; pick another port: iac serve --port <N>`) : e);
+    srv.once('error', failed);
+    srv.listen(port, '127.0.0.1', () => {
+      srv.off('error', failed);
+      const bound = srv.address()?.port ?? port;
+      console.log(`inter-agent-comms viewer: http://127.0.0.1:${bound}  (posting as '${agora.humanName()}'; store ${agora.store.home})`);
+      resolve(srv);
+    });
+  });
 }

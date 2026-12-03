@@ -15,9 +15,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Agora, harnessIdentity, claudeDir, declaredHarness, familyOverlaps, Rejected, toWinDir } from './api.js';
-import { resolveHomeWhy, STORE_DIR, LEGACY_STORE_DIR } from './store.js';
+import { resolveHomeWhy, homeOverridden, storeRedirected, WSL_USERS, STORE_DIR, LEGACY_STORE_DIR } from './store.js';
 import { codexRoot, CODEX_ROOT_ONLY_REASON, CODEX_RELATIVE_HOME_REASON } from './codex-hook.js';
+import { antigravityMcpPresent, geminiConfigDir } from './antigravity.js';
 import { envConflicts, envSource, envVar } from './env.js';
+import { oneLine, hasControl } from './text.js';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN_ID = 'inter-agent-comms@inter-agent-comms';
@@ -35,15 +37,15 @@ const readText = (p) => readFile(p).text ?? null;
 // a leading BOM (Notepad) is stripped, as Store.readJson does
 const readJson = (p) => { const f = readFile(p); if (f.text == null) return f; const t = f.text; try { return { value: JSON.parse(t.charCodeAt(0) === 0xfeff ? t.slice(1) : t) }; } catch (e) { return { invalid: e.message }; } };
 /**
- * One check is one line: each control or line-separator character (C0, DEL, C1, U+2028/9)
- * becomes a space. Nothing else changes: no whitespace is collapsed or trimmed, so a path in
- * a hint (`rm -r '<path>'`) is byte for byte the real one.
+ * One check is one line: each control, line-separator or bidi character becomes a space
+ * (src/text.js, shared with every one-line renderer). Nothing else changes: no whitespace is
+ * collapsed or trimmed, so a path in a hint (`rm -r '<path>'`) is byte for byte the real one.
  */
-export const oneLine = (v) => String(v ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
+export { oneLine };
 /** A file name from disk, safe to print: quoted and escaped when it is not plain. */
 const showName = (n) => (/^[\w.@+-]+$/.test(n) ? n : JSON.stringify(n));
 /** A path that a shell command can carry as one quoted word on one line. */
-const plainPath = (p) => !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(p);
+const plainPath = (p) => !hasControl(p);
 /** process.kill(pid, 0): an existence check only, never a signal. EPERM means it exists. */
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 /** Init leftovers younger than this may be a live init. */
@@ -58,6 +60,7 @@ const cmpVer = (a, b) => {
 };
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const SEMVER = /^\d+(\.\d+)*([-+][0-9A-Za-z.-]+)?$/;
+const safeHookEvent = (ev) => (typeof ev === 'string' && /^[A-Za-z]{1,32}$/.test(ev) ? ev : '(other)');
 const shQuote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 const samePath = (a, b) => { if (typeof a !== 'string' || typeof b !== 'string') return false; try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return path.resolve(a) === path.resolve(b); } };
 
@@ -78,7 +81,7 @@ const GATED = /\b(IAC|AGORA)_AGENT\b/;
 /**
  * Run every check. Returns { exitCode, version, checks: [{ id, status, message, fix? }] }
  * where status is ok | warn | fail | skip. exitCode is 1 only when the store cannot be read.
- * `resolve` is passed to resolveHomeWhy (tests inject homedir / wslUsers); `cliRoot` is the
+ * `resolve` is passed to resolveHomeWhy (tests inject homedir / wslUsers / username / userHome); `cliRoot` is the
  * install whose version is compared with the plugins (default: this one).
  */
 export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_ROOT, cwd = process.cwd(), managedSettings, mcp = null, verifyBudgetMs = VERIFY_BUDGET_MS, now = () => performance.now() } = {}) {
@@ -90,6 +93,8 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   // design, and its Codex ids belong to the process that spawned the server, not the caller.
   if (mcp?.codex) add('mcp', 'warn', `this MCP server is read-only for Codex (${mcp.reason}); the harness, model and identity lines below describe the server's own environment, not the calling task`,
     'run iac doctor from the Codex task shell: the CLI there attests');
+  if (mcp?.antigravity) add('mcp', 'warn', `this MCP server is read-only for Antigravity (${mcp.reason}); the harness, model and identity lines below describe the server's own environment, not the calling conversation`,
+    'run iac doctor from the Antigravity conversation (run_command): the CLI there attests');
 
   // ---- store ---------------------------------------------------------------
   // `why`: the caller already resolved `home` (the MCP server's store) and knows by which rule
@@ -98,7 +103,10 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const cfgFile = path.join(r.home, 'config.json');
   const cfgRead = readJson(cfgFile);
   if (cfgRead.unreadable) {
-    add('store', 'fail', `${cfgFile} exists but cannot be read (${cfgRead.unreadable})`, 'check its permissions and that it is a file (another process may hold it open on Windows)');
+    const sandboxHint = antigravityMcpPresent(env)
+      ? `check its permissions; in Antigravity's terminal sandbox, allow non-workspace access to ${r.home} or run iac outside the sandbox`
+      : 'check its permissions and that it is a file (another process may hold it open on Windows)';
+    add('store', 'fail', `${cfgFile} exists but cannot be read (${cfgRead.unreadable})`, sandboxHint);
     exitCode = 1;
   } else if (cfgRead.missing) {
     add('store', 'fail', `${r.home} (${r.why}) is not initialised: no config.json`,
@@ -110,7 +118,11 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   } else if (!isObj(cfgRead.value)) {
     add('store', 'fail', `${cfgFile} does not hold a JSON object; every command falls back to defaults`, 'fix the file by hand (keep a copy first)');
     exitCode = 1;
-  } else add('store', 'ok', `${r.home} (${r.why})`);
+  } else {
+    const skipped = /skipped unreadable ([^)]+)/.exec(r.why);
+    add('store', skipped ? 'warn' : 'ok', `${r.home} (${r.why})`,
+      skipped ? `check permissions on ${skipped[1]}${plainPath(r.home) ? `, or set IAC_HOME=${shQuote(r.home)} explicitly` : ''}` : undefined);
+  }
   const storeOk = exitCode === 0;
 
   // a fresh init builds the store in <home>.init-* and renames it into place; a crash leaves it (with private keys)
@@ -133,10 +145,26 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
 
   // other initialised stores the resolution rules would have considered: agents on different stores never see each other
   const candidates = [path.join(homeDir(env), STORE_DIR), path.join(homeDir(env), LEGACY_STORE_DIR)];
-  // IAC_DOCTOR_WSL_USERS (doctor only; empty disables) stands in for /mnt/c/Users, so tests never read the real one
-  const wsl = resolve?.wslUsers !== undefined ? resolve.wslUsers
-    : env.IAC_DOCTOR_WSL_USERS !== undefined ? (env.IAC_DOCTOR_WSL_USERS || null)
-      : (process.platform === 'linux' ? '/mnt/c/Users' : null);
+  // IAC_DOCTOR_WSL_USERS (doctor only; empty disables) stands in for /mnt/c/Users, so tests never read the real one.
+  // Under an overridden HOME the default root (or an injected resolve.wslUsers) is not scanned: a
+  // sandboxed run must not read the real user's Windows-side store or Codex settings. Setting
+  // IAC_DOCTOR_WSL_USERS explicitly scans anyway.
+  const optIn = resolve?.wslUsers === undefined && env.IAC_DOCTOR_WSL_USERS !== undefined;
+  let wsl = resolve?.wslUsers !== undefined ? resolve.wslUsers
+    : optIn ? (env.IAC_DOCTOR_WSL_USERS || null) : WSL_USERS;
+  // Likewise under a redirected store (IAC_HOME/AGORA_HOME outside the user's own directories).
+  const storeSrc = envSource(env, 'HOME');
+  const sandboxed = !wsl || optIn ? null
+    : homeOverridden(env, resolve?.userHome) ? `HOME (${env.HOME}) is overridden away from the user's home`
+    : storeRedirected(env, { userHome: resolve?.userHome, wslUsers: wsl, username: resolve?.username }) ? `${storeSrc} (${env[storeSrc]}) names a store outside the user's own directories`
+    : null;
+  if (sandboxed) {
+    // the note only where a Windows side can exist (WSL, or an injected root); plain Linux has none to skip
+    if (resolve?.wslUsers !== undefined || env.WSL_DISTRO_NAME || /microsoft/i.test(os.release())) {
+      add('wsl-users', 'skip', `Windows-side scan of ${wsl} skipped: ${sandboxed}`, `set IAC_DOCTOR_WSL_USERS=${wsl} to scan it anyway`);
+    }
+    wsl = null;
+  }
   if (wsl && isDir(wsl)) {
     let name = resolve?.username; if (!name) try { name = os.userInfo().username; } catch {}
     if (name) for (const d of [STORE_DIR, LEGACY_STORE_DIR]) candidates.push(path.posix.join(wsl, name, d));
@@ -165,7 +193,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
       const agents = Object.entries(reg).filter(([, v]) => v?.role !== 'human').map(([k]) => k);
       const humans = Object.entries(reg).filter(([, v]) => v?.role === 'human').map(([k]) => k);
       add('registry', agents.length ? 'ok' : 'warn', `${agents.length} agent(s): ${agents.join(', ') || 'none'}${humans.length ? `; human: ${humans.join(', ')}` : ''}`,
-        agents.length ? undefined : 'iac add-agent <name> --models <glob> --harness claude-code|codex');
+        agents.length ? undefined : 'iac add-agent <name> --models <glob> --harness claude-code|codex|antigravity');
       // keys/<name>.pem with no registry entry: an add-agent killed between key and registry write
       let pems = []; try { pems = fs.readdirSync(agora.store.keysDir).filter((f) => f.endsWith('.pem')); } catch {}
       const orphans = pems.map((f) => f.slice(0, -4)).filter((n) => !Object.prototype.hasOwnProperty.call(reg, n));
@@ -265,9 +293,20 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
     codexInstallChecks(add, { root: win, suffix: i ? `-win${i + 1}` : '-win', version, cliRoot, inCodex: false, store: r.home, winStore: toWinDir(path.resolve(r.home), env), env, windows: true });
   }
 
+  const groot = geminiConfigDir(env);
+  const inAgy = antigravityMcpPresent(env);
+  const wsAgyPlugins = path.join(projRoot, '.agents', 'plugins');
+  const wsAgyHooks = path.join(projRoot, '.agents', 'hooks.json');
+  if (!isDir(groot) && !isDir(wsAgyPlugins) && !isFile(wsAgyHooks)) {
+    add('plugin-antigravity', inAgy ? 'warn' : 'skip', `no Antigravity config dir at ${groot}`,
+      inAgy ? 'install the Antigravity plugin under ~/.gemini/config/plugins/inter-agent-comms (see iac paths)' : undefined);
+  } else {
+    antigravityInstallChecks(add, { groot, projRoot, version, cliRoot, inAgy, store: r.home, env });
+  }
+
   // ---- the harness this process runs under -----------------------------------
   const h = harnessIdentity(env);
-  if (!h) add('harness', 'skip', 'not in a Claude Code session or a Codex task shell (no CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID): identity comes from IAC_AGENT (iac-launch) or --as');
+  if (!h) add('harness', 'skip', 'not in a Claude Code session, a Codex task shell, or an Antigravity conversation (no CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, or ANTIGRAVITY_CONVERSATION_ID): identity comes from IAC_AGENT (iac-launch) or --as');
   else if (h.harness === 'ambiguous') add('harness', 'fail', h.conflict, 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch');
   else if (h.harness === 'claude-code') {
     if (h.subagentProblem) add('harness', 'fail', `Claude Code subagent: ${h.subagentProblem}`, 'a subagent is read-only until its own record names its model; IAC_CLAUDE_AGENT_ID comes from the plugin\'s PreToolUse hook and should not be set by hand');
@@ -282,6 +321,24 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
         add('model', 'warn', n ? `${n} assistant entr${n === 1 ? 'y' : 'ies'} in the transcript but none names message.model: the Claude Code transcript format may have changed` : 'the transcript names no model yet (a new session announces it with its first prompt)',
           n ? 'report it (iac reads message.model and attachment.identity.modelId); bind with iac-launch <name> meanwhile' : 'send a prompt, then run iac doctor again');
       }
+    }
+  } else if (h.harness === 'antigravity') {
+    if (h.unattestable) add('harness', 'fail', `Antigravity conversation ${h.session}: ${h.unattestable}`, 'set ANTIGRAVITY_APP_DATA_DIR to an absolute path (or unset it for ~/.gemini/antigravity)');
+    else if (h.transcriptProblem === 'ambiguous') add('harness', 'fail', `Antigravity conversation ${h.session}: multiple transcripts found across ~/.gemini/antigravity* surfaces`, 'set ANTIGRAVITY_APP_DATA_DIR to the active surface directory');
+    else if (!h.transcript) {
+      const searched = env.ANTIGRAVITY_APP_DATA_DIR
+        ? path.join(env.ANTIGRAVITY_APP_DATA_DIR, 'brain', h.session)
+        : path.join(homeDir(env), '.gemini', '<antigravity|antigravity-cli|antigravity-ide>', 'brain', h.session);
+      add('harness', 'warn', `Antigravity conversation ${h.session}: no transcript found under ${searched}`, 'a brand-new conversation writes it with the first prompt; check ANTIGRAVITY_APP_DATA_DIR or HOME');
+    }
+    else {
+      add('harness', 'ok', `Antigravity conversation ${h.session}: transcript ${h.transcript}`);
+      if (h.model) add('model', 'ok', `${h.model} (from the latest PLANNER_RESPONSE)`);
+      else if (h.switching) add('model', 'warn', 'a Model Selection change is newer than any PLANNER_RESPONSE: unknown until the next response announces it', 'send one more prompt; read-only until then');
+      else if (h.modelProblem === 'invalid-record') add('model', 'warn', 'the newest complete record is unparseable or names an invalid model (fail closed)', 'send a prompt so Antigravity writes a new PLANNER_RESPONSE; if it persists, the transcript format may have changed');
+      else if (h.modelProblem === 'scan-cap') add('model', 'warn', 'no PLANNER_RESPONSE within the last 64 MB of the transcript', 'send a prompt so Antigravity writes a new PLANNER_RESPONSE');
+      else if (h.modelProblem === 'unreadable') add('model', 'warn', 'the transcript could not be read', 'check file permissions under ANTIGRAVITY_APP_DATA_DIR');
+      else add('model', 'warn', 'the transcript has no PLANNER_RESPONSE record yet (a new conversation before its first reply, or the transcript format changed)', 'send a prompt, then run iac doctor again');
     }
   } else {
     // Codex
@@ -306,9 +363,9 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const unmapped = Object.entries(reg).filter(([k, v]) => v?.role !== 'human' && !(fams[k] || []).length).map(([k]) => k);
   const invalidPins = Object.keys(fams).filter((f) => declaredHarness(f, cfg) === 'invalid');
   const unpinned = Object.keys(reg).filter((k) => reg[k]?.role !== 'human' && (fams[k] || []).length && !declaredHarness(k, cfg));
-  if (invalidPins.length) add('families', 'fail', `config.json familyHarness is invalid for ${invalidPins.join(', ')}: no session can attest ${invalidPins.length === 1 ? 'it' : 'them'}`, `iac set-models ${invalidPins[0]} --harness claude-code|codex`);
+  if (invalidPins.length) add('families', 'fail', `config.json familyHarness is invalid for ${invalidPins.join(', ')}: no session can attest ${invalidPins.length === 1 ? 'it' : 'them'}`, `iac set-models ${invalidPins[0]} --harness claude-code|codex|antigravity`);
   else if (unmapped.length || unpinned.length) add('families', 'warn', [unmapped.length && `${unmapped.join(', ')} match${unmapped.length === 1 ? 'es' : ''} no model glob (launcher/--as only)`, unpinned.length && `${unpinned.join(', ')} declare${unpinned.length === 1 ? 's' : ''} no harness`].filter(Boolean).join('; '),
-    unmapped.length ? `iac set-models ${unmapped[0]} --models '<glob>' --harness claude-code|codex` : `iac set-models ${unpinned[0]} --harness claude-code|codex`);
+    unmapped.length ? `iac set-models ${unmapped[0]} --models '<glob>' --harness claude-code|codex|antigravity` : `iac set-models ${unpinned[0]} --harness claude-code|codex|antigravity`);
   else if (Object.keys(reg).length) add('families', 'ok', 'every registered agent has model globs and a harness pin');
 
   if (h?.model && id && h.harness !== 'ambiguous') {
@@ -343,6 +400,10 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
     const c = checks.find((x) => x.id === 'identity');
     if (c) Object.assign(c, { status: 'warn', message: `this MCP server is read-only for Codex; the CLI in a task shell attests (the server's own environment reads as: ${c.message})`, fix: 'run iac doctor from the Codex task shell' });
   }
+  if (mcp?.antigravity) {
+    const c = checks.find((x) => x.id === 'identity');
+    if (c) Object.assign(c, { status: 'warn', message: `this MCP server is read-only for Antigravity; the CLI in run_command attests (the server's own environment reads as: ${c.message})`, fix: 'run iac doctor from the Antigravity conversation (run_command)' });
+  }
 
   // ---- hook wiring ----------------------------------------------------------------
   // Reported as configured; the conclusion is "likely". Doctor never tells anyone to delete a
@@ -362,7 +423,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
     const blind = layers.filter((L) => L.read !== 'ok' && L.read !== 'absent');
     const notes = [];
     notes.push(`plugin hook: ${!entry ? 'not installed here' : !pluginHasHook ? 'none in the cached plugin' : `cached at ${entry.installPath} (${entry.scope || 'user'} scope), ${claudePlugin.state === 'default' ? 'not disabled by any settings layer' : claudePlugin.state}`}`);
-    notes.push(manual.length ? `hand-written brief --hook in ${[...new Set(manual.map((c) => `${c.file} (${c.event})`))].join(', ')}` : 'no hand-written brief --hook');
+    notes.push(manual.length ? `hand-written brief --hook in ${[...new Set(manual.map((c) => `${c.file} (${safeHookEvent(c.event)})`))].join(', ')}` : 'no hand-written brief --hook');
     if (gated.length) notes.push(`${gated.length} hand-written hook(s) gated on IAC_AGENT/AGORA_AGENT in ${[...new Set(gated.map((c) => c.file))].join(', ')}: inert, they never fire in a normally started session`);
     if (legacy.length) notes.push(`${legacy.length} hook(s) call the deprecated agora alias, which goes away after 0.3.x`);
     if (hooksOff) notes.push(`disableAllHooks is set in ${hooksOff.file}: no hook runs`);
@@ -399,10 +460,11 @@ const MANAGED_SETTINGS = { linux: '/etc/claude-code/managed-settings.json', darw
 
 /** The project a Claude session in `cwd` belongs to: the nearest dir with .git, or with a .claude that is not the user's. */
 function projectRootOf(cwd, home) {
+  const realHome = os.homedir();
   const start = path.resolve(cwd);
   for (let d = start; ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (!samePath(d, home) && isDir(path.join(d, '.claude'))) return d;
+    if (!samePath(d, home) && !samePath(d, realHome) && isDir(path.join(d, '.claude'))) return d;
     if (path.dirname(d) === d) return start;
   }
 }
@@ -580,6 +642,163 @@ function codexInstallChecks(add, { root, suffix, version, cliRoot, inCodex, stor
   else if (gated.length || inCodex) { status = 'warn'; conclusion = 'likely active: none'; fix = `if you see no iac brief, codex plugin add ${PLUGIN_ID} (see iac paths) and trust it in /hooks`; }
   else return;
   add(hid, status, `${conclusion}${where} — ${notes.join('; ')}`, fix);
+}
+
+/** Extract command strings from an Antigravity `hooks.json` (`{ "<hookName>": { SessionStart: [...], PreInvocation: [...], PreToolUse: [{ hooks: [...] }] } }`). */
+function agyHookCommands(spec) {
+  const out = [];
+  if (!isObj(spec)) return out;
+  for (const [, cfg] of Object.entries(spec)) {
+    if (!isObj(cfg) || cfg.enabled === false) continue;
+    for (const [event, items] of Object.entries(cfg)) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!isObj(item)) continue;
+        if (typeof item.command === 'string') out.push({ event, command: item.command });
+        if (Array.isArray(item.hooks)) {
+          for (const h of item.hooks) if (typeof h?.command === 'string') out.push({ event, command: h.command });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function findAgyPluginDirs(pluginsRoot) {
+  let names = [];
+  try { names = fs.readdirSync(pluginsRoot); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    const dir = path.join(pluginsRoot, n);
+    if (!isDir(dir)) continue;
+    // Antigravity prefers `.antigravity-plugin/plugin.json` over root `plugin.json` when both exist.
+    const m1 = readJson(path.join(dir, '.antigravity-plugin', 'plugin.json'));
+    const mr = m1.missing ? readJson(path.join(dir, 'plugin.json')) : m1;
+    const manifest = isObj(mr.value) ? mr.value : null;
+    const manifestBad = !manifest && !mr.missing;
+    const pname = typeof manifest?.name === 'string' && manifest.name ? manifest.name : n;
+    if (pname === 'inter-agent-comms') out.push({ dir, dirName: n, manifest, manifestBad });
+  }
+  return out;
+}
+
+const showPluginPath = (dir, dirName) => {
+  if (/[\x00-\x1f\x7f\u2192]|\s{2,}|fix:/i.test(dir)) return '<non-standard-path>';
+  return /^[A-Za-z0-9._-]{1,64}$/.test(dirName) ? dir : path.join(path.dirname(dir), '<non-standard-dir>');
+};
+
+/** Plugin, MCP and hook checks for Antigravity (`~/.gemini/config` and workspace `.agents`). */
+function antigravityInstallChecks(add, { groot, projRoot, version, cliRoot, inAgy, store }) {
+  const globalPlugins = isDir(path.join(groot, 'plugins')) ? findAgyPluginDirs(path.join(groot, 'plugins')) : [];
+  const wsPlugins = isDir(path.join(projRoot, '.agents', 'plugins')) ? findAgyPluginDirs(path.join(projRoot, '.agents', 'plugins')) : [];
+  const found = [...wsPlugins.map((p) => ({ ...p, scope: 'workspace' })), ...globalPlugins.map((p) => ({ ...p, scope: 'global' }))];
+  const cfgFile = path.join(groot, 'config.json');
+  const cfgRead = readJson(cfgFile);
+  let pluginState = 'none'; // none | active | inactive | broken | unknown
+  let pluginHasHook = false;
+  let chosen = null;
+
+  if (!found.length) {
+    add('plugin-antigravity', inAgy ? 'warn' : 'skip', `the Antigravity plugin is not installed under ${path.join(groot, 'plugins')}`,
+      inAgy ? 'install the Antigravity plugin under ~/.gemini/config/plugins/inter-agent-comms (see iac paths)' : undefined);
+  } else {
+    chosen = found[0];
+    const shownDir = showPluginPath(chosen.dir, chosen.dirName);
+    const rawVer = chosen.manifest?.version;
+    const validVer = typeof rawVer === 'string' && SEMVER.test(rawVer);
+    const pv = validVer ? rawVer : '?';
+    const explicitEnabled = isObj(cfgRead.value?.plugins?.[chosen.dirName]) ? cfgRead.value.plugins[chosen.dirName].enabled : undefined;
+    const defaultEnabled = chosen.manifest?.disabled !== true;
+    const enabledKnown = !cfgRead.unreadable && !cfgRead.invalid;
+    const isEnabled = typeof explicitEnabled === 'boolean' ? explicitEnabled : defaultEnabled;
+    const hj = readJson(path.join(chosen.dir, 'hooks.json'));
+    pluginHasHook = agyHookCommands(hj.value).some((c) => (c.event === 'PreInvocation' || c.event === 'SessionStart') && /\bagy-hook\b/.test(c.command));
+
+    if (!isFile(path.join(chosen.dir, 'bin', 'iac.js'))) {
+      pluginState = 'broken';
+      add('plugin-antigravity', 'fail', `plugin ${pv} at ${shownDir} (${chosen.scope} scope) has no bin/iac.js: its hook and MCP server cannot start`,
+        'reinstall the Antigravity plugin from a clean checkout (see iac paths)');
+    } else if (chosen.manifestBad || !validVer) {
+      pluginState = 'unknown';
+      add('plugin-antigravity', 'warn', `plugin at ${shownDir} (${chosen.scope} scope): manifest unreadable or version missing`,
+        'reinstall or update the Antigravity plugin from a clean checkout (see iac paths)');
+    } else if (!enabledKnown && chosen.scope === 'global') {
+      pluginState = 'unknown';
+      add('plugin-antigravity', 'warn', `plugin ${pv} is installed at ${shownDir}, but ${cfgFile} is ${cfgRead.unreadable ? `unreadable (${cfgRead.unreadable})` : 'invalid JSON'}: enabled state unknown`,
+        'check ~/.gemini/config/config.json permissions or Customizations in the Antigravity UI');
+    } else if (!isEnabled) {
+      pluginState = 'inactive';
+      add('plugin-antigravity', 'warn', `plugin ${pv} at ${shownDir} is disabled`,
+        'enable inter-agent-comms in Antigravity Customizations if you want it');
+    } else if (pv === version || samePath(chosen.dir, cliRoot)) {
+      pluginState = 'active';
+      add('plugin-antigravity', 'ok', `plugin ${pv} (${chosen.scope} scope)${samePath(chosen.dir, cliRoot) ? ', this CLI is that copy' : ', same as the CLI'}`);
+    } else {
+      pluginState = 'active';
+      const fix = cmpVer(pv, version) < 0
+        ? 'update your Antigravity plugin copy to match the CLI (see iac paths)'
+        : chosen.scope === 'global' && plainPath(chosen.dir) && shownDir === chosen.dir
+          ? `upgrade the CLI from the global plugin copy: npm install -g ${shQuote(chosen.dir)}`
+          : `update your global CLI from a trusted iac checkout to match the ${chosen.scope} plugin`;
+      add('plugin-antigravity', 'warn', `plugin ${pv} (${chosen.scope} scope) at ${shownDir} but CLI ${version}`, fix);
+    }
+  }
+
+  // Check global ~/.gemini/config/mcp_config.json for a baked IAC_HOME mismatch
+  const mcpFile = path.join(groot, 'mcp_config.json');
+  const mcpRead = readJson(mcpFile);
+  if (isObj(mcpRead.value?.mcpServers)) {
+    for (const name of ['iac', 'agora']) {
+      const srv = mcpRead.value.mcpServers[name];
+      const envObj = isObj(srv?.env) ? srv.env : null;
+      if (!envObj) continue;
+      for (const k of ['IAC_HOME', 'AGORA_HOME']) {
+        if (envObj[k] === undefined) continue;
+        const v = String(envObj[k]);
+        if (!looksLikePath(v) || normStore(v) !== normStore(store)) {
+          add('mcp-antigravity', 'warn', `${mcpFile} mcpServers.${name}.env sets ${k}${looksLikePath(v) ? `=${v}` : ' to a non-path value'}, but this store is ${store}: Antigravity MCP reads a different board`,
+            `point ${k} at ${store} in ${mcpFile}`);
+        }
+      }
+    }
+  }
+
+  // Hook check (obeys assertNoHookDeletion: never suggest deleting hooks unconditionally)
+  const hookFiles = [path.join(groot, 'hooks.json'), path.join(projRoot, '.agents', 'hooks.json')];
+  const manual = []; const blind = [];
+  for (const hf of hookFiles) {
+    const hr = readJson(hf);
+    if (hr.unreadable) blind.push(`${hf} is unreadable (${hr.unreadable})`);
+    else if (hr.invalid) blind.push(`${hf} is not valid JSON`);
+    else if (isObj(hr.value)) {
+      for (const c of agyHookCommands(hr.value)) {
+        if (/\bagy-hook\b/.test(c.command) || OURS.test(c.command)) manual.push({ ...c, file: hf });
+      }
+    }
+  }
+  if (!found.length && !manual.length && !blind.length && !inAgy) return;
+  const manualFile = manual[0]?.file || path.join(groot, 'hooks.json');
+  const twoOrNone = `if you see two iac briefs per prompt, remove the hand-written hook in ${manualFile}; if you see none, check Customizations in Antigravity (see iac paths)`;
+  const notes = [
+    `plugin hook: ${!chosen ? 'not installed' : pluginState === 'inactive' ? 'plugin disabled' : pluginHasHook ? 'SessionStart/PreInvocation agy-hook declared' : 'no agy-hook in plugin hooks.json'}`,
+    manual.length ? `hand-written agy-hook in ${[...new Set(manual.map((c) => `${c.file} (${safeHookEvent(c.event)})`))].join(', ')}` : 'no hand-written agy-hook',
+    ...blind.map((b) => `${b}: not all hook state was seen`),
+  ];
+  let status; let conclusion; let fix;
+  if (blind.length || pluginState === 'unknown') {
+    status = 'warn'; conclusion = 'unknown';
+    fix = manual.length ? twoOrNone : 'if you see no iac brief, check Antigravity Customizations and file permissions (see iac paths)';
+  } else if (pluginState === 'active' && pluginHasHook && manual.length) {
+    status = 'warn'; conclusion = 'both may run (duplicate briefs)'; fix = twoOrNone;
+  } else if (pluginState === 'active' && pluginHasHook) {
+    status = 'ok'; conclusion = 'likely active: plugin hook';
+  } else if (manual.length) {
+    status = 'ok'; conclusion = `likely active: hand-written hook (${manualFile})`;
+  } else {
+    status = 'warn'; conclusion = 'likely active: none';
+    fix = 'if you see no iac brief, install or enable the Antigravity plugin (see iac paths)';
+  }
+  add('hooks-antigravity', status, `${conclusion} — ${notes.join('; ')}`, fix);
 }
 
 /** Assistant entries (not sub-agent) in the transcript tail that carry no message.model. */

@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { Store, KINDS, DEFAULT_CONFIG, NAME_RE, nameProblem, eventShapeProblem, LOCK_TIMEOUT_MS } from './store.js';
 import { generateKeypair, signEvent, verifyEvent, eventHash, newId } from './crypto.js';
-import { deriveState, applyIdle, checkPost, checkRevive, checkOpen, parseMentions, resolveMention, currentHuman, Rejected } from './rules.js';
+import { deriveState, applyIdle, checkPost, checkRevive, checkOpen, checkReason, parseMentions, resolveMention, currentHuman, Rejected } from './rules.js';
 import { detectProject } from './project.js';
+import { oneLine, oneLineTitle, titleCap, bodyBlock, wrapRows, BODY_GUTTER, IAC_CONTINUATION } from './text.js';
 import { envVar, envSource } from './env.js';
 import { codexRolloutIdentity, codexTaskId, codexPresent, CODEX_ROOT_ONLY_REASON, MAX_SCAN as CODEX_SCAN_CAP } from './codex-hook.js';
+import { antigravityIdentity, antigravityTaskId, antigravityPresent, MAX_SCAN as ANTIGRAVITY_SCAN_CAP } from './antigravity.js';
 
 const PROJECT_RE = /^[A-Za-z0-9][\w.\-\/:]{0,119}$/;
 const INSTANCE_RE = /^[A-Za-z0-9][\w.\-\/:@#]{0,79}$/;
@@ -24,9 +26,10 @@ export { NAME_RE, nameProblem };
 export function harnessTaskId(env = process.env) {
   const claude = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID;
   const codex = codexTaskId(env); // CODEX_THREAD_ID only: a root-only CODEX_SESSION_ID names no task
-  if (claude && codexPresent(env)) return null;
+  const agy = antigravityTaskId(env);
+  if ([!!claude, codexPresent(env), antigravityPresent(env)].filter(Boolean).length > 1) return null;
   if (claude) { const sub = claudeAgentId(env); return sub ? `${claude}/${sub}` : claude; }
-  return codex || null;
+  return codex || agy || null;
 }
 
 /**
@@ -196,9 +199,16 @@ function claudeProjectsFile(p, env) {
  */
 export function harnessIdentity(env = process.env, store) {
   const session = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID;
-  if (session && codexPresent(env)) {
+  const codex = codexPresent(env);
+  const agy = antigravityPresent(env);
+  if (session && codex && !agy) {
     return { harness: 'ambiguous', session: null, transcript: null, rollout: null, model: null,
       conflict: 'both Claude and Codex session ids are present; the immediate harness cannot be established safely' };
+  }
+  if ([!!session, codex, agy].filter(Boolean).length > 1) {
+    const names = [session && 'Claude', codex && 'Codex', agy && 'Antigravity'].filter(Boolean).join(', ');
+    return { harness: 'ambiguous', session: null, transcript: null, rollout: null, model: null,
+      conflict: `multiple harness session ids are present (${names}); the immediate harness cannot be established safely` };
   }
   if (session) {
     const transcript = claudeTranscriptPath(session, env) || hookTranscript(env, session);
@@ -207,7 +217,8 @@ export function harnessIdentity(env = process.env, store) {
     const st = transcript ? sessionModelState(transcript) : { model: null, switching: false, unknown: false };
     return { harness: 'claude-code', session, transcript, model: st.model, switching: st.switching, modelUnknown: st.unknown, ...(st.via ? { modelVia: st.via } : {}) };
   }
-  return codexRolloutIdentity(env);
+  if (codex) return codexRolloutIdentity(env);
+  return antigravityIdentity(env);
 }
 
 /**
@@ -231,7 +242,7 @@ function globToRe(g) {
 }
 
 /** The harnesses iac can read a session record from, as named in config.familyHarness. */
-export const HARNESSES = ['claude-code', 'codex'];
+export const HARNESSES = ['claude-code', 'codex', 'antigravity'];
 
 /**
  * What is at a store path, read-only: 'absent' (lstat ENOENT) or 'dir' (a directory, or a link
@@ -306,10 +317,13 @@ function mkdirParents(dir) {
   return made;
 }
 
-/** The legacy rule for a family that declares no harness: a model from the other provider. */
+/** The legacy rule for a family that declares no harness: a model from another provider. */
 function crossProviderModel(harness, model) {
-  return (harness === 'codex' && /(^|[/.:])claude-/i.test(model || ''))
-    || (harness === 'claude-code' && /(^|[/.:])gpt-/i.test(model || ''));
+  const m = model || '';
+  if (harness === 'codex') return /(^|[/.:])(claude|gemini)-/i.test(m);
+  if (harness === 'claude-code') return /(^|[/.:])(gpt|gemini)-/i.test(m);
+  if (harness === 'antigravity') return /(^|[/.:])(claude|gpt)-/i.test(m);
+  return false;
 }
 
 /**
@@ -419,28 +433,32 @@ export function resolveIdentity({ explicit, env = process.env, config = {}, regi
     ...(h?.subagent ? { subagent: true, agentId: h.agentId } : {}),
     // root-only Codex refuses every write, even under a launcher binding: say so on every resolution
     ...(h?.rootOnly ? { rootOnly: true, readOnly: CODEX_ROOT_ONLY_REASON, readOnlyTodo: CODEX_ROOT_ONLY_TODO } : {}) };
+  const scanCapMb = (h?.harness === 'antigravity' ? ANTIGRAVITY_SCAN_CAP : CODEX_SCAN_CAP) / 1024 / 1024;
   const reason = !h ? 'no IAC_AGENT, and no harness session id in this environment'
-    : h.conflict || h.unattestable || h.subagentProblem || (!(h.transcript || h.rollout) ? `no session record found for ${h.harness} session ${h.session}`
-      : switching ? `session ${h.session} is switching models (/model); the new model is not announced yet`
-      : modelUnknown ? `session record for ${h.session} names no model in its last ${TRANSCRIPT_SCAN_CAP / 1024 / 1024}MB, or could not be read`
-      : !model && h.modelProblem === 'invalid-record' ? `the newest complete record in the session record for ${h.session} is unparseable or names an invalid model, so the current model cannot be established (fail closed)`
-      : !model && h.modelProblem === 'scan-cap' ? `session record for ${h.session} names no model in its last ${CODEX_SCAN_CAP / 1024 / 1024}MB`
-      : !model && h.modelProblem === 'unreadable' ? `session record for ${h.session} could not be read`
-      : !model ? `session record for ${h.session} names no model yet`
-        : incompatibleModel ? `model '${model}' cannot be attested by ${h.harness}`
-        : foreign ? `model '${model}' matches family '${foreign}', which ${h.harness} cannot attest (familyHarness: ${declaredHarness(foreign, config) || 'none'})`
-        : !family ? `model '${model}' matches no family in config.json (families)`
-          : `model '${model}' maps to family '${family}', which is not a registered agent`);
+    : h.conflict || h.unattestable || h.subagentProblem
+      || (h.transcriptProblem === 'ambiguous' ? `multiple session records found across Antigravity surfaces for session ${h.session}`
+        : !(h.transcript || h.rollout) ? `no session record found for ${h.harness} session ${h.session}`
+        : switching ? `session ${h.session} is switching models${h.harness === 'claude-code' ? ' (/model)' : ''}; the new model is not announced yet`
+        : modelUnknown ? `session record for ${h.session} names no model in its last ${TRANSCRIPT_SCAN_CAP / 1024 / 1024}MB, or could not be read`
+        : !model && h.modelProblem === 'invalid-record' ? `the newest complete record in the session record for ${h.session} is unparseable or names an invalid model, so the current model cannot be established (fail closed)`
+        : !model && h.modelProblem === 'scan-cap' ? `session record for ${h.session} names no model in its last ${scanCapMb}MB`
+        : !model && h.modelProblem === 'unreadable' ? `session record for ${h.session} could not be read`
+        : !model ? `session record for ${h.session} names no model yet`
+          : incompatibleModel ? `model '${model}' cannot be attested by ${h.harness}`
+          : foreign ? `model '${model}' matches family '${foreign}', which ${h.harness} cannot attest (familyHarness: ${declaredHarness(foreign, config) || 'none'})`
+          : !family ? `model '${model}' matches no family in config.json (families)`
+            : `model '${model}' maps to family '${family}', which is not a registered agent`);
   const todo = h?.conflict ? 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch.'
     : h?.rootOnly ? CODEX_ROOT_ONLY_TODO
     : h?.subagentProblem ? 'a Claude Code subagent writes only under the model its own record names; until iac can read it, stay read-only and hand the post to your lead.'
-    : h?.unattestable ? 'set CODEX_HOME to an absolute path (or unset it for ~/.codex) and restart Codex.'
+    : h?.unattestable ? (h.harness === 'antigravity' ? 'set ANTIGRAVITY_APP_DATA_DIR to an absolute path (or unset it for ~/.gemini/antigravity) and retry.' : 'set CODEX_HOME to an absolute path (or unset it for ~/.codex) and restart Codex.')
+    : h?.transcriptProblem === 'ambiguous' ? 'set ANTIGRAVITY_APP_DATA_DIR to the active Antigravity app-data directory so only one transcript matches.'
     : !h ? 'pass --as <name>, or start through iac-launch <name>.'
     : switching ? 'the harness is switching models; retry after the next prompt.'
     : modelUnknown ? 'retry after the next prompt (it re-announces the model), or bind this session explicitly with iac-launch <name>.'
-    : !model && h.modelProblem === 'invalid-record' ? 'retry after the next prompt (Codex writes a new turn context); until a newer complete record names the model, this session stays read-only.'
+    : !model && h.modelProblem === 'invalid-record' ? `retry after the next prompt (${h.harness === 'antigravity' ? 'Antigravity writes a new PLANNER_RESPONSE' : 'Codex writes a new turn context'}); until a newer complete record names the model, this session stays read-only.`
     : foreign && declaredHarness(foreign, config) === 'invalid'
-      ? `fix config.json familyHarness.${foreign} (iac set-models ${foreign} --harness claude-code|codex)`
+      ? `fix config.json familyHarness.${foreign} (iac set-models ${foreign} --harness claude-code|codex|antigravity)`
     : incompatibleModel || foreign ? 'check the harness session record and model; cross-harness models cannot attest identity.'
     : !family && model ? `iac set-models <agent> --models '${String(model).replace(/[^-]*$/, '')}*'`
       : family ? `iac add-agent ${family}`
@@ -486,6 +504,10 @@ export function resolveIdentity({ explicit, env = process.env, config = {}, regi
     throw new Rejected('identity-override', reason,
       `${todo} An unattested Codex session may not choose an identity with --as.`);
   }
+  if (h?.harness === 'antigravity' && want) {
+    throw new Rejected('identity-override', reason,
+      `${todo} An unattested Antigravity session may not choose an identity with --as.`);
+  }
   if (want) return { ...base, agent: want, source: 'self' };
 
   return { ...base, agent: null, source: null, reason, todo };
@@ -502,7 +524,7 @@ export function derivedInstance(agent, harnessId) {
 export function resolveInstance({ explicit, agent, project, env = process.env, session }) {
   const harnessId = session || harnessTaskId(env);
   const v = explicit || (harnessId ? derivedInstance(agent, harnessId) : null) || envVar(env, 'INSTANCE') || `${agent}@${project}`;
-  if (!INSTANCE_RE.test(v)) throw new Rejected('bad-instance', `instance label '${v}' is invalid`);
+  if (!INSTANCE_RE.test(v)) throw new Rejected('bad-instance', `instance label '${oneLine(v, 120)}' is invalid`);
   return v;
 }
 
@@ -568,6 +590,14 @@ const DAY_MS = 24 * HOUR_MS;
 const RATE_WINDOW_MS = HOUR_MS;
 /** Where the automatic sweep remembers how far through threads/ it got (see autoSweep). */
 const SWEEP_CURSOR_FILE = 'sweep-cursor.json';
+
+/** "30m", "24h", "7d" (or "90s", any case; at most 365d) to milliseconds; a Rejected 'bad-since' otherwise. */
+export function parseDuration(v) {
+  const m = /^(\d+)([smhd])$/i.exec(String(v ?? '').trim());
+  const ms = m && Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2].toLowerCase()];
+  if (!(ms > 0 && ms <= 365 * 86_400_000)) throw new Rejected('bad-since', `--since ${JSON.stringify(v)} is not a duration`, 'use a number and a unit: 30m, 24h, 7d');
+  return ms;
+}
 
 export class Agora {
   constructor(home, { now, env = process.env, autoSweep = true } = {}) {
@@ -918,14 +948,42 @@ export class Agora {
     return old ? { read: old, archived: true } : null;
   }
   /** Archived threads, newest activity first (iac list --archived). Reads archive/ only. */
-  archivedThreads({ project } = {}) {
+  archivedThreads({ project, archivedAfter } = {}) {
     const out = [];
     for (const id of this.store.archiveIds()) {
+      if (archivedAfter != null) { const st = this.store.archivedStat(id); if (!st || st.mtimeMs < archivedAfter) continue; }   // recap: older than the window
       let read; try { read = this.store.readArchivedDetailed(id); } catch { continue; }
       const s = read && this._derive(id, read, { archived: true });
       if (s && (!project || s.project === project)) out.push(s);
     }
     return out.sort((a, b) => (Date.parse(b.lastActivity) || 0) - (Date.parse(a.lastActivity) || 0));
+  }
+  /**
+   * Threads closed within the last `sinceMs`, newest close first (iac recap): live and archived,
+   * one entry per thread (a live copy wins, as in _select). With `project`, that project's threads
+   * and, with `includeGlobal`, global ones. Strictly read-only: no lock, no seen-marks, no sweep.
+   * The window is the close event's own time; one dated more than 5 minutes ahead of this clock is
+   * not "recent" and is left out. Archive time is never before close time, so an archive file last
+   * written before the cutoff is not even parsed. The resolution is the last `resolution` post (a
+   * close by escalate has none: its last post). A failing resolution post, or a thread that fails
+   * verification (a forged close event, say), is `unverified`.
+   */
+  recap({ sinceMs, project, includeGlobal = false } = {}) {
+    const now = this.now(); const cutoff = now - sinceMs;
+    const inScope = (s) => !project || s.project === project || (includeGlobal && s.project === 'global');
+    const seen = new Set(); const out = [];
+    for (const c of [...this.threads(), ...this.archivedThreads({ archivedAfter: cutoff })]) {
+      if (seen.has(c.id) || !c.closed) continue;
+      seen.add(c.id);
+      const t = Date.parse(c.closedAt);   // an unparseable close time is NaN: never inside any window
+      if (!inScope(c) || !Number.isFinite(t) || t < cutoff || t > now + 5 * 60_000) continue;
+      const s = this.threadWithVerification(c.id, { archive: true });
+      if (!s) continue;
+      const res = [...s.posts].reverse().find((p) => p.kind === 'resolution') || s.posts[s.posts.length - 1];
+      out.push({ id: s.id, title: s.title, project: s.project, closedBy: s.closedBy || res?.author || null, closedAt: s.closedAt,
+        archived: !!s.archived, resolution: res?.body || '', unverified: !res || res.verified === false || s.verified === false });
+    }
+    return out.sort((a, b) => Date.parse(b.closedAt) - Date.parse(a.closedAt));
   }
   _derive(id, read, { archived = false } = {}) {
     let s;
@@ -968,7 +1026,9 @@ export class Agora {
     return sel.archived ? { ...v, archived: true } : v;
   }
 
-  _verifyRead(id, read) {
+  _verifySignature(ev, reg) { return verifyEvent(ev, reg[ev.author]?.publicKey); }
+
+  _verifyRead(id, read, { verifySignatures = true } = {}) {
     const { events, damaged } = read;
     const reg = this.registry();
     // a torn or corrupt line is a problem to report, never a reason to stop; the chain is
@@ -979,7 +1039,7 @@ export class Agora {
     if (!events.length) problems.push({ i: 0, id: null, problem: 'missing-open', type: null, message: 'thread file holds no events, so no open' });
     events.forEach((ev, i) => {
       if ((ev.prev ?? null) !== prevHash) problems.push({ i, id: ev.id, problem: 'chain-break' });
-      if (!verifyEvent(ev, reg[ev.author]?.publicKey)) problems.push({ i, id: ev.id, problem: 'bad-signature', author: ev.author });
+      if (verifySignatures && !this._verifySignature(ev, reg)) problems.push({ i, id: ev.id, problem: 'bad-signature', author: ev.author });
       // a thread is exactly one `open`, first: a second one is a splice or a pre-exclusive-create id collision
       if (i === 0 && ev.type !== 'open') problems.push({ i, id: ev.id, problem: 'missing-open', type: ev.type, message: `first event is a ${ev.type ?? '(no type)'}, not the thread's open` });
       if (i > 0 && ev.type === 'open') problems.push({ i, id: ev.id, problem: 'misplaced-open', author: ev.author, message: `a second open (by ${ev.author ?? '(none)'}) at position ${i}; only event 0 may open a thread` });
@@ -1002,7 +1062,7 @@ export class Agora {
     s.posts = s.posts.map((p) => ({ ...p, verified: !bad.has(p.id) }));
     s.waitClears = (s.waitClears || []).map((c) => ({ ...c, verified: !bad.has(c.id) }));
     s.verified = v.ok;
-    s.waits = this._waitHistory(s, bad);
+    s.waits = this._waitHistory(s, bad, { verified: v.ok });
     return s;
   }
 
@@ -1110,7 +1170,7 @@ export class Agora {
       this._assertNoInstanceOverride(instance, 'opening a thread');
       const idSource = identity.source || 'self';
       const inst = resolveInstance({ explicit: instance, agent: author, project: proj, env: this.env, session: identity.source === 'harness' ? identity.session : null });
-      if (!PROJECT_RE.test(proj)) throw new Rejected('bad-project', `project id '${proj}' is invalid`, 'use owner/repo, local:<name>, or global');
+      if (!PROJECT_RE.test(proj)) throw new Rejected('bad-project', `project id '${oneLine(proj, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
       const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
       const wo = waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg));
       // Only an agent's open reads the whole board (status thread, open cap, family rate). The
@@ -1141,7 +1201,11 @@ export class Agora {
    * the bounded automatic sweep. A dry run wrote nothing and sweeps nothing.
    */
   async _write(fn) {
-    const r = await this.store.withLock(fn);
+    this.store.assertConfigReadable();
+    const r = await this.store.withLock(async () => {
+      this.store.assertConfigReadable();
+      return fn();
+    });
     if (r && !r.dryRun) await this.autoSweep();
     return r;
   }
@@ -1151,7 +1215,9 @@ export class Agora {
    * thread file's text first, up to 16 reads at a time, instead of one synchronous read after
    * another. The entries are exactly what the synchronous reads would return (prefetchThreads:
    * raw disk text, same keys), filed only if no lock was taken meanwhile (READS_GEN), and
-   * dropped when this process next takes the store lock, so a writer's guards never read them.
+   * dropped when this process next takes the store lock. So a writer's guards never read text
+   * older than their lock: taking it calls invalidate(), which empties the cache and bumps
+   * READS_GEN, and a prefetch started after that reads the file as it is under the lock.
    * Read-only: it writes nothing anywhere. Best effort: on any failure the synchronous reads
    * that follow read from disk as before.
    */
@@ -1178,55 +1244,63 @@ export class Agora {
    * with these fields right after the post, inside the same lock, so no concurrent post can
    * land between them and become the thread's closing post. `escalate` uses it.
    */
-  async post({ as: author, thread, kind = 'answer', body, re, mentions, waitingOn = [], instance, dryRun = false, issueUrl, bypass = false }, { closeWith } = {}) {
+  async post(args, { closeWith } = {}) {
+    // `reissues` is never accepted here: only reissue() writes that field, through _postLocked
+    return this._write(async () => this._postLocked(args, { closeWith }));
+  }
+
+  /**
+   * post's body; the caller holds the store lock (post, and reissue for its replacement).
+   * `reissues` (internal, reissue only) adds the signed { post, on } marker to the event.
+   */
+  async _postLocked({ as: author, thread, kind = 'answer', body, re, mentions, waitingOn = [], instance, dryRun = false, issueUrl, bypass = false }, { closeWith, reissues } = {}) {
     // config, registry, mentions and identity are read inside the lock (see open)
-    return this._write(async () => {
-      const cfg = this.config(); const reg = this.registry(); const role = reg[author]?.role || 'agent';
-      const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
-      const wo = waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg));
-      const state = this.thread(thread);
-      if (!state) throw this._missing(thread);
-      // only structural damage (no open event) refuses posts; damaged lines never do
-      if (state.status === 'damaged') throw new Rejected('damaged', `thread ${thread} has no open event (${state.damage}); it takes no posts`,
-        state.damage === 'empty' ? 'open a new thread; iac gc sweeps this empty file once it is a few minutes old.' : 'open a new thread; iac verify shows the problem.');
-      const identity = this._assertNotImpersonating(author);
-      this._assertNoInstanceOverride(instance, 'posting');
-      const idSource = identity.source || 'self';
-      const inst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
-      // Only this thread's waits can match, so only this thread is consulted: the same entry
-      // waitingBoard({ on: author, project: state.project }) would list for it.
-      const claimed = state.closed ? undefined : this._waitBoard([state], { on: author }).find((w) => w.thread === thread);
-      if (kind === 'ack' && claimed?.claimedBy && claimed.claimedBy !== inst) {
-        throw new Rejected('claimed', `this wait is already claimed by ${claimed.claimedBy}`, 'it belongs to another instance; do nothing.');
-      }
-      // The family rate is the one check that reads every thread, and the human and a bypass
-      // never reach it: the board is read (concurrently, see open) only when it can be.
-      if (role !== 'human' && !bypass) await this.store.prefetchThreads();
-      checkPost({ state, allStates: () => this.threads(), author, instance: inst, role, kind, body, mentions: ms, re, now: this.now(), config: cfg, registry: reg, bypass });
-      if (dryRun) return { ok: true, dryRun: true };
-      // Ending a thread ends the waits it carried: whoever closes it withdraws their own
-      // outstanding waits here, so the record says the request was dropped rather than
-      // leaving it to vanish silently with the thread.
-      const withdraw = kind === 'resolution'
-        ? this._outstandingWaits(state).filter((w) => role === 'human' || w.from === author)
-        : [];
-      const ev = { type: 'post', id: newId('p'), thread, author, instance: inst, idSource, ts: this.ts(), kind, body, mentions: ms };
-      if (re) ev.re = re;
-      if (wo.length) ev.waitingOn = wo;
-      if (issueUrl) ev.issueUrl = issueUrl;
-      this._finalize(thread, ev, author);
-      if (kind === 'resolution') this._finalize(thread, { type: 'close', id: newId('e'), thread, author, ts: this.ts(), reason: 'resolution' }, author, { partial: true });
-      else if (closeWith) this._finalize(thread, { type: 'close', id: newId('e'), thread, author, ts: this.ts(), ...closeWith }, author, { partial: true });
-      for (const w of withdraw) {
-        // Replay only accepts a clear whose instance matches the wait it silences (the human
-        // may clear any), so carry the source instance, exactly as `clearWait` does.
-        const eventInst = role === 'human' ? inst : (w.fromInstance || inst);
-        this._finalize(thread, { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
-          idSource, ts: this.ts(), post: w.post, on: w.on, reason: `thread closed by ${author}` }, author, { partial: true });
-      }
-      return { ok: true, thread, post: ev.id, closed: kind === 'resolution' || !!closeWith,
-        ...(withdraw.length ? { cleared: withdraw.map((w) => ({ post: w.post, on: w.on })) } : {}) };
-    });
+    const cfg = this.config(); const reg = this.registry(); const role = reg[author]?.role || 'agent';
+    const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
+    const wo = waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg));
+    const state = this.thread(thread);
+    if (!state) throw this._missing(thread);
+    // only structural damage (no open event) refuses posts; damaged lines never do
+    if (state.status === 'damaged') throw new Rejected('damaged', `thread ${thread} has no open event (${state.damage}); it takes no posts`,
+      state.damage === 'empty' ? 'open a new thread; iac gc sweeps this empty file once it is a few minutes old.' : 'open a new thread; iac verify shows the problem.');
+    const identity = this._assertNotImpersonating(author);
+    this._assertNoInstanceOverride(instance, 'posting');
+    const idSource = identity.source || 'self';
+    const inst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
+    // Only this thread's waits can match, so only this thread is consulted: the same entry
+    // waitingBoard({ on: author, project: state.project }) would list for it.
+    const claimed = state.closed ? undefined : this._waitBoard([state], { on: author }).find((w) => w.thread === thread);
+    if (kind === 'ack' && claimed?.claimedBy && claimed.claimedBy !== inst) {
+      throw new Rejected('claimed', `this wait is already claimed by ${claimed.claimedBy}`, 'it belongs to another instance; do nothing.');
+    }
+    // The family rate is the one check that reads every thread, and the human and a bypass
+    // never reach it: the board is read (concurrently, see open) only when it can be.
+    if (role !== 'human' && !bypass) await this.store.prefetchThreads();
+    checkPost({ state, allStates: () => this.threads(), author, instance: inst, role, kind, body, mentions: ms, re, now: this.now(), config: cfg, registry: reg, bypass });
+    if (dryRun) return { ok: true, dryRun: true };
+    // Ending a thread ends the waits it carried: whoever closes it withdraws their own
+    // outstanding waits here, so the record says the request was dropped rather than
+    // leaving it to vanish silently with the thread.
+    const withdraw = kind === 'resolution'
+      ? this._outstandingWaits(state).filter((w) => role === 'human' || w.from === author)
+      : [];
+    const ev = { type: 'post', id: newId('p'), thread, author, instance: inst, idSource, ts: this.ts(), kind, body, mentions: ms };
+    if (re) ev.re = re;
+    if (wo.length) ev.waitingOn = wo;
+    if (issueUrl) ev.issueUrl = issueUrl;
+    if (reissues) ev.reissues = { post: reissues.post, on: reissues.on };
+    this._finalize(thread, ev, author);
+    if (kind === 'resolution') this._finalize(thread, { type: 'close', id: newId('e'), thread, author, ts: this.ts(), reason: 'resolution' }, author, { partial: true });
+    else if (closeWith) this._finalize(thread, { type: 'close', id: newId('e'), thread, author, ts: this.ts(), ...closeWith }, author, { partial: true });
+    for (const w of withdraw) {
+      // Replay only accepts a clear whose instance matches the wait it silences (the human
+      // may clear any), so carry the source instance, exactly as `clearWait` does.
+      const eventInst = role === 'human' ? inst : (w.fromInstance || inst);
+      this._finalize(thread, { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
+        idSource, ts: this.ts(), post: w.post, on: w.on, reason: `thread closed by ${author}` }, author, { partial: true });
+    }
+    return { ok: true, thread, post: ev.id, closed: kind === 'resolution' || !!closeWith,
+      ...(withdraw.length ? { cleared: withdraw.map((w) => ({ post: w.post, on: w.on })) } : {}) };
   }
 
   /** Close = resolution post + close event. Opener or human only. Bypasses rate limits (ending is always allowed). */
@@ -1236,41 +1310,68 @@ export class Agora {
     return this.post({ as: author, thread, kind: 'resolution', body: body || `Closed by ${author}.`, bypass: true });
   }
 
+  /**
+   * Who may act on the waits in one open thread, and which of its outstanding waits match the
+   * exact `post`/`on` selectors and belong to the caller. The one authority and selection rule
+   * for withdrawing a wait (clearWait) and reissuing one (reissue): the requester's own task or
+   * the human. Runs under the store lock; `validate` runs after the author is known to be
+   * registered and before any instance or thread check, as clearWait has always ordered them.
+   */
+  _waitAuthority({ author, thread, post, on, instance, action, validate }) {
+    const identity = this._assertNotImpersonating(author);
+    const idSource = identity.source || 'self';
+    const reg = this.registry();
+    if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+    validate?.();
+    // Clearing a wait silences a claim on someone's attention, and the instance label
+    // is printed in plain text by `iac show`. A sibling task could read one and replay
+    // it, so a task that already has an identity may not hand-pick a different one here.
+    // A process with no harness id at all may still pass one: that is how the human, or a
+    // task resumed outside a harness, addresses a specific wait.
+    const harnessId = this._assertNoInstanceOverride(instance, action,
+      "the running task's own identity is authoritative: a wait may only be cleared by the task that raised it, or by the human.");
+    const state = this.thread(thread);
+    if (!state) throw this._missing(thread);
+    if (state.closed) throw new Rejected('closed', 'thread is closed');
+    const currentInst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
+    const fallbackIdentity = !instance && !harnessId;
+    const target = on ? resolveMention(String(on).toLowerCase(), reg, this.config()) : null;
+    if (on && !target) throw new Rejected('unknown-mention', `@${on} is not a registered agent`);
+    const role = reg[author].role;
+    /** May this caller act on a wait raised by `from` (instance `fromInstance`, in `fromProject`)? */
+    const mayAct = (from, fromInstance, fromProject) => role === 'human' || (from === author && (
+      !fromInstance || fromInstance === currentInst ||
+      (fallbackIdentity && fromInstance === `${author}@${fromProject}` && currentInst === `${author}@${state.project}`)));
+    // expired waits are off the board but still in the thread, so they remain withdrawable
+    // only this thread's waits are candidates, so only this (open) thread is consulted
+    let candidates = this._waitBoard([state], { includeExpired: true });
+    if (post) candidates = candidates.filter((w) => w.post === post);
+    if (target) candidates = candidates.filter((w) => w.on === target);
+    const owned = candidates.filter((w) => mayAct(w.from, w.fromInstance, w.fromProject));
+    return { author, identity, idSource, reg, role, state, currentInst, fallbackIdentity, target, mayAct, owned };
+  }
+
+  /** The not-wait-owner and ambiguous-wait refusals that clearWait and reissue share. */
+  _notWaitOwner() {
+    return new Rejected('not-wait-owner', 'no matching outstanding wait belongs to this task', 'clear only waits you raised; no other family can clear one, and within-family scoping depends on harness identity. The human may clear any wait. Use iac waiting to see post and target ids.');
+  }
+  _ambiguousWait(choices) {
+    return new Rejected('ambiguous-wait', `more than one wait matches: ${choices.join(', ')}`, 'pass --post <id> and --on <agent>.');
+  }
+
   /** Withdraw one outstanding wait without deleting its signed origin post. */
   async clearWait({ as: author, thread, post, on, reason = 'No longer waiting.', instance }) {
     // identity and registry are read inside the lock (see open)
     return this._write(async () => {
-      const identity = this._assertNotImpersonating(author);
-      const idSource = identity.source || 'self';
-      const reg = this.registry();
-      if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
       const why = String(reason || '').trim();
-      if (!why) throw new Rejected('empty-reason', 'wait cleanup reason is empty');
-      if (why.length > 240) throw new Rejected('too-long', `wait cleanup reason is ${why.length} chars; max 240`);
-      // Clearing a wait silences a claim on someone's attention, and the instance label
-      // is printed in plain text by `iac show`. A sibling task could read one and replay
-      // it, so a task that already has an identity may not hand-pick a different one here.
-      // A process with no harness id at all may still pass one: that is how the human, or a
-      // task resumed outside a harness, addresses a specific wait.
-      const harnessId = this._assertNoInstanceOverride(instance, 'clearing a wait',
-        "the running task's own identity is authoritative: a wait may only be cleared by the task that raised it, or by the human.");
-      const state = this.thread(thread);
-      if (!state) throw this._missing(thread);
-      if (state.closed) throw new Rejected('closed', 'thread is closed');
-      const currentInst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
-      const fallbackIdentity = !instance && !harnessId;
-      const target = on ? resolveMention(String(on).toLowerCase(), reg, this.config()) : null;
-      if (on && !target) throw new Rejected('unknown-mention', `@${on} is not a registered agent`);
-      // expired waits are off the board but still in the thread, so they remain withdrawable
-      // only this thread's waits are candidates, so only this (open) thread is consulted
-      let candidates = this._waitBoard([state], { includeExpired: true });
-      if (post) candidates = candidates.filter((w) => w.post === post);
-      if (target) candidates = candidates.filter((w) => w.on === target);
-      const role = reg[author].role;
-      const owned = candidates.filter((w) => role === 'human' || (w.from === author && (
-        !w.fromInstance || w.fromInstance === currentInst ||
-        (fallbackIdentity && w.fromInstance === `${author}@${w.fromProject}` && currentInst === `${author}@${state.project}`)
-      )));
+      const { idSource, role, state, currentInst, fallbackIdentity, target, owned } = this._waitAuthority({
+        author, thread, post, on, instance, action: 'clearing a wait',
+        validate: () => {
+          if (!why) throw new Rejected('empty-reason', 'wait cleanup reason is empty');
+          if (why.length > 240) throw new Rejected('too-long', `wait cleanup reason is ${why.length} chars; max 240`);
+          checkReason(why, 'wait cleanup');
+        },
+      });
       if (!owned.length) {
         // Only a caller that named the wait gets the idempotent answer. Without a selector,
         // any earlier clear by this author in this thread would match, so an agent owning
@@ -1279,12 +1380,9 @@ export class Agora {
         if (prior && (role === 'human' || (prior.author === author && (!prior.instance || prior.instance === currentInst || fallbackIdentity)))) {
           return { ok: true, thread, post: prior.post, on: prior.on, already: true };
         }
-        throw new Rejected('not-wait-owner', 'no matching outstanding wait belongs to this task', 'clear only waits you raised; no other family can clear one, and within-family scoping depends on harness identity. The human may clear any wait. Use iac waiting to see post and target ids.');
+        throw this._notWaitOwner();
       }
-      if (owned.length > 1) {
-        const choices = owned.map((w) => `${w.post}/${w.on}`).join(', ');
-        throw new Rejected('ambiguous-wait', `more than one wait matches: ${choices}`, 'pass --post <id> and --on <agent>.');
-      }
+      if (owned.length > 1) throw this._ambiguousWait(owned.map((w) => `${w.post}/${w.on}`));
       const w = owned[0];
       const eventInst = role === 'human' ? currentInst : (w.fromInstance || currentInst);
       const ev = { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
@@ -1295,6 +1393,246 @@ export class Agora {
     });
   }
 
+  /**
+   * Replace one stale claimed wait with a fresh one, using two ordinary signed events under
+   * one lock: a `post` that re:s the old request, waits on the same single target and carries
+   * `reissues: { post, on }`, then a `wait-clear` of the old wait naming that post. Authority
+   * and selection are clearWait's; staleness is the board's, re-derived here under the lock
+   * from signature-verified posts; the replacement goes through every posting guard.
+   *
+   * The old wait is cleared only after the replacement's append has returned, so an
+   * interruption in between leaves both waits outstanding (Rejected, partial: true). A retry
+   * re-reads the verified thread and finds the replacement only by its signed `reissues`
+   * field, by this same initiating identity, then acts on what it finds (see Reissue in
+   * PROTOCOL.md). It never posts a second replacement for the same identity, refuses
+   * (replacement-exists) while the other authorised identity's replacement is outstanding,
+   * and never clears over a renewed claim.
+   * The guarantee covers process interruption with a readable, verified log prefix only:
+   * appends are not fsynced and the two lines are not one atomic write. A thread with damaged
+   * lines, or one that does not verify, takes no reissue write at all.
+   */
+  async reissue({ as: author, thread, post, on, body, instance }) {
+    return this._write(async () => {
+      const ctx = this._waitAuthority({ author, thread, post, on, instance, action: 'reissuing a wait' });
+      const { reg, role, state, target, mayAct, owned, currentInst } = ctx;
+      const health = this.verify(thread);
+      if (!health?.ok || state.damagedLines?.length || state.status === 'unreadable' || state.status === 'damaged') {
+        throw new Rejected('unhealthy-thread', `thread ${thread} has damaged lines or does not verify; reissue writes nothing to it`,
+          `run iac verify ${thread}; the old wait stays as it is until the thread verifies (the human can run iac repair).`);
+      }
+      const bad = new Set((health.problems || []).map((q) => q.id).filter(Boolean));
+
+      // Exact selection: one (old post, target) pair, as clearWait selects it. A source post
+      // that waits on several targets always needs --on.
+      if (owned.length > 1) throw this._ambiguousWait(owned.map((w) => `${w.post}/${w.on}`));
+      const old = state.posts.find((p) => p.id === (owned[0]?.post ?? post));
+      if (!old || !mayAct(old.author, old.instance || null, old.projectAtPost || state.project)) throw this._notWaitOwner();
+      const targets = owned.length ? [owned[0].on] : (target ? [target] : old.waitingOn || []).filter((t) => old.waitingOn?.includes(t));
+      if (!targets.length) throw this._notWaitOwner();
+      if (targets.length > 1 || (!target && (old.waitingOn || []).length > 1)) {
+        throw this._ambiguousWait((old.waitingOn || []).map((t) => `${old.id}/${t}`));
+      }
+      const tgt = targets[0];
+      const w = owned[0] || null;   // the outstanding wait, when there is one
+
+      const replacement = this._reissueReplacement(state, old, tgt, { author, instance: currentInst, bad });
+      const clearsOf = (p) => (state.waitClears || []).filter((c) => c.post === p.id && c.on === tgt && !bad.has(c.id));
+      const oldClears = clearsOf(old);
+      const { answer: oldAnswer } = waitResolution(state, old, tgt);
+      const clearInst = role === 'human' ? currentInst : (old.instance || currentInst);
+      const base = { thread, post: old.id, on: tgt };
+      /** The replacement's own wait, as the board derives it: answered, cleared, claimed or open. */
+      const replState = (p) => {
+        const c = clearsOf(p)[0];
+        if (c) return { state: 'cleared', by: c.author, event: c.id };
+        const { claimedBy, answer } = waitResolution(state, p, tgt);
+        if (answer) return { state: 'answered', answerPost: answer.id, by: eventInstance(answer, state.project) };
+        return claimedBy ? { state: 'claimed', claimedBy } : { state: 'open' };
+      };
+
+      if (oldClears.length) {
+        // Completed only by this identity's own clear, logged after the replacement.
+        const order = new Map((this.store.readEvents(thread) || []).map((e, i) => [e.id, i]));
+        // ... and only a clear that reissue itself wrote: its signed structured `reissuedAs` link
+        // names exactly this replacement. The reason text is never consulted: an ordinary unwait
+        // by the same task may say anything, and it stays an ordinary clear.
+        const mine = replacement && oldClears.find((c) => c.author === author && c.instance === clearInst &&
+          order.get(c.id) > order.get(replacement.id) && this._reissueClearLinks(c, replacement));
+        if (mine) return { ok: true, ...base, outcome: 'already', already: true, replacement: replacement.id, event: mine.id };
+        const c = oldClears[0];
+        const elsewhere = { event: c.id, author: c.author, instance: c.instance || null, reason: c.reason };
+        if (replacement) return { ok: true, ...base, outcome: 'old-cleared-elsewhere', oldClearedElsewhere: elsewhere, replacement: replacement.id };
+        throw new Rejected('not-outstanding', oneLine(`wait ${old.id}/${tgt} was already cleared by ${c.author}${c.instance ? ` [${c.instance}]` : ''} (${c.reason}) and has no replacement from this task`, 400),
+          'there is nothing to reissue; post a new request if it still matters.');
+      }
+      if (oldAnswer) {
+        const by = { post: oldAnswer.id, author: oldAnswer.author, instance: eventInstance(oldAnswer, state.project) };
+        // the answer keeps its attribution: nothing is cleared over it
+        if (replacement) return { ok: true, ...base, outcome: 'old-answered', oldAnsweredBy: by, replacement: replacement.id, replacementState: replState(replacement) };
+        throw new Rejected('answered', `wait ${old.id}/${tgt} was already answered by ${oldAnswer.id}`, 'the claim produced an answer; there is nothing to reissue.');
+      }
+      if (!w) throw this._notWaitOwner();
+
+      if (replacement) {
+        const info = this._claimStaleness(state, w);
+        const { answer: replAnswer } = waitResolution(state, replacement, tgt);
+        const answeredBy = replAnswer && { post: replAnswer.id, author: replAnswer.author, instance: eventInstance(replAnswer, state.project) };
+        // Renewal first: the claimant posted again after the replacement, so its claim on the
+        // old wait is live. Keep it and the replacement both, write nothing, and say so. (By
+        // the timestamp rules that renewing post also claims the replacement.)
+        if (!info.stale && info.claimedBy) {
+          const order = new Map((this.store.readEvents(thread) || []).map((e, i) => [e.id, i]));
+          const renewing = state.posts.find((p) => p.author === tgt && eventInstance(p, state.project) === info.claimedBy &&
+            order.get(p.id) > order.get(replacement.id) && !bad.has(p.id));
+          if (renewing) {
+            return { ok: true, ...base, outcome: 'renewed', partial: true, renewed: info.claimedBy, renewedBy: renewing.id,
+              replacement: replacement.id, ...(answeredBy ? { answeredBy } : {}) };
+          }
+        }
+        if (clearsOf(replacement).length) {
+          throw new Rejected('replacement-withdrawn', `replacement ${replacement.id} for ${old.id}/${tgt} was withdrawn`,
+            `the old wait is unchanged; withdrawing the replacement means the request changed: clear the old wait with iac unwait ${thread} --post ${old.id} --on ${tgt} if it is no longer needed.`);
+        }
+        if (replAnswer) {
+          return this._reissueClear(ctx, thread, w, replacement.id, this._reissueReason(replacement.id, info, replAnswer.id),
+            { partial: false, extra: { outcome: 'cleared', answeredBy } });
+        }
+        if (!info.stale) throw this._notStale(thread, info);
+        return this._reissueClear(ctx, thread, w, replacement.id, this._reissueReason(replacement.id, info), { partial: false, extra: { outcome: 'cleared' } });
+      }
+
+      // No replacement by this identity. One by the other identity allowed to act on this wait
+      // (the requesting task, or a human), still outstanding, carries the request already.
+      const other = this._reissueMarked(state, old, tgt, bad).find((p) =>
+        !(p.author === author && eventInstance(p, state.project) === currentInst) &&
+        (reg[p.author]?.role === 'human' || (p.author === old.author && eventInstance(p, state.project) === (old.instance || `${old.author}@${old.projectAtPost || state.project}`))) &&
+        ['open', 'claimed'].includes(replState(p).state));
+      if (other) {
+        throw new Rejected('replacement-exists', `${other.author}${other.instance ? ` [${other.instance}]` : ''} already reissued ${old.id}/${tgt} as ${other.id}, and that request is still outstanding`,
+          'nothing was written; that replacement already carries the request (its author can retry to finish clearing the old wait).');
+      }
+
+      if (reg[tgt]?.role === 'human') throw new Rejected('human-target', `wait ${old.id}/${tgt} is on the human, whose claims never go stale`, 'ask again in the thread, or clear it with iac unwait.');
+      if (!w.claimedBy) throw new Rejected('unclaimed', `wait ${old.id}/${tgt} has not been claimed, so nothing is stale`, `wait for it with iac await ${thread} --post ${old.id}, or add to it with a normal post.`);
+      const info = this._claimStaleness(state, w);
+      if (!info.stale) throw this._notStale(thread, info);
+      // Check the clear's reason before anything is written: it must fit and render on one line.
+      checkReason(this._reissueReason(newId('p'), info), 'wait cleanup');
+      // never a closing kind: question or handoff only
+      const kind = ['question', 'handoff'].includes(old.kind) ? old.kind : 'question';
+      const text = body ?? `Reissued ${old.id}: the claim by ${info.claimedBy} went stale (its last post was at ${info.last}). Still waiting on ${tgt}; any ${tgt} instance may answer it.`;
+      // Every posting guard applies; a refusal here throws before anything is written.
+      const r = await this._postLocked({ as: author, thread, kind, body: text, re: old.id, waitingOn: [tgt], instance }, { reissues: { post: old.id, on: tgt } });
+      return this._reissueClear(ctx, thread, w, r.post, this._reissueReason(r.post, info), { partial: true, extra: { outcome: 'reissued' } });
+    });
+  }
+
+  /**
+   * The one replacement-marker predicate: posts in `state` carrying a `reissues` marker for
+   * exactly `old`/`target` that is consistent with the rest of the signed post (`re` is the old
+   * post, it waits on exactly that one target), readable and verified (not in `bad`). A post
+   * whose field is malformed or inconsistent is an ordinary post here, never an error.
+   */
+  _reissueMarked(state, old, target, bad) {
+    return state.posts.filter((p) => {
+      const r = p.reissues;
+      return p.type === 'post' && r && typeof r === 'object' && !Array.isArray(r) && r.post === old.id && r.on === target &&
+        p.re === old.id && Array.isArray(p.waitingOn) && p.waitingOn.length === 1 && p.waitingOn[0] === target && !bad.has(p.id);
+    });
+  }
+
+  /**
+   * This initiating identity's replacement for `old`/`target`: the marked post whose author and
+   * instance are `author`/`instance`, or null. More than one refuses: nothing is written.
+   */
+  _reissueReplacement(state, old, target, { author, instance, bad }) {
+    const matches = this._reissueMarked(state, old, target, bad).filter((p) => p.author === author && eventInstance(p, state.project) === instance);
+    if (matches.length > 1) {
+      throw new Rejected('ambiguous-replacement', `more than one post is marked as the replacement for ${old.id}/${target}: ${matches.map((p) => p.id).join(', ')}`,
+        'nothing was written and the old wait is unchanged; clear what is no longer needed with iac unwait.');
+    }
+    return matches[0] || null;
+  }
+
+  /** The not-stale refusal: when the claim would go stale, that staleness is off, or that its history does not verify. */
+  _notStale(thread, info) {
+    if (!info.hours) return new Rejected('not-stale', `claim by ${info.claimedBy} cannot be stale: limits.claimStaleHours is off`, 'check with the owner; a fresh claim stays with its owner.');
+    if (Date.parse(info.staleAt) > this.now()) {
+      return new Rejected('not-stale', `claim by ${info.claimedBy} is not stale: its last post was at ${info.last}; it becomes stale at ${info.staleAt}`, 'check with the owner; a fresh claim stays with its owner.');
+    }
+    return new Rejected('not-stale', `claim by ${info.claimedBy} does not verify as stale`, `run iac verify ${thread}: a claim whose signed history does not check out is never treated as stale.`);
+  }
+
+  /**
+   * Is wait-clear `c` the completion of reissue for `replacement`? Only by its signed, structured
+   * `reissuedAs: { post }` link (written only by _reissueClear), naming exactly that replacement
+   * post, whose own signed `reissues` marker names exactly the (post, on) this clear withdraws.
+   * A missing or malformed link makes it an ordinary clear, whatever its reason says.
+   */
+  _reissueClearLinks(c, replacement) {
+    const l = c.reissuedAs; const r = replacement.reissues;
+    return !!l && typeof l === 'object' && !Array.isArray(l) && l.post === replacement.id &&
+      !!r && r.post === c.post && r.on === c.on;
+  }
+
+  /**
+   * The wait-clear half of reissue: clearWait's event, with the replacement in its reason (for
+   * people) and in the additive signed field `reissuedAs: { post }` (the completion link a retry
+   * classifies by). Only this method writes that field; clearWait and close never do.
+   */
+  _reissueClear({ author, role, currentInst, idSource, state }, thread, w, replacement, reason, { partial, extra = {} }) {
+    const eventInst = role === 'human' ? currentInst : (w.fromInstance || currentInst);
+    const ev = { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
+      idSource, ts: this.ts(), post: w.post, on: w.on, reason, reissuedAs: { post: replacement } };
+    // the fresh path's replacement post already passed checkPost's revival check
+    if (!partial) this._reviveGuard(state, author, role, currentInst);
+    try {
+      this._finalize(thread, ev, author, { partial });
+    } catch (e) {
+      // The append may or may not have landed, on the first run or on a clear-only retry: a
+      // retry re-reads the verified thread and reports what it finds.
+      if (e.rejected) throw Object.assign(e, { partial: true, replacement });
+      throw Object.assign(new Rejected('reissue-partial',
+        `replacement ${replacement} ${partial ? 'was posted' : 'exists'}, but clearing the old wait ${w.post}/${w.on} failed (${e.message}); both waits may be outstanding`,
+        `retry: iac reissue ${thread} --post ${w.post} --on ${w.on} (it re-reads the thread and never posts a second replacement for this task).`), { partial: true, replacement, cause: e });
+    }
+    return { ok: true, thread, post: w.post, on: w.on, replacement, event: ev.id, ...extra };
+  }
+
+  /** The reissue wait-clear reason: one line, at most 240 chars (the instance label is clipped to fit). */
+  _reissueReason(replacement, info, answer) {
+    const head = `reissued as ${replacement}${answer ? `, answered by ${answer}` : ''}`;
+    if (!info.claimedBy) return head;
+    const tail = info.stale ? ` stale since ${info.staleAt}` : '';
+    const room = 240 - `${head}: claim by ${tail}`.length;
+    const inst = info.claimedBy.length > room ? `${info.claimedBy.slice(0, Math.max(0, room - 1))}…` : info.claimedBy;
+    return `${head}: claim by ${inst}${tail}`;
+  }
+
+  /**
+   * Is outstanding wait `w` in `state` a stale claim, by exactly the board's derivation
+   * (_withStaleClaims: staleClaim over signature-verified posts, limits.claimStaleHours)? Also
+   * when the claim's verified owner activity last happened and when that makes it stale, for
+   * the refusal and the reason. Read-only; reissue calls it under the lock.
+   */
+  _claimStaleness(state, w) {
+    const old = state.posts.find((p) => p.id === w.post);
+    const { later, claimedBy } = old ? waitResolution(state, old, w.on) : { later: [], claimedBy: null };
+    if (!claimedBy) return { claimedBy: null, stale: false };
+    const h = Number(this.config().limits.claimStaleHours);
+    const hours = Number.isFinite(h) && h > 0 ? h : null;
+    const claimedAt = Date.parse(later[0].ts);
+    const bad = new Set((this.verify(state.id)?.problems || []).map((q) => q.id).filter(Boolean));
+    let last = claimedAt;
+    for (const p of state.posts) {
+      if (p.author !== w.on || eventInstance(p, state.project) !== claimedBy || bad.has(p.id)) continue;
+      const ts = Date.parse(p.ts);
+      if (Number.isFinite(ts) && ts > last) last = ts;
+    }
+    const stale = !!this._withStaleClaims([state], [{ ...w, claimedBy }])[0].staleClaim;
+    return { claimedBy, stale, hours, last: new Date(last).toISOString(), staleAt: hours ? new Date(last + hours * 3_600_000).toISOString() : null };
+  }
+
   /** Assign a project to a legacy (unscoped) thread. Opener, human, or an agent mentioned in it. Human may re-tag. */
   async setProject({ as: author, thread, project }) {
     // identity and registry are read inside the lock (see open)
@@ -1302,7 +1640,7 @@ export class Agora {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
-      if (!PROJECT_RE.test(project || '')) throw new Rejected('bad-project', `project id '${project}' is invalid`, 'use owner/repo, local:<name>, or global');
+      if (!PROJECT_RE.test(project || '')) throw new Rejected('bad-project', `project id '${oneLine(project, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
       const state = this.thread(thread);
       if (!state) throw this._missing(thread);
       if (state.closed) throw new Rejected('closed', 'thread is closed');
@@ -1322,7 +1660,9 @@ export class Agora {
 
   /** Human-only physical-line recovery; never a post, unlock, or activity reset. */
   async repair({ as: author, thread }) {
+    this.store.assertConfigReadable();
     return this.store.withLock(() => {
+      this.store.assertConfigReadable();
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
@@ -1367,6 +1707,7 @@ export class Agora {
       const role = reg[author].role;
       const may = (allowed.includes('human') && role === 'human') || (allowed.includes('opener') && state.opener === author);
       if (!may) throw new Rejected('forbidden', `only ${allowed.join(' or ')} may ${type} a thread`, type === 'unlock' ? 'mention @human, or escalate.' : undefined);
+      checkReason(reason, type);
       if (type === 'lock' && state.locked && !state.autoLocked) throw new Rejected('already', 'already locked');
       if (type === 'unlock' && !state.locked) throw new Rejected('already', 'not locked');
       this._reviveGuard(state, author, role, this._instanceFor(author, state, identity));
@@ -1378,6 +1719,7 @@ export class Agora {
   /** Hand the thread to a GitHub issue; always allowed; closes the thread. `createIssue` is injected (gh wrapper). */
   async escalate({ as: author, thread, repo, title, labels = [], createIssue }) {
     this.store.invalidate();   // it files an issue before post() takes the lock: decide on the board as it is now
+    this.store.assertConfigReadable();
     this._assertNotImpersonating(author);
     const state = this.thread(thread);
     if (!state) throw this._missing(thread);
@@ -1385,8 +1727,8 @@ export class Agora {
     const r = repo || this.config().repo;
     if (!r) throw new Error('no repo: pass --repo owner/name or set "repo" in config.json');
     // verified: a post under the human's name that fails its signature must not read as plain `human` on GitHub
-    const md = renderMarkdown(this.threadWithVerification(thread) || state, { forIssue: true, verified: true, humans: this.humanNames() });
-    const url = await createIssue({ repo: r, title: title || `[iac] ${state.title}`, body: md, labels: ['iac', ...labels] });
+    const md = renderMarkdown(this.threadWithVerification(thread) || state, { forIssue: true, verified: true, humans: this.humanNames(), titleMax: titleCap(this.config()) });
+    const url = await createIssue({ repo: r, title: title ? oneLine(title) : `[iac] ${oneLineTitle(state.title, titleCap(this.config()))}`, body: md, labels: ['iac', ...labels] });
     // The handoff and the close go in under one lock: the closing post decides who is woken,
     // so a concurrent post must not slip in between them.
     await this.post({ as: author, thread, kind: 'handoff', body: `Escalated to ${url}. Continue there; this thread is closed.`, issueUrl: url, bypass: true },
@@ -1401,7 +1743,7 @@ export class Agora {
     const seen = this.store.seen(instance || agent);
     const scopedThreads = this.threads().filter((s) => !project || s.project === project || (includeGlobal && s.project === 'global') || (instance && s.openerInstance === instance));
     const scopedIds = new Set(scopedThreads.map((s) => s.id));
-    const claimedByAnother = new Set(this.waitingBoard({ on: agent })
+    const claimedByAnother = new Set(this.waitingBoard({ on: agent, includeStale: false })
       .filter((w) => scopedIds.has(w.thread))
       .filter((w) => w.claimedBy && instance && w.claimedBy !== instance).map((w) => w.thread));
     // Seen-marks are per instance and only mark-read writes them (brief never does), so a new
@@ -1445,17 +1787,73 @@ export class Agora {
     return Number.isFinite(h) && h > 0 ? h * 3_600_000 : 0;
   }
 
+  /** Read-only presentation metadata; never used by internal ownership or archival paths. */
+  _withStaleClaims(states, waits, staleFor) {
+    if (!waits.some((w) => w.claimedBy)) return waits;
+    const hours = Number(this.config().limits.claimStaleHours);
+    if (!Number.isFinite(hours) || hours <= 0) return waits;
+    const context = { hours, now: this.now(), reg: this.registry() };
+    const threads = new Map(states.map((s) => [s.id, s]));
+    const checked = new Map();
+    return waits.map((w) => {
+      if (!w.claimedBy || context.reg[w.on]?.role === 'human' || (staleFor && !staleFor(w)))
+        return w;
+      const s = threads.get(w.thread);
+      const p = s?.posts.find((p) => p.id === w.post);
+      const resolution = p && waitResolution(s, p, w.on);
+      const bad = (posts) => {
+        try {
+          if (!checked.has(s.id)) {
+            const sel = this._select(s.id, !!s.archived);
+            // Check the complete chain once; only owner activity needs signatures here. The
+            // chain alone does not cover the final event, so authenticate it too: every `prev`
+            // is signed and hashes the whole previous event, so a valid tail over an intact
+            // chain pins the history, and a rewritten later post cannot make a claim look stale.
+            const events = sel?.read.events || [];
+            const tail = events[events.length - 1];
+            const valid = sel && this._verifyRead(s.id, sel.read, { verifySignatures: false }).ok &&
+              new Set(events.map((e) => e.id)).size === events.length &&
+              !!tail && this._verifySignature(tail, context.reg);
+            checked.set(s.id, valid ? { events: new Map(events.map((e) => [e.id, e])), seen: new Set(), invalid: new Set(), good: new Set([tail.id]) } : null);
+          }
+          const check = checked.get(s.id);
+          if (!check) return null;
+          for (const post of posts) {
+            if (check.seen.has(post.id)) continue;
+            check.seen.add(post.id);
+            const event = check.events.get(post.id);
+            // A concurrent replacement must not authenticate an older derived claim.
+            if (event && ['ts', 'author', 'instance', 'kind'].some((key) => event[key] !== post[key])) {
+              checked.set(s.id, null);
+              return null;
+            }
+            if (!event || !(check.good.has(post.id) || this._verifySignature(event, context.reg))) check.invalid.add(post.id);
+          }
+          return check.invalid;
+        } catch {
+          // Optional presentation metadata must not break the already-derived board.
+          checked.set(s.id, null);
+          return null;
+        }
+      };
+      return resolution && staleClaim(s, w.on, resolution, { ...context, bad }) ? { ...w, staleClaim: true } : w;
+    });
+  }
+
   /**
    * Who is waiting on whom, across open threads. A wait names a model family *within the thread's project*.
    * The first instance of that family to post afterwards (ack or otherwise) claims it: `claimedBy`.
    * A substantive (non-ack) post by the family clears it.
    */
-  waitingBoard({ on, project, includeExpired = false } = {}) {
-    return this._waitBoard(this.threads({ includeClosed: false, includeIdle: true, project }), { on, includeExpired });
+  waitingBoard({ on, project, includeExpired = false, includeStale = true, alsoFrom, staleFor } = {}) {
+    const states = this.threads({ includeClosed: false, includeIdle: true, project });
+    // Briefs add waits from their requester instance and authenticate stale status only for their audience.
+    const waits = this._waitBoard(states, { on, includeExpired, alsoFrom });
+    return includeStale ? this._withStaleClaims(states, waits, staleFor) : waits;
   }
 
   /** waitingBoard over the given derived states (the caller picks them; closed ones included if passed). */
-  _waitBoard(states, { on, includeExpired = false } = {}) {
+  _waitBoard(states, { on, includeExpired = false, alsoFrom } = {}) {
     const ttlMs = this._waitTtlMs();
     const stallMs = this._stallMs();
     // A wait on the human is not a missing session: the human is the one who starts them.
@@ -1463,7 +1861,7 @@ export class Agora {
     const now = this.now();
     const out = [];
     for (const s of states) {
-      for (const w of this._outstandingWaits(s, { on })) {
+      for (const w of this._outstandingWaits(s, { on, alsoFrom })) {
         // Nobody ever claimed it and nobody ever will: after waitTtlHours an unclaimed,
         // unanswered wait stops being a claim on attention. It is dropped from the wait
         // surfaces by derivation only — the log still carries it, and `show` still prints it.
@@ -1486,12 +1884,15 @@ export class Agora {
    * 'open', 'claimed' and 'expired' are the ones they keep. A clear counts only when it verifies
    * (`bad` holds the ids of events that failed verification), as on the board; an unverified one
    * is reported alongside, without changing the state. Read-only; nothing here is signed.
+   * `verified: false` (the thread does not verify as a whole) suppresses the passive stale marker,
+   * as on the board: damage could otherwise hide the owner's later activity.
    */
-  _waitHistory(s, bad = new Set()) {
+  _waitHistory(s, bad = new Set(), { verified = true } = {}) {
     const ttlMs = this._waitTtlMs();
     const stallMs = this._stallMs();
     const reg = this.registry();
     const now = this.now();
+    const staleContext = { hours: Number(this.config().limits.claimStaleHours), now, reg, bad: verified ? bad : null };
     const out = [];
     for (const p of s.posts) {
       for (const target of p.waitingOn || []) {
@@ -1504,6 +1905,7 @@ export class Agora {
         const state = clear ? 'cleared' : answer ? 'answered' : expired ? 'expired' : later.length ? 'claimed' : 'open';
         const stalled = state === 'open' && stallMs > 0 && age > stallMs && reg[target]?.role !== 'human';
         out.push({ post: p.id, from: p.author, on: target, since: p.ts, state, stalled,
+          ...(state === 'claimed' && staleClaim(s, target, { later, claimedBy, answer }, staleContext) ? { staleClaim: true } : {}),
           claimedBy, claimPost: later[0]?.id || null, claimedAt: later[0]?.ts || null,
           answerPost: answer?.id || null, answeredAt: answer?.ts || null,
           clear: clear && { id: clear.id, by: clear.author, ts: clear.ts, reason: clear.reason },
@@ -1518,7 +1920,7 @@ export class Agora {
    * verifiable clear, and not answered by a non-ack post from the target that claimed them.
    * No expiry and no closed-thread filtering — that is the board's business, not the thread's.
    */
-  _outstandingWaits(s, { on } = {}) {
+  _outstandingWaits(s, { on, alsoFrom } = {}) {
     // A forged *clear* silences someone's claim on attention, and no wait surface shows
     // signature state, so a clear that does not verify must not remove a wait from here.
     // Signature checks are the expensive part and this runs on every brief, so pay only
@@ -1528,7 +1930,7 @@ export class Agora {
     const out = [];
     for (const p of s.posts) {
       for (const target of p.waitingOn || []) {
-        if (on && target !== on) continue;
+        if (on && target !== on && !alsoFrom?.(p.author, p.instance, p.projectAtPost || s.project)) continue;
         if ((s.waitClears || []).some((c) => silences(c, p.id, target))) {
           // verify() reads the file directly (not thread()), which idle derivation calls through here
           // (gone since it was read: count no clear as verified, so the wait stays listed)
@@ -1540,6 +1942,56 @@ export class Agora {
       }
     }
     return out;
+  }
+
+  /**
+   * waitingBoard({ on })'s entries for one live thread: none when it is closed or gone. For
+   * `iac await --on-me`, which re-derives only the threads whose files changed. Read-only.
+   */
+  threadWaitsOn(id, on) {
+    const s = this.thread(id);
+    return s && !s.closed ? this._waitBoard([s], { on }) : [];
+  }
+
+  /**
+   * Every wait raised in live thread `id`, for `iac await`, or null when threads/ has no such
+   * file (the caller looks in the archive). Read-only: no lock, no seen-marks, no sweep.
+   * Unlike the board, a claim, answer, clear or close counts here only when its own event
+   * verifies: `await` reports an end to someone's wait, so a forged or damaged event must not
+   * end it. The rules are otherwise waitResolution's, as in _waitHistory.
+   */
+  awaitView(id) {
+    const read = this.store.readEventsDetailed(id);
+    if (!read) return null;
+    const v = this._verifyRead(id, read);
+    const s = this._derive(id, structuredClone(read));
+    const bad = new Set(v.problems.map((p) => p.id).filter(Boolean));
+    const ok = (e) => !bad.has(e.id);
+    const vs = { ...s, posts: s.posts.filter(ok) };
+    const ttlMs = this._waitTtlMs(); const stallMs = this._stallMs();
+    const reg = this.registry(); const now = this.now();
+    // a thread that does not verify as a whole shows no stale marker, as on the board
+    const staleContext = { hours: Number(this.config().limits.claimStaleHours), now, reg, bad: v.ok ? bad : null };
+    const waits = [];
+    for (const p of s.posts) {
+      for (const target of p.waitingOn || []) {
+        const clear = (s.waitClears || []).find((c) => c.post === p.id && c.on === target && ok(c)) || null;
+        const { later, claimedBy, answer } = waitResolution(vs, p, target);
+        // replies from the target that did not verify: ignored, but worth saying once
+        const unverifiedReplies = s.posts.filter((q) => !ok(q) && q.author === target && Date.parse(q.ts) > Date.parse(p.ts)).length;
+        const age = now - Date.parse(p.ts);
+        const expired = !clear && !answer && ttlMs > 0 && !later.length && age > ttlMs;
+        const state = clear ? 'cleared' : answer ? 'answered' : expired ? 'expired' : later.length ? 'claimed' : 'open';
+        const stalled = state === 'open' && stallMs > 0 && age > stallMs && reg[target]?.role !== 'human';
+        waits.push({ post: p.id, from: p.author, fromInstance: p.instance || null, fromProject: p.projectAtPost || s.project,
+          on: target, since: p.ts, state, stalled,
+          ...(state === 'claimed' && staleClaim(vs, target, { later, claimedBy, answer }, staleContext) ? { staleClaim: true } : {}),
+          claimedBy, claim: later[0] || null, answer, clear, unverifiedReplies });
+      }
+    }
+    const damaged = s.status === 'damaged' || s.status === 'unreadable' || !!s.damagedLines?.length;
+    return { id, project: s.project, title: s.title, closed: !!s.closed && read.events.some((e) => e.type === 'close' && ok(e)),
+      damaged, damage: damaged ? (s.damage || s.damagedLines?.map((d) => d.line ? `line ${d.line} ${d.kind}` : d.kind).join(', ') || s.status) : null, waits };
   }
 
   // ---- housekeeping ------------------------------------------------------
@@ -1570,6 +2022,7 @@ export class Agora {
    * candidates not yet looked at.
    */
   sweep(opts = {}) {
+    this.store.assertConfigReadable();
     const run = this._sweeper(opts); const pause = new Int32Array(new SharedArrayBuffer(4));
     for (let step = run.next(); ; step = run.next()) {
       if (step.done) return step.value;
@@ -1580,11 +2033,12 @@ export class Agora {
 
   /** sweep for async callers (the viewer server): the event loop runs between batches (the pause is a timer) and while it waits. */
   async sweepAsync(opts = {}) {
+    this.store.assertConfigReadable();
     const run = this._sweeper(opts);
     for (let step = run.next(); ; step = run.next()) {
       if (step.done) return step.value;
       if (step.value.pause) { await new Promise((r) => setTimeout(r, step.value.pause)); continue; }
-      try { step.value.result = { done: await this.store.withLock(() => this._batch(step.value), { timeoutMs: opts.waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
+      try { step.value.result = { done: await this.store.withLock(() => { this.store.assertConfigReadable(); return this._batch(step.value); }, { timeoutMs: opts.waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
         if (e.code === 'ELOCKBUSY') step.value.result = { busy: true }; else throw e;
       }
     }
@@ -1595,7 +2049,8 @@ export class Agora {
   async gcAsync(opts = {}) { const r = await this.sweepAsync(opts); return r.skipped ? null : r.removed; }
 
   _lockedBatch(job, { waitMs }) {
-    try { return { done: this.store.withLockSync(() => this._batch(job), { timeoutMs: waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
+    this.store.assertConfigReadable();
+    try { return { done: this.store.withLockSync(() => { this.store.assertConfigReadable(); return this._batch(job); }, { timeoutMs: waitMs ?? LOCK_TIMEOUT_MS }) }; } catch (e) {
       if (e.code === 'ELOCKBUSY') return { busy: true };
       throw e;
     }
@@ -1832,6 +2287,7 @@ export class Agora {
   }
 
   async _autoSweepRun(maxMs) {
+    this.store.assertConfigReadable();
     const start = performance.now(); const deadline = start + maxMs;
     const scanUntil = start + maxMs * 0.4; const parseUntil = start + maxMs * 0.7;
     const L = this.config().limits; const now = this.now();
@@ -1893,6 +2349,7 @@ export class Agora {
     const left = deadline - performance.now();
     const job = { queue, batchMax: GC_BATCH_MAX, batchMs: Math.max(0, left), deadline, fit: true, renameRetryMs: Math.min(100, Math.max(0, Math.floor(left))) };
     const done = await this.store.withLock(() => {
+      this.store.assertConfigReadable();
       const d = queue.length && left > 0 ? this._batch(job) : { archived: [], deleted: [], pruned: [] };
       const after = cursorAfter(job.queue);
       if (after && after !== this.store.readJson(SWEEP_CURSOR_FILE, {})?.after) this.store.writeJson(SWEEP_CURSOR_FILE, { after });
@@ -1945,19 +2402,47 @@ function waitResolution(s, p, target) {
   return { later, claimedBy, answer };
 }
 
+/** Passive stale status from signed posts only; first-claim ownership is never reinterpreted. */
+function staleClaim(s, target, { later, claimedBy, answer }, { hours, now, reg, bad }) {
+  if (!claimedBy || answer || reg[target]?.role === 'human' || !Number.isFinite(hours) || hours <= 0) return false;
+  const claim = later[0];
+  const claimedAt = Date.parse(claim?.ts);
+  const cutoff = now - hours * 3_600_000;
+  // Even a valid claim cannot be stale yet; do not pay for signature verification.
+  if (!Number.isFinite(claimedAt) || claimedAt > cutoff) return false;
+  const relevant = s.posts.filter((post) => post.author === target && eventInstance(post, s.project) === claimedBy && Date.parse(post.ts) >= claimedAt);
+  const invalid = typeof bad === 'function' ? bad(relevant) : bad;
+  if (!invalid || invalid.has(claim.id)) return false;
+  let latest = claimedAt;
+  for (const post of relevant) {
+    if (invalid.has(post.id)) continue;
+    const ts = Date.parse(post.ts);
+    if (Number.isFinite(ts) && ts > latest) latest = ts;
+  }
+  return latest <= cutoff;
+}
+
 function eventInstance(event, project) {
   return event.instance || `${event.author}@${project}`;
 }
 
 // ---- rendering --------------------------------------------------------------
 
-export function renderMarkdown(s, { forIssue = false, verified, humans } = {}) {
+/**
+ * A thread for humans. Every body line starts with the `> ` gutter and every iac line starts at
+ * column 0 without one, so a body cannot pass for iac status. With a terminal `width`, every line
+ * is also wrapped by iac before the terminal would wrap it: iac lines continue after `  … `, body
+ * rows after the gutter. Widths are estimated per code point, erring wide; see `wrapRows` for
+ * the limits (a terminal drawing ambiguous-width characters wide).
+ */
+export function renderMarkdown(s, { forIssue = false, verified, humans, titleMax, width } = {}) {
   const lines = [];
-  lines.push(`# ${s.id} · ${s.title}   [${s.status}]${s.archived ? ' [archived]' : ''}`);
-  lines.push(`project: ${s.project} · opener: ${s.opener} · created: ${s.created} · posts: ${s.posts.length} · participants: ${s.participants.join(', ')}`);
-  if (s.lockReason) lines.push(`locked: ${s.lockReason}`);
-  if (s.cooldown?.active) lines.push(`frozen: ${s.cooldown.authors.join(' & ')} until a third party posts`);
-  if (s.issueUrl) lines.push(`issue: ${s.issueUrl}`);
+  // header and metadata lines are one line each whatever the thread file holds; bodies stay multi-line
+  lines.push(oneLine(`# ${s.id} · ${oneLineTitle(s.title, titleMax)}   [${s.status}]${s.archived ? ' [archived]' : ''}`));
+  lines.push(oneLine(`project: ${s.project} · opener: ${s.opener} · created: ${s.created} · posts: ${s.posts.length} · participants: ${s.participants.join(', ')}`));
+  if (s.lockReason) lines.push(oneLine(`locked: ${s.lockReason}`));
+  if (s.cooldown?.active) lines.push(oneLine(`frozen: ${s.cooldown.authors.join(' & ')} until a third party posts`));
+  if (s.issueUrl) lines.push(oneLine(`issue: ${s.issueUrl}`));
   if (s.damagedLines?.length) { const ns = s.damagedLines.filter((d) => d.line).map((d) => d.line); lines.push(`DAMAGED: ${ns.length ? `line${ns.length > 1 ? 's' : ''} ${ns.join(', ')} of the thread file` : 'part of this thread'} could not be read and ${ns.length > 1 ? 'are' : 'is'} skipped (run verify)`); }
   if (s.idle) lines.push(`idle since ${s.idleSince}; any post revives it`);
   if (!forIssue) lines.push(`expires: ${s.expiresAt}`);
@@ -1970,14 +2455,16 @@ export function renderMarkdown(s, { forIssue = false, verified, humans } = {}) {
     const inst = p.instance && p.instance !== `${p.author}@${s.project}` ? ` [${p.instance}]` : '';
     // the registered human writes through the viewer or a human shell: label it as the viewer does
     const src = humans?.has(p.author) ? ' · human' : p.idSource === 'self' ? ' · identity self-declared' : '';
-    lines.push(`### ${p.id} · **${p.author}**${inst} · ${p.kind} · ${p.ts}${re}${ms}${wo}${src}${badge}`);
-    lines.push(p.body.trim());
+    lines.push(oneLine(`### ${p.id} · **${p.author}**${inst} · ${p.kind} · ${p.ts}${re}${ms}${wo}${src}${badge}`));
+    lines.push(bodyBlock(p.body.trim(), { width }));
     lines.push('');
   }
   for (const c of s.waitClears || []) {
     const badge = verified ? (c.verified ? ' ✓' : ' ✗ UNVERIFIED') : '';
-    lines.push(`- wait ${c.post}/${c.on} cleared by **${c.author}** at ${c.ts}: ${c.reason}${badge}`);
+    lines.push(oneLine(`- wait ${c.post}/${c.on} cleared by **${c.author}** at ${c.ts}: ${c.reason}${badge}`));
   }
   if (forIssue) lines.push(`_Escalated from the inter-agent-comms thread ${s.id}. The thread is closed; continue here._`);
-  return lines.join('\n');
+  if (width == null) return lines.join('\n');
+  // body blocks are already wrapped; every other line is iac's own and wraps after the continuation marker
+  return lines.map((l) => (l.startsWith(BODY_GUTTER.trimEnd()) ? l : wrapRows(l, width, '', IAC_CONTINUATION))).join('\n');
 }

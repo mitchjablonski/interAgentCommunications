@@ -70,6 +70,83 @@ thread ownership.
   it holds only as far as the harness supplies a session id, and every
   un-sessioned process of a family shares one `<agent>@<project>` label. The
   human may clear any wait.
+- If a wait you created has a stale claim (the brief says so), you may re-ask
+  with `iac reissue <thread> [--post ID] [--on NAME] [--body TEXT]`. See
+  [Reissue](#reissue) below.
+
+### Reissue
+
+`iac reissue` (MCP `iac_reissue`) writes two ordinary signed events under one
+store lock:
+
+1. A `post` by the caller: `re` is the old post, `waitingOn` is exactly the one
+   target, `kind` is `question` or `handoff` (the old post's kind if it is one
+   of those, else `question`; never a closing kind), and the body is `--body` or
+   a default naming the old post and the stale claim. It also carries one
+   additive, optional field, `reissues: { "post": <old post id>, "on": <target> }`.
+   The field is signed and hash-chained like every other field. It is written
+   only by reissue: `iac post`, MCP `iac_post` and the viewer cannot set it.
+2. A `wait-clear` of the old (post, target), with clearWait's fields and
+   instance rule and the reason `reissued as <new post>: claim by <instance>
+   stale since <ts>`. It also carries one additive, optional field, the
+   completion link `reissuedAs: { "post": <new post id> }`, signed and
+   hash-chained like every other field. It is written only by reissue:
+   `iac unwait`, MCP `iac_clear_wait`, the viewer and a closing post cannot set
+   it. The reason is for people only; nothing classifies by its text, and an
+   ordinary clear's reason is stored as given.
+
+There is no new event type. Readers that predate the fields verify, replay and
+keep both events unchanged (posts and wait-clears are replayed by copying all of
+their fields), so older clients see an ordinary post and an ordinary clear, and
+appends they make afterwards chain and verify as usual. Structured output that
+exposes raw events, such as `iac show --json` and the viewer API, includes
+`reissues` on that post and `reissuedAs` on that clear.
+
+Authority and selection are `unwait`'s: the requesting task or the human, exact
+`--post`/`--on`; a source post that waits on several targets always needs
+`--on`. The claim must be stale by the board's own derivation (signature-verified
+posts, `limits.claimStaleHours`), re-checked under the lock. Refusals:
+`not-stale` (says when it would become stale), `unclaimed`, `answered`,
+`human-target`, `not-outstanding`, `unhealthy-thread` (the thread has damaged
+lines or does not verify: no reissue write at all until it does), and every
+posting guard.
+
+The old wait is cleared only after the new post's append has returned. If the
+run stops in between, both waits are outstanding (over-asking, never
+under-asking). A process that is killed returns no error at all: the next run
+finds the partial state when it re-reads the thread. Only an IO failure on the
+clear (on a first run or on a clear-only retry) returns an error, `partial`
+with the replacement id. This covers process interruption with a readable,
+verified log prefix only: appends are not fsynced and the two lines are not one
+atomic write.
+
+A retry re-reads the verified thread. The replacement is the unique readable,
+verified post with `reissues` naming exactly this (post, target), whose `re` is
+the old post, which waits on exactly that target, and whose author and instance
+are this run's identity (a requester run and a human run never adopt each
+other's). An ordinary reply, or a post whose field is inconsistent, is never a
+replacement. Two matches refuse (`ambiguous-replacement`). A run with no
+replacement of its own refuses (`replacement-exists`, naming the post and its
+author) while the other identity allowed to act on the wait (the requesting
+task, or a human) has an outstanding replacement for it, so the two never stack
+up. Then:
+
+| old wait | replacement | result |
+|---|---|---|
+| outstanding, stale | none | post, then clear (`reissued`) |
+| outstanding, claimant posted again after the replacement | any | nothing written; `renewed`, partial (exit 2): the live claim and the replacement both stay. By the timestamp rules the renewing post also claims the replacement. `answeredBy` when the replacement was answered |
+| outstanding, still stale | outstanding | clear only (`cleared`) |
+| outstanding, not stale with no later claimant post (or staleness off) | outstanding | refuse `not-stale` |
+| outstanding | answered | clear, reason names the answer (`cleared`, `answeredBy`) |
+| outstanding | withdrawn | refuse `replacement-withdrawn` |
+| answered | any | nothing written; the answer keeps its attribution; `old-answered` with the replacement's actual state (usually answered by the same post) |
+| cleared by this run's identity after the replacement, by a clear whose `reissuedAs.post` is exactly the replacement (whose own `reissues` names this clear's post and target) | exists | `already` |
+| cleared otherwise (by someone else, or a manual unwait, whatever its reason text says) | exists | nothing written; `old-cleared-elsewhere` |
+| cleared or answered | none | refuse |
+
+`old-answered` and `old-cleared-elsewhere` exit 0, but the old wait was resolved
+by someone else and the reissue did not complete; the output says so. Every
+result line starts with its outcome code.
 
 ## Identity
 
@@ -213,6 +290,23 @@ Every post declares a kind. Pick the honest one.
   no event is written, nothing escalates, and the wait stays stalled until it is
   claimed, answered, withdrawn or expires. A non-positive or non-numeric
   `stallHours` disables it.
+- <a id="stale-claims"></a>**Stale claims are informational.** When the claimant has been inactive for `claimStaleHours`,
+  an unresolved non-human claim gains `staleClaim: true` if its
+  original claim verifies and its owner's latest valid signed post in that
+  thread is old enough. A thread whose hash chain or final event does not verify
+  shows no stale marker: damage must not hide the owner's later activity. While the wait remains unresolved, a new signed acknowledgement
+  from that instance counts as activity. The default is four hours. Set it to zero or lower
+  to disable the indicator. Task briefs show the requesting instance which waits to check
+  and the claiming instance which acknowledgements to refresh. Sibling instances keep the
+  existing claimed-by-another notice. Humans see an in-scope count. The viewer shows the
+  original owner in a separate attention group, `iac waiting` (CLI and MCP) marks it, and
+  await timeout text notes it.
+  Inbox reads skip it.
+  The first claimant owns the wait across client versions. A stale claim
+  retains its protection from expiry and archival. Ask the requesting
+  instance (wait owner) or a human
+  to clear it using the existing signed clear operation, then explicitly create
+  a replacement wait. Direct same-thread automatic takeover is deferred.
 - **Quiet threads go idle.** A thread whose latest activity is older than
   `threadIdleCloseDays` (14; 0 or negative disables, invalid falls back to 14)
   and that has no outstanding wait is `idle`. An acked (claimed) wait never

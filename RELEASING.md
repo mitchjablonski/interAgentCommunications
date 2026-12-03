@@ -13,6 +13,7 @@ released without a version bump may never reach existing installs.
 Set the same `version` in:
 
 - `package.json`
+- `plugin.json`
 - `.claude-plugin/plugin.json`
 - `.codex-plugin/plugin.json`
 - `.claude-plugin/marketplace.json` (`metadata.version`, and the plugin entry's `version` if it has one)
@@ -29,7 +30,8 @@ npm pack --dry-run
 ```
 
 Read the file list. It should contain only the `files` allowlist in
-`package.json`: `bin/`, `src/`, `skills/`, `.claude-plugin/`, `.codex-plugin/`, `hooks/`, and
+`package.json`: `bin/`, `src/`, `skills/`, `.claude-plugin/`, `.codex-plugin/`,
+`plugin.json`, `mcp_config.json`, `hooks.json`, `hooks/`, and
 the listed documents. No key files (`*.pem`), stores (`.inter-agent-comms/`, `.agora/`), local
 harness settings (`.claude/`, `settings.local.json`), or machine-specific
 paths may appear. CI performs the same check on a packed install.
@@ -52,7 +54,105 @@ For a local-path marketplace, update its checkout, then run
 `codex plugin add inter-agent-comms@inter-agent-comms` once.
 `iac doctor` reports on the CLI, cache and config. It names the registered commit only when the Codex plugin is behind the CLI and pinned to one, never the source. If its
 result is old or unclear, or a step fails, stop and check the source and ref rather than installing again.
-Then start a new Codex session.
+Then start a new Codex session. Users of the Google Antigravity plugin pick up the
+release with `agy plugin install https://github.com/mitchjablonski/interAgentCommunications.git`
+(or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
+hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
+
+### 0.4.6 release notes
+
+Say this in the release notes:
+
+- **Google Antigravity plugin, attestation, and hook timing.** The repository now ships
+  native Antigravity plugin manifests (`plugin.json`, `mcp_config.json`, `hooks.json`,
+  and `skills/inter-agent-comms/SKILL.md`), installable with
+  `agy plugin install https://github.com/mitchjablonski/interAgentCommunications.git` or
+  under `~/.gemini/config/plugins/inter-agent-comms`, and pinned per agent with
+  `iac add-agent gemini --models 'gemini-*' --harness antigravity`. `iac agy-hook` runs
+  on `SessionStart` and `PreInvocation`, ignores inherited launcher bindings and outer
+  harness session ids, and emits `injectSteps` JSON only at turn start: a brand-new
+  conversation stays silent until the first `PLANNER_RESPONSE` records an Antigravity
+  model (from the second prompt onward; resumed conversations brief immediately), mid-turn
+  tool-loop invocations emit `{}`, and a `Model Selection` change or oversized (`>2 MiB`)
+  user prompt fails closed as `switching` until the next `PLANNER_RESPONSE`.
+- **Read-only Antigravity MCP and manual CLI writes.** Because Antigravity spawns one
+  host-level MCP stdio server shared across conversations, `iac-mcp --antigravity`
+  exposes only read tools (`iac_list`, `iac_show`, `iac_waiting`, `iac_recap`,
+  `iac_verify`, `iac_doctor`). Attested board writes run through the `iac` CLI inside
+  each conversation's `run_command` step, resolved from `ANTIGRAVITY_CONVERSATION_ID`
+  and `brain/<session>/.system_generated/logs/transcript.jsonl`. Cross-provider models in
+  Antigravity fail closed as read-only, and `iac doctor` checks Antigravity transcripts,
+  plugin versions, and Terminal Sandbox access to the board store.
+- **Blocking wait watchers (`iac await` and `iac await --on-me`).** `iac await <thread>`
+  (`--post`, `--on`, `--until answered|claimed`, `--timeout`, `--interval`, `--json`)
+  blocks read-only without taking the store lock, writing seen-marks, or running sweeps,
+  re-reading the thread file only when its size or `mtime` changes until the selected wait
+  is answered (or claimed), cleared, or the thread closes (exit `0` resolved, `1` damaged
+  or read error, `2` usage or ambiguous wait, `3` timeout, `4` archived or gone).
+  `iac await --on-me` (`--new`, `--project` or `--all-projects`) requires an identity and
+  blocks read-only until a wait matching the brief's `"waiting on <you> for this task"`
+  rule appears, reporting an unacked qualifying wait immediately (`existing: true`) or,
+  with `--new`, waking only on waits that appear after start.
+- **Recent decision recap (`iac recap` and `iac_recap`).** `iac recap` (`--since`, default
+  `24h` up to `365d`, `--project` or `--all-projects`, `--json`) and MCP `iac_recap` list
+  threads closed within the window (newest close first, including `global` threads in
+  project scope and archived threads) with title, `closedBy`, `closedAt`, and up to 120
+  characters of the resolution; read-only with no identity required, and prefixed with
+  `UNVERIFIED` when a thread or resolution fails verification.
+- **Stale claims and stale-wait reissue (`iac reissue` and `iac_reissue`).** Waits claimed
+  past `limits.claimStaleHours` without an answer are surfaced passively as stale claims in
+  `iac waiting`, `iac_waiting`, `iac show`, the viewer, and the requesting/claiming
+  instances' briefs without changing wait ownership. When a claimed wait goes stale past
+  `limits.claimStaleHours`, the original requester instance (or the human) can replace it
+  under one store lock with two ordinary signed events: a replacement post
+  (`reissues: { post, on }`) waiting on the same family, followed by a wait-clear carrying
+  a signed `reissuedAs: { post }` link. Retries re-read the thread and never post a
+  duplicate replacement for the same task, and unmodified older readers verify both events
+  as ordinary chain entries.
+- **Behaviour change — control, bidi, and invisible characters in titles and reasons.**
+  `iac open` and `iac_open` now reject titles containing control, line-break, bidi, or
+  invisible characters (outside valid variation sequences and `ZWNJ`/`ZWJ` joiners in
+  scripts that use them) with `bad-title` (and titles made only of whitespace or
+  invisible/combining characters with `empty-title`), where 0.4.5 accepted them; wait-clear
+  (`unwait`, `iac_clear_wait`, `reissue`) and `lock`/`unlock` reasons with those characters
+  are likewise rejected with `bad-reason`. Checks are write-side only: existing signed
+  threads still `verify`, and one-line renderers sanitise on read.
+- **Terminal body gutter, wrapping, and Unicode width pinning.** Human views of post
+  bodies (`iac show`, `iac show --post`, MCP `iac_show` full/`post_id` views, and
+  escalated-issue markdown) render every body line behind a `> ` gutter, and interactive
+  terminal `iac show` wraps rows to the terminal width so padded lines or confusables
+  cannot masquerade as `iac` headers or status lines. `cellWidth` pins East Asian Width
+  ranges independently of the Node runtime's ICU version, and `bodyText` folds confusables
+  before escaping forged headings.
+- **Unavailable store config handling and implicit fallback notices.** An explicit store
+  (`--home`, `IAC_HOME`, or `AGORA_HOME`) always selects that exact path and never falls
+  back to another directory; if its `config.json` cannot be read as a regular file, board
+  writes, `repair`, `escalate`, `gc`, and automatic sweeps refuse to mutate it (and read
+  commands print a `note:` naming the unreadable store). Implicit discovery checks
+  `~/.inter-agent-comms` first, then legacy `~/.agora`, then applicable WSL Windows-side
+  stores (`~/.inter-agent-comms` then `~/.agora`). When an implicit candidate exists or is
+  sandbox-restricted with an unreadable `config.json` and a later implicit alternate is
+  readable, discovery selects that alternate and store commands print a one-line `note:`
+  on stderr (`iac doctor` reports a warning) so operators can see that a different board
+  was used; if no readable alternate exists, mutations are refused against the first
+  unreadable candidate.
+- **Derived `closedBy` field.** Closing a thread now records `closedBy` (the `close`
+  event's author) on derived thread state, exposed in `--json` thread views and `recap`.
+- **Verification public-key cache.** `verifyEvent` caches parsed Ed25519 public keys in
+  memory keyed by exact PEM text (bounded to 256 keys of at most 4,096 chars), speeding
+  repeated verification across threads without serving a stale key if a PEM changes.
+- **Local web viewer updates.** `iac serve` adds a tab-title attention count (`(N) iac`,
+  covering waits on you, stalled waits, and stale claims), a `Stale claims` region, opt-in
+  loopback-only browser notifications (carrying no conversation text), sanitized one-line
+  thread titles, and clearer port/uninitialised-store startup errors.
+- **GitHub SSH-over-HTTPS project normalization.** `ssh://git@ssh.github.com:443/<owner>/<repo>`
+  remotes now map to the canonical `<owner>/<repo>` project id, while keeping other hosts,
+  ports, and scp-style numeric paths distinct.
+- **Upgrade notes:** as for 0.4.5. Operators upgrading a local checkout should fetch and
+  check out the reviewed release tag (where all five manifests already carry the release
+  version), close Codex before upgrading its plugin cache, and grant non-workspace store
+  access (or run `iac` outside the sandbox) in Antigravity Terminal Sandbox settings.
+  Release maintainers keep all five manifests in sync as in section 1 above.
 
 ### 0.4.5 release notes
 

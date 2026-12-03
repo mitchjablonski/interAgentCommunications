@@ -1,7 +1,8 @@
 /** Token-lean renderings. */
+import { oneLine, oneLineTitle, TITLE_RENDER_MAX } from './text.js';
 /** Line-level damage (`damagedLines`) or structural damage (`status: 'damaged'`). Posting stays allowed for the former. */
 export const isDamaged = (s) => !!s && (s.damagedLines?.length > 0 || s.status === 'damaged');
-const one = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+const one = (s, n) => oneLine(oneLine(s).replace(/\s+/g, ' ').trim(), n);
 
 const projectsOf = (ws) => [...new Set(ws.map((w) => w.project))].join(', ');
 const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
@@ -33,6 +34,16 @@ export function elsewhereParts(me, elsewhere, instance) {
   return parts;
 }
 
+/** A wait on me is mine unless a different instance of my family already claimed (acked) it. */
+export const isMineFor = (instance) => (w) => !w.claimedBy || !instance || w.claimedBy === instance;
+/** This task's scope: this project, global threads, or a thread this instance opened. No project: everything. */
+export const inTaskScopeFor = (project, instance) => (w) => !project || w.project === project || w.project === 'global' || (!!instance && w.openerInstance === instance);
+/**
+ * The brief's "waiting on <me> for this task" list, from `waitingBoard({ on: me })` entries (any
+ * subset of them, in their order). `iac await --on-me` waits on exactly this rule.
+ */
+export const waitingOnMeForTask = (waits, { project, instance } = {}) => waits.filter(isMineFor(instance)).filter(inTaskScopeFor(project, instance));
+
 /**
  * One line, or empty string when there is nothing. Meant for hooks.
  * Scoped to `project` when given: waits in this project in full, waits elsewhere as a count,
@@ -42,21 +53,32 @@ export function brief(agora, me, opts = {}) {
   // one view of the board: each thread derived once, however many passes below read it
   return agora.snapshot(() => briefLine(agora, me, opts));
 }
+const waitRefs = (waits) => waits.slice(0, 3).map((w) => w.thread + ' ' + w.post + '/' + w.on).join(', ') +
+  (waits.length > 3 ? ', +' + (waits.length - 3) + ' more' : '');
+
 function briefLine(agora, me, { project, instance } = {}) {
-  const allWaiting = agora.waitingBoard({ on: me });
+  const human = agora.roleOf(me) === 'human';
+  const inScope = inTaskScopeFor(project, instance);
+  const isRequester = (author, requester, origin) => !!instance && author === me &&
+    (requester || author + '@' + origin) === instance;
+  const requested = (w) => isRequester(w.from, w.fromInstance, w.fromProject);
+  const claimed = (w) => !!instance && w.on === me && w.claimedBy === instance;
+  const waits = agora.waitingBoard({ on: human ? undefined : me, alsoFrom: human ? undefined : isRequester,
+    staleFor: (w) => inScope(w) && (human || requested(w) || claimed(w)) });
+  const allWaiting = waits.filter((w) => w.on === me);
   // a wait already claimed by a different instance of my family is not mine
-  const mine = allWaiting.filter((w) => !w.claimedBy || !instance || w.claimedBy === instance);
-  const inScope = (w) => !project || w.project === project || w.project === 'global' || (!!instance && w.openerInstance === instance);
+  const mine = allWaiting.filter(isMineFor(instance));
   const claimedElsewhere = allWaiting.filter((w) => !mine.includes(w) && inScope(w)).length;
-  const here = mine.filter(inScope);
+  const here = waitingOnMeForTask(allWaiting, { project, instance });
   const elsewhere = project ? mine.filter((w) => !inScope(w)) : [];
   const items = agora.inbox({ as: me, project, instance, includeGlobal: true });
   // Stalled waits are the human's to act on: only the human can start a session. Agents'
   // briefs never pay for the unscoped board scan.
-  const stalled = agora.roleOf(me) === 'human' ? agora.waitingBoard().filter((w) => w.stalled) : [];
+  const stalled = human ? waits.filter((w) => w.stalled) : [];
+  const staleClaims = waits.filter((w) => w.staleClaim);
   // read passes above already parsed every thread; this reuses what they found (no extra reads)
   const damaged = agora.store.damagedThreads().length;
-  if (!here.length && !elsewhere.length && !items.length && !claimedElsewhere && !stalled.length && !damaged) return '';
+  if (!here.length && !elsewhere.length && !items.length && !claimedElsewhere && !stalled.length && !staleClaims.length && !damaged) return '';
   const parts = [];
   if (here.length) parts.push(`waiting on ${me} for this task: ` + here.map((w) => `${w.from} ${w.thread}${project && w.project !== project ? ` [${w.project}]` : ''}${w.claimedBy ? ' (you acked)' : ''}${isDamaged(w) ? ' (damaged thread)' : ''}`).join(', '));
   const fresh = items.filter((it) => !here.some((w) => w.thread === it.thread));
@@ -64,8 +86,16 @@ function briefLine(agora, me, { project, instance } = {}) {
   parts.push(...elsewhereParts(me, elsewhere, instance));
   if (claimedElsewhere) parts.push(`${claimedElsewhere} claimed by another ${me} instance`);
   if (stalled.length) parts.push(`${plural(stalled.length, 'stalled wait')} nobody has picked up (${stalledSummary(stalled)}): start a session there`);
+  if (human && staleClaims.length) parts.push(`${plural(staleClaims.length, 'stale claim')}, owner unchanged`);
+  if (!human) {
+    const yourClaims = staleClaims.filter(claimed);
+    const yourRequests = staleClaims.filter(requested);
+    if (yourClaims.length) parts.push(`${plural(yourClaims.length, 'stale claim')} you own (${waitRefs(yourClaims)}): re-ack if still working`);
+    if (yourRequests.length) parts.push(`${plural(yourRequests.length, 'stale claim')} you requested (${waitRefs(yourRequests)}): check with the owner, then clear and reissue if needed`);
+  }
   if (damaged) parts.push(`${plural(damaged, 'thread')} damaged: iac verify`);
-  return `iac[${me}${instance && instance !== `${me}@${project}` ? '#' + instance : ''}${project ? ' @ ' + project : ''}]: ${parts.join(' · ')} · iac show <id> --compact`;
+  // one line whatever a thread file holds: ids, names and projects come from disk
+  return oneLine(`iac[${me}${instance && instance !== `${me}@${project}` ? '#' + instance : ''}${project ? ' @ ' + project : ''}]: ${parts.join(' · ')} · iac show <id> --compact`);
 }
 
 // A registered human's posts are the human's (viewer or human shell), never a self-declared agent:
@@ -73,11 +103,47 @@ function briefLine(agora, me, { project, instance } = {}) {
 const selfDeclared = (p, humans) => p.idSource === 'self' && !humans?.has(p.author);
 
 /** Compact thread: header + one line per post. */
-export function compact(s, chars = 160, { humans } = {}) {
-  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${s.title} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
+export function compact(s, chars = 160, { humans, titleMax } = {}) {
+  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${oneLineTitle(s.title, titleMax)} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
     (s.lockReason ? ` · LOCKED: ${s.lockReason}` : '') + (s.idle ? ` · idle since ${s.idleSince}; any post revives it` : '') + (s.cooldown?.active ? ` · FROZEN: ${s.cooldown.authors.join('&')}` : '') + (s.issueUrl ? ` · ${s.issueUrl}` : '') +
     (isDamaged(s) ? ` · DAMAGED${s.damagedLines?.some((d) => d.line) ? `: unreadable line ${s.damagedLines.filter((d) => d.line).map((d) => d.line).join(',')}` : ''}` : '');
   const posts = s.posts.map((p) => `${p.id} ${p.author}${p.instance && p.instance !== `${p.author}@${s.project}` ? `[${p.instance}]` : ''} ${p.kind}${p.re ? ` re ${p.re}` : ''}${p.waitingOn?.length ? ` ⏳${p.waitingOn.join(',')}` : ''}${selfDeclared(p, humans) ? ' self-id' : (humans?.has(p.author) ? ' human' : '')}${p.verified === false ? ' UNVERIFIED' : ''} (${p.body.length}c): ${one(p.body, chars)}`);
   const clears = (s.waitClears || []).map((c) => `${c.id} ${c.author} cleared wait ${c.post}/${c.on}: ${one(c.reason, chars)}`);
-  return [head, ...posts, ...clears].join('\n');
+  // each entry is exactly one line: a forged title or name cannot add or fake lines
+  return [head, ...posts, ...clears].map((l) => oneLine(l)).join('\n');
+}
+
+// Recap prints other people's text: text.js oneLine turns controls, separators, bidi and
+// invisible characters into spaces, so one thread is exactly one line.
+/** One recap line: UNVERIFIED first, then id, title (capped at `titleMax`, see titleCap), closer and when, the first 120 chars of the resolution. */
+export const recapLine = (r, titleMax = TITLE_RENDER_MAX) =>
+  `${r.unverified ? 'UNVERIFIED ' : ''}${r.id}  ${one(r.title, titleMax)}  · closed by ${one(r.closedBy || '?', 40)} ${one(r.closedAt, 40)}${r.archived ? ' [archived]' : ''}: ${one(r.resolution, 120)}`;
+/** Where recap looked: a project plus the global threads, or everything. */
+export const recapScope = (project) => (project ? `${project} (+global)` : 'all projects');
+/** The recap as text; `since` is the window as the caller spelled it. */
+export const recapText = (rs, since, project, titleMax) => rs.length ? rs.map((r) => recapLine(r, titleMax)).join('\n') : `no threads closed in ${recapScope(project)} in the last ${since}`;
+
+/**
+ * One line for a reissue result (CLI and MCP), led by its outcome code: what was found and what,
+ * if anything, was written. `old-answered` and `old-cleared-elsewhere` mean someone else resolved
+ * the old wait and this reissue did not complete; `renewed` is partial (the CLI exits 2).
+ */
+export function reissueSummary(r) {
+  const w = `${r.post}/${r.on}`;
+  const rs = r.replacementState;
+  const replText = !rs ? '' : rs.state === 'answered' ? `replacement ${r.replacement} was answered by ${rs.answerPost}`
+    : rs.state === 'cleared' ? `replacement ${r.replacement} was cleared by ${rs.by}`
+    : `replacement ${r.replacement} is still outstanding (${rs.state === 'claimed' ? `claimed by ${rs.claimedBy}` : 'unclaimed'}); iac unwait ${r.thread} --post ${r.replacement} --on ${r.on} if it is no longer needed`;
+  const line = (() => {
+    switch (r.outcome) {
+      case 'reissued': return `reissued wait ${w} in ${r.thread} as ${r.replacement}`;
+      case 'cleared': return `replacement ${r.replacement} was already posted; cleared the old wait ${w}${r.answeredBy ? ` (the replacement was answered by ${r.answeredBy.post})` : ''}`;
+      case 'already': return `wait ${w} was already reissued as ${r.replacement}`;
+      case 'renewed': return `partial, nothing written: ${r.renewed} renewed its claim on ${w} with ${r.renewedBy}, which by the timestamp rules also claims replacement ${r.replacement}${r.answeredBy ? ` (answered by ${r.answeredBy.post})` : ''}; the old wait stays with ${r.renewed}`;
+      case 'old-answered': return `reissue did not complete: the old wait ${w} was answered by ${r.oldAnsweredBy.post} (${r.oldAnsweredBy.instance}); nothing cleared; ${replText}`;
+      case 'old-cleared-elsewhere': return `reissue did not complete: the old wait ${w} was cleared by ${r.oldClearedElsewhere.author}${r.oldClearedElsewhere.instance ? ` [${r.oldClearedElsewhere.instance}]` : ''} (${r.oldClearedElsewhere.reason}), not by this reissue; replacement ${r.replacement} stays as it is; nothing written`;
+      default: return JSON.stringify(r);
+    }
+  })();
+  return oneLine(`${r.outcome}: ${line}`);
 }

@@ -31,9 +31,9 @@ warn  hooks-claude   both may run (duplicate briefs) — plugin hook: cached at 
 
 It checks the store (which one, and why; initialised; signatures and chains,
 within a time budget on a large store — `iac verify` checks every thread), the
-Claude Code and Codex plugin versions against the CLI, the current harness
+Claude Code, Codex, and Antigravity plugin versions against the CLI, the current harness
 record (transcript or rollout found, model parsed and from which record, a
-pending `/model` switch, root-only Codex ids, a relative `CODEX_HOME`), the
+pending model switch, root-only Codex ids, a relative `CODEX_HOME` or `ANTIGRAVITY_APP_DATA_DIR`), the
 model → family → registered agent mapping and its harness pin, `IAC_*`/`AGORA_*`
 disagreements and stale launcher bindings, and hook wiring: what is configured
 (the cached plugin and its install scope, `enabledPlugins` per settings layer —
@@ -51,8 +51,20 @@ directories from a crashed init, which hold private keys, and a `config.json`
 human that is not the registered one). Under WSL it also reports on a native
 Windows Codex home (`C:\Users\<you>\.codex`): plugin version, the old `agora`
 plugin, hooks, and an `IAC_HOME`/`AGORA_HOME` in its MCP table that names
-another store. Through the Codex MCP it says that transport is read-only and
+another store. With `HOME` overridden (set to something other than your
+account's home, as in a sandboxed or temp-`HOME` run), doctor skips that
+Windows-side scan, and the Windows-side store check, and prints one `wsl-users`
+line instead (status `skip` in `--json`), so a sandbox does not read your real
+`/mnt/c/Users/<you>`. The same applies when `IAC_HOME` (or `AGORA_HOME`) names a
+store outside your own directories (your account home, or your
+`/mnt/c/Users/<you>`), as a test or sandbox store does. A `HOME` that is a
+symlink to your account's home counts as your home. If `HOME` is set but your
+account has no readable passwd entry, it counts as overridden.
+To scan anyway, set `IAC_DOCTOR_WSL_USERS` to the Windows users directory
+(`IAC_DOCTOR_WSL_USERS=/mnt/c/Users iac doctor`); set it empty to turn the scan
+off even under your real `HOME`. Through the Codex or Antigravity MCP it says that transport is read-only and
 that its harness lines describe the server's environment, not the caller.
+When `PLUGIN_DATA` is set by Antigravity for an installed plugin, `iac agy-hook` writes a latest-only content-free receipt at `$PLUGIN_DATA/iac-hook-receipt/iac-agy-hook-receipt.json` (status `no-payload`, `ignored-event`, `unattested-session`, `identity-rejected`, `brief-empty`, `brief-emitted`, or `failure`, plus optional fixed `reason` on `unattested-session`).
 It exits 1 only when the store cannot be read (`config.json` or `agents.json`
 missing, unparseable or not an object, or `threads/` unreadable) and 0
 otherwise, whatever the warnings and failures;
