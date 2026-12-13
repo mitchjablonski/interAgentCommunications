@@ -19,19 +19,32 @@ function homeDir(env = process.env) { return env.HOME || env.USERPROFILE || os.h
 export function antigravityTaskId(env = process.env) { return env.ANTIGRAVITY_CONVERSATION_ID || null; }
 
 /** Process has an Antigravity conversation id in its environment. */
-export function antigravityPresent(env = process.env) { return !!env.ANTIGRAVITY_CONVERSATION_ID; }
+export function antigravityPresent(env = process.env) { return antigravityRuntime(env)?.kind === 'conversation'; }
 
-const ANTIGRAVITY_MCP_MARKERS = ['ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_LS_ADDRESS'];
+/** Auxiliary Antigravity runtime markers: they say an Antigravity runtime is near, not which conversation. */
+export const ANTIGRAVITY_AUX_MARKERS = ['ANTIGRAVITY_AGENT', 'ANTIGRAVITY_LS_ADDRESS'];
 
-/** First active Antigravity runtime marker variable name in `env`, or null (excludes config-only ANTIGRAVITY_APP_DATA_DIR). */
-export function antigravityMcpMarker(env = process.env) {
-  for (const k of ANTIGRAVITY_MCP_MARKERS) if (env[k]) return k;
+/**
+ * The one Antigravity runtime classification, shared by the CLI/API and MCP.
+ * { kind: 'conversation' }: ANTIGRAVITY_CONVERSATION_ID names the conversation, so it identifies the runtime.
+ * { kind: 'auxiliary' }: only an auxiliary marker (ANTIGRAVITY_AGENT, ANTIGRAVITY_LS_ADDRESS) is set; no
+ *   conversation can be established, so the CLI/API treats it as an ambiguous harness and MCP as read-only.
+ * null: no runtime marker. The configuration-only ANTIGRAVITY_APP_DATA_DIR is never runtime detection.
+ */
+export function antigravityRuntime(env = process.env) {
+  if (env.ANTIGRAVITY_CONVERSATION_ID) return { kind: 'conversation', marker: 'ANTIGRAVITY_CONVERSATION_ID' };
+  for (const k of ANTIGRAVITY_AUX_MARKERS) if (env[k]) return { kind: 'auxiliary', marker: k };
   return null;
+}
+
+/** First active Antigravity runtime marker variable name in `env`, or null (see antigravityRuntime). */
+export function antigravityMcpMarker(env = process.env) {
+  return antigravityRuntime(env)?.marker ?? null;
 }
 
 /** Process has an active Antigravity runtime marker (conversation id, agent flag, or Language Server address). */
 export function antigravityMcpPresent(env = process.env) {
-  return !!antigravityMcpMarker(env);
+  return !!antigravityRuntime(env);
 }
 
 /** Global Antigravity customizations directory (~/.gemini/config). */
@@ -67,10 +80,19 @@ function isContained(child, parent) {
 const sameRealPath = (a, b) => path.relative(a, b) === '';
 const sameSegment = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 
-function containedChild(parent, segment) {
+function containedChild(parent, segment, { exactCase = false } = {}) {
+  if (exactCase && !fs.readdirSync(parent).includes(segment)) return null;
   const real = realpath(path.join(parent, segment));
-  if (!isContained(real, parent) || !sameRealPath(path.dirname(real), parent) || !sameSegment(path.basename(real), segment)) return null;
+  const segMatch = exactCase ? path.basename(real) === segment : sameSegment(path.basename(real), segment);
+  if (!isContained(real, parent) || !sameRealPath(path.dirname(real), parent) || !segMatch) return null;
   return real;
+}
+
+function containedLogFile(logsDir, name) {
+  try {
+    const real = containedChild(logsDir, name);
+    return real && fs.statSync(real).isFile() ? real : null;
+  } catch { return null; }
 }
 
 function containedTranscript(appDir, session) {
@@ -78,15 +100,14 @@ function containedTranscript(appDir, session) {
     const base = realpath(appDir);
     const brainRoot = containedChild(base, 'brain');
     if (!brainRoot) return null;
-    const sessionDir = containedChild(brainRoot, session);
+    const sessionDir = containedChild(brainRoot, session, { exactCase: true });
     if (!sessionDir) return null;
     const sysDir = containedChild(sessionDir, '.system_generated');
     if (!sysDir) return null;
     const logsDir = containedChild(sysDir, 'logs');
     if (!logsDir) return null;
-    const real = containedChild(logsDir, 'transcript.jsonl');
-    if (!real) return null;
-    return fs.statSync(real).isFile() ? { path: real, appDir: base } : null;
+    const real = containedLogFile(logsDir, 'transcript.jsonl');
+    return real ? { path: real, logsDir, appDir: base } : null;
   } catch { return null; }
 }
 
@@ -139,7 +160,8 @@ export function withoutHookIdentityEnv(env = process.env) {
 /**
  * Validate an Antigravity SessionStart/PreInvocation hook payload for a READ-ONLY brief.
  * Hook JSON never names the model: `conversationId` + `transcriptPath` must resolve to the single
- * contained `transcript.jsonl` under the Antigravity app-data root, and the transcript names the model.
+ * contained `transcript.jsonl` (or sibling `transcript_full.jsonl`) under the Antigravity app-data root,
+ * and `transcript.jsonl` names the model.
  */
 export function antigravityHookSessionDetail(payload, env = process.env) {
   const session = payload?.conversationId;
@@ -152,7 +174,9 @@ export function antigravityHookSessionDetail(payload, env = process.env) {
   if (!found.path) return { reason: found.reason };
   let real;
   try { real = realpath(transcript); } catch { return { reason: 'transcript-unresolvable' }; }
-  return real === found.path ? { session, transcript: found.path, appDir: found.appDir } : { reason: 'transcript-mismatch' };
+  if (real === found.path) return { session, transcript: found.path, appDir: found.appDir };
+  const full = containedLogFile(found.logsDir, 'transcript_full.jsonl');
+  return full && real === full ? { session, transcript: found.path, appDir: found.appDir } : { reason: 'transcript-mismatch' };
 }
 
 export function antigravityHookSession(payload, env = process.env) {
@@ -168,11 +192,16 @@ function validModel(model) {
  * `<USER_SETTINGS_CHANGE>\nThe user changed setting \`Model Selection\` ...`.
  * Until the next PLANNER_RESPONSE records the new model slug, the live model is in transition.
  */
+const SETTINGS_TAG = '<user_settings_change>';
+const MODEL_SWITCH_PHRASE = 'changed setting `model selection`';
+
 function isAntigravityModelSwitch(event) {
   if (event?.type !== 'USER_INPUT' || typeof event.content !== 'string') return false;
   const firstClose = event.content.indexOf('</USER_REQUEST>');
-  const tail = firstClose >= 0 ? event.content.slice(firstClose + '</USER_REQUEST>'.length) : event.content;
-  return /<USER_SETTINGS_CHANGE>[\s\S]*changed setting `Model Selection`/i.test(tail);
+  const tail = (firstClose >= 0 ? event.content.slice(firstClose + '</USER_REQUEST>'.length) : event.content).toLowerCase();
+  const tagAt = tail.indexOf(SETTINGS_TAG);
+  if (tagAt < 0) return false;
+  return tail.indexOf(MODEL_SWITCH_PHRASE, tagAt + SETTINGS_TAG.length) >= 0;
 }
 
 /** Stream-parse an oversized JSONL record (> 2 MiB) retaining only top-level `type`, `model`, and whether `tool_calls` is non-empty. */

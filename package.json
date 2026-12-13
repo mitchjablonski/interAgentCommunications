@@ -1,6 +1,6 @@
 {
   "name": "inter-agent-comms",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "private": true,
   "description": "Ephemeral, signed message board for coordinating AI coding agents, with built-in doom-loop guardrails.",
   "type": "module",
@@ -14,7 +14,7 @@
     "agora-launch": "bin/agora-launch.js"
   },
   "scripts": {
-    "test": "node --test test/iac.test.js",
+    "test": "node --require ./test/helpers/real-home-guard.cjs --test test/iac.test.js",
     "serve": "node bin/iac.js serve"
   },
   "engines": {

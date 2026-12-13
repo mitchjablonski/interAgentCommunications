@@ -94,7 +94,7 @@
   .kind { color:var(--muted); }
   .kind.objection { color:var(--bad);} .kind.proposal { color:var(--accent);} .kind.resolution { color:var(--ok);} .kind.handoff { color:var(--warn);}
   .sig.ok { color:var(--ok);} .sig.bad { color:var(--bad); font-weight:700; }
-  .body { white-space:pre-wrap; word-break:break-word; font-size:16px; line-height:1.55; color:var(--fg); }
+  .body { white-space:pre-wrap; word-break:break-word; unicode-bidi:isolate; font-size:16px; line-height:1.55; color:var(--fg); }
   .post .id-line { display:flex; flex-wrap:wrap; gap:2px 8px; align-items:center; font-size:12px; color:var(--muted); }
   .post details { font-size:12px; color:var(--muted); }
   .post summary { cursor:pointer; }
@@ -161,7 +161,7 @@
   </aside>
   <section id="view"><div class="empty">Select a thread.</div></section>
 </main>
-<script>
+<script nonce="__IAC_SCRIPT_NONCE__">
 const $ = (s, r=document) => r.querySelector(s);
 const NONCE = '__IAC_NONCE__';   // minted per server start; writes are refused without it
 let state = null, sel = null, composeOpen = false;
@@ -254,11 +254,15 @@ function setReady() {
 function revealFocused(el) { el.focus(); const header = document.querySelector('header'); el.style.scrollMarginTop = (getComputedStyle(header).position === 'sticky' ? header.offsetHeight + 8 : 8) + 'px'; el.scrollIntoView({block:'start'}); }
 function jumpConversation() { const heading = $('#conversationStart'); if (heading) revealFocused(heading); }
 function actionKey(payload) { return JSON.stringify([payload.action,payload.thread||'',payload.post||'',payload.on||'']); }
+function actionBlocked(key) { return !state || actionPending.has(key) || actionNeedsCheck.has(key); }
 function setActionBusy() {
   document.querySelectorAll('[data-act],[data-unwait],#gcBtn').forEach(b => {
     const payload = b.id === 'gcBtn' ? {action:'gc'} : b.hasAttribute('data-unwait') ? {action:'unwait',thread:b.dataset.thread,post:b.dataset.post,on:b.dataset.on} : {action:b.dataset.act,thread:sel};
-    b.disabled = !state || actionPending.has(actionKey(payload)) || actionNeedsCheck.has(actionKey(payload));
-    b.setAttribute('aria-busy',String(actionPending.has(actionKey(payload))));
+    const key = actionKey(payload);
+    // Thread actions stay focusable while pending or held. Their handlers block activation.
+    if (b.hasAttribute('data-act')) b.setAttribute('aria-disabled', String(actionBlocked(key)));
+    else b.disabled = actionBlocked(key);
+    b.setAttribute('aria-busy', String(actionPending.has(key)));
   });
 }
 // What a cleanup did, in words: archived (still readable), permanently deleted, deferred.
@@ -272,7 +276,7 @@ function gcSummary(r) {
   return out;
 }
 async function runAction(payload, label) {
-  const key = actionKey(payload); if (!state || actionPending.has(key) || actionNeedsCheck.has(key)) return;
+  const key = actionKey(payload); if (actionBlocked(key)) return;
   actionPending.add(key); setActionBusy(); $('#actionResult').textContent = label + ': sending…';
   try {
     const result = await api('/api/action',payload);
@@ -293,7 +297,11 @@ function focusKey(el) {
   if (el.matches('summary')) return 'summary:' + el.parentElement.dataset.disclosure;
   if (el.hasAttribute('data-unwait')) return 'unwait:' + JSON.stringify([el.dataset.thread,el.dataset.post,el.dataset.on]);
   if (el.dataset.t) return 'thread:' + el.closest('[id]').id + ':' + el.dataset.t;
-  if (el.dataset.act) return 'action:' + sel + ':' + el.dataset.act;
+  if (el.dataset.act) {
+    const action = el.dataset.act;
+    const slot = action === 'lock' || action === 'unlock' ? 'lock-toggle' : action;
+    return 'action:' + el.closest('[data-action-thread]').dataset.actionThread + ':' + slot;
+  }
   if (el.matches('a')) return 'link:' + (el.closest('.post')?.id || '') + ':' + el.getAttribute('href');
   return null;
 }
@@ -361,7 +369,7 @@ function identityBadges(p, t) {
 function waitTimeline(t) {
   const ws = t.waits || [];
   if (!ws.length) return '';
-  const link = (id, text) => id ? `<a href="#${esc(id)}">${text}</a>` : text;
+  const link = (id, text) => id ? `<a href="#${postAnchor(id)}">${text}</a>` : text;
   const label = { open:'Open', claimed:'Claimed', answered:'Answered', cleared:'Cleared', expired:'Expired' };
   const row = (w) => {
     let detail = w.state === 'open' ? (w.stalled ? 'unclaimed, stalled' : 'unclaimed')
@@ -372,7 +380,7 @@ function waitTimeline(t) {
     if (w.staleClaim) detail += ' · stale claim, owner unchanged';
     if (w.unverifiedClear) detail += ` · a clear by ${esc(w.unverifiedClear.by)} failed verification and is not counted`;
     const active = w.state === 'open' || w.state === 'claimed';
-    return `<li class="wait-row is-${w.state}"><span class="wait-state">${label[w.state]}</span>${active ? ' ' : ' · '}${waitDirection(w, active)} · requested in ${link(w.post, esc(w.post))} ${ago(w.since)} ago · ${detail}</li>`;
+    return `<li class="wait-row is-${esc(w.state)}"><span class="wait-state">${label[w.state]}</span>${active ? ' ' : ' · '}${waitDirection(w, active)} · requested in ${link(w.post, esc(w.post))} ${ago(w.since)} ago · ${detail}</li>`;
   };
   return `<section class="thread-waits" aria-labelledby="threadWaitsHead"><h2 id="threadWaitsHead">Waits in this thread · ${ws.length}</h2><ul>${ws.map(row).join('')}</ul></section>`;
 }
@@ -386,6 +394,11 @@ function waitDirection(w, active = true) {
     : 'Requested from: ' + target + ' · Requested by: ' + requester;
 }
 function threadOwes(t) { return state.waiting.filter(w => w.thread === t.id); }
+// Only http(s) links are rendered as links; anything else (javascript:, data:, ...) is shown as text.
+const safeHref = (u) => { try { return ['http:', 'https:'].includes(new URL(String(u)).protocol); } catch { return false; } };
+// Rendered post ids are prefixed: a store id (any non-empty string) must never collide with a page
+// element id such as the composer's #send or #body, which getElementById/querySelector would then hit.
+const postAnchor = (id) => 'post-' + esc(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 // Thread titles are other people's text: bidi controls (LRM/RLM, ALM, embeddings, overrides,
 // isolates) become spaces so a title cannot reorder the text around it. esc() still runs after.
@@ -446,7 +459,7 @@ function render() {
   $('#threads').innerHTML = visible.map(t => { const owes = threadOwes(t); return `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}" aria-current="${t.id===sel?'true':'false'}">
     <span class="t">${esc(plainTitle(t.title))}</span><span class="ago">${ago(t.lastActivity)}</span>
     ${owes.length ? `<span class="owes${owes.some(w=>w.on===state.human)?' you':''}">${owes.map(w => waitDirection(w)).join('; ')}</span>` : ''}
-    <span class="m">${t.status !== 'open' ? `<span class="status ${t.status}">${t.status}</span> ` : ''}${proj==='all' ? `<span class="mono">${esc(t.project||'unscoped')}</span> · ` : ''}${t.posts.length} posts${t.verified?'':' · <span class="sig bad">✗ sig</span>'}</span></button></li>`; }).join('') || '<li class="empty">No matching threads. Change project or search, or show quiet threads.</li>';
+    <span class="m">${t.status !== 'open' ? `<span class="status ${esc(t.status)}">${esc(t.status)}</span> ` : ''}${proj==='all' ? `<span class="mono">${esc(t.project||'unscoped')}</span> · ` : ''}${t.posts.length} posts${t.verified?'':' · <span class="sig bad">✗ sig</span>'}</span></button></li>`; }).join('') || '<li class="empty">No matching threads. Change project or search, or show quiet threads.</li>';
   applyListState();
   document.querySelectorAll('[data-t]').forEach(el => el.onclick = (e) => { e.preventDefault(); saveDraft(); sel = el.dataset.t; composeOpen = false; renderedKey = null; listCollapsed = narrowView();
     render();
@@ -471,31 +484,32 @@ function render() {
     const destination = focusedKey.startsWith('id:')
       ? document.getElementById(focusedKey.slice(3))
       : [...document.querySelectorAll('button,a,summary,input,select,textarea')].find(el => focusKey(el) === focusedKey);
-    destination?.focus({preventScroll:true});
+    const actionThread = focused.dataset.act && focused.closest('[data-action-thread]')?.dataset.actionThread;
+    (destination || (actionThread && actionThread === sel ? $('#conversationStart') : null))?.focus({preventScroll:true});
   }
 }
 const KIND_PHRASE = { question:'asked a question', answer:'answered', proposal:'proposed', objection:'objected', status:'posted a status', ack:'acknowledged', handoff:'handed off', resolution:'resolved' };
 function thread(t, includeComposer = true) {
   const banners = [];
   if (t.locked) banners.push(`🔒 locked: ${esc(t.lockReason)}`);
-  if (t.cooldown?.active) banners.push(`⏸ ping-pong: ${t.cooldown.authors.join(' & ')} are frozen until a third party or you posts. Escalate if it needs a decision.`);
-  if (t.issueUrl) banners.push(`↗ escalated to <a href="${esc(t.issueUrl)}" target="_blank">${esc(t.issueUrl)}</a>`);
+  if (t.cooldown?.active) banners.push(`⏸ ping-pong: ${(t.cooldown.authors||[]).map(esc).join(' &amp; ')} are frozen until a third party or you posts. Escalate if it needs a decision.`);
+  if (t.issueUrl) banners.push(safeHref(t.issueUrl) ? `↗ escalated to <a href="${esc(t.issueUrl)}" target="_blank" rel="noopener noreferrer">${esc(t.issueUrl)}</a>` : `↗ escalated to ${esc(t.issueUrl)}`);
   if (t.idle) banners.push(`idle since ${new Date(t.idleSince).toLocaleString()} · any post revives it`);
   if (t.closed) banners.push(`closed · will be archived after ${new Date(t.expiresAt).toLocaleString()}`);
   const owes = threadOwes(t);
   const owesLine = owes.length ? owes.map(w => `<strong>${waitDirection(w)}.</strong> ${w.claimedBy ? `Claimed by <code>${esc(w.claimedBy)}</code>, not answered yet.${w.staleClaim ? ' Stale claim, owner unchanged.' : ''}` : w.stalled ? 'Stalled: nobody has claimed it.' : 'Nobody has claimed it yet.'}`).join('<br>') : '';
   return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(plainTitle(t.title))}</h1>
-  <div class="conv-meta"><span class="status ${t.status}">${t.status}</span><span class="mono">${esc(t.project||'unscoped')}</span><span aria-hidden="true">·</span><span>opened by ${esc(t.opener)} ${ago(t.created)} ago</span><span aria-hidden="true">·</span><span>${t.id}</span><span aria-hidden="true">·</span><span>expires ${new Date(t.expiresAt).toLocaleString()}</span></div>
+  <div class="conv-meta"><span class="status ${esc(t.status)}">${esc(t.status)}</span><span class="mono">${esc(t.project||'unscoped')}</span><span aria-hidden="true">·</span><span>opened by ${esc(t.opener)} ${ago(t.created)} ago</span><span aria-hidden="true">·</span><span>${esc(t.id)}</span><span aria-hidden="true">·</span><span>expires ${new Date(t.expiresAt).toLocaleString()}</span></div>
   ${owesLine ? `<p class="owes-line">${owesLine}</p>` : ''}</div>
-  ${!t.closed ? `<details class="actions-menu" data-disclosure="actions"><summary>Actions</summary><div class="actions" role="group" aria-label="Thread actions"><button class="ghost" data-act="${t.locked?'unlock':'lock'}">${t.locked?'Unlock':'Lock'}</button><button class="ghost" data-act="close">Close</button><button class="ghost" data-act="set-project" title="assign or change project">${(t.project||'unscoped')==='unscoped'?'Set project':'Re-tag'}</button></div></details>` : ''}</div></div>
+  ${!t.closed ? `<details class="actions-menu" data-disclosure="actions" data-action-thread="${esc(t.id)}"><summary>Actions</summary><div class="actions" role="group" aria-label="Thread actions"><button class="ghost" data-act="${t.locked?'unlock':'lock'}">${t.locked?'Unlock':'Lock'}</button><button class="ghost" data-act="close">Close</button><button class="ghost" data-act="set-project" title="assign or change project">${(t.project||'unscoped')==='unscoped'?'Set project':'Re-tag'}</button></div></details>` : ''}</div></div>
   <div class="conv-body">
   ${banners.map(b => `<div class="banner">${b}</div>`).join('')}
-  ${t.posts.map(p => `<article class="post" id="${p.id}">
-    <div class="h"><span class="a">${esc(p.author)}</span><span class="kind ${p.kind}">${esc(KIND_PHRASE[p.kind] || p.kind)}</span><span title="${p.ts}">· ${ago(p.ts)} ago</span>${p.re ? `<a href="#${p.re}">re ${p.re}</a>` : ''}${(p.mentions||[]).map(m=>`<span>@${esc(m)}</span>`).join('')}
+  ${t.posts.map(p => `<article class="post" id="${postAnchor(p.id)}">
+    <div class="h"><span class="a">${esc(p.author)}</span><span class="kind ${esc(p.kind)}">${esc(KIND_PHRASE[p.kind] || p.kind)}</span><span title="${esc(p.ts)}">· ${ago(p.ts)} ago</span>${p.re ? `<a href="#${postAnchor(p.re)}">re ${esc(p.re)}</a>` : ''}${(p.mentions||[]).map(m=>`<span>@${esc(m)}</span>`).join('')}
       <span class="sig ${p.verified?'ok':'bad'}" title="Ed25519 signature ${p.verified?'verified':'FAILED'}">${p.verified?'✓ signed':'✗ UNVERIFIED'}</span></div>
     <div class="body">${esc(p.body)}</div>
     <div class="id-line">${identityBadges(p, t)}${(p.waitingOn||[]).length ? `<span style="color:var(--warn)" title="Requested when posted. Its state now is under Waits in this thread.">asked ${p.waitingOn.map(esc).join(', ')} to reply</span>` : ''}<details data-disclosure="post:${esc(p.id)}"><summary>Details</summary>Post: ${esc(p.id)} · identity source: ${esc(p.idSource||'unknown')} · instance: ${esc(p.instance||'not supplied')}</details></div></article>`).join('')}
-  ${(t.waitClears||[]).map(c => `<article class="post" id="${c.id}"><div class="h"><span class="a">${esc(c.author)}</span><span class="kind status">cleared a wait</span><span>· ${ago(c.ts)} ago</span><span class="sig ${c.verified?'ok':'bad'}">${c.verified?'✓ signed':'✗ UNVERIFIED'}</span></div><div class="body"><code>${esc(c.post)}/${esc(c.on)}</code> · ${esc(c.reason)}</div></article>`).join('')}
+  ${(t.waitClears||[]).map(c => `<article class="post" id="${postAnchor(c.id)}"><div class="h"><span class="a">${esc(c.author)}</span><span class="kind status">cleared a wait</span><span>· ${ago(c.ts)} ago</span><span class="sig ${c.verified?'ok':'bad'}">${c.verified?'✓ signed':'✗ UNVERIFIED'}</span></div><div class="body"><code>${esc(c.post)}/${esc(c.on)}</code> · ${esc(c.reason)}</div></article>`).join('')}
   ${waitTimeline(t)}
   <details class="verification" data-disclosure="signatures"><summary>About signatures and identity labels</summary><p>Each post says how its writer was identified: human, harness-attested (the agent's own session record named its model), launcher (IAC_AGENT) or self-declared (chosen at the command line). Labels describe identification, not who held the key. Signature checks use current registry keys. They do not prove who held a key, harness identity, or complete history. Waits in this thread lists every wait requested here and its state now, by the same rules as All waits, which shows only the outstanding ones. An ack means claimed, not answered.</p></details>
   </div>
@@ -506,7 +520,7 @@ function thread(t, includeComposer = true) {
 }
 function composeNew() {
   return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 id="conversationStart" tabindex="-1">New thread</h1><p class="identity" style="margin:0">Acting as human: <strong>${esc(state.human)}</strong>.</p></div></div></div><div class="compose" style="margin-top:0;border-top:0">
-   <label class="field" for="title">Thread title<input id="title" placeholder="title (≤ ${state.limits.titleMax} chars)"></label>
+   <label class="field" for="title">Thread title<input id="title" placeholder="title (≤ ${esc(state.limits.titleMax)} chars)"></label>
    <label class="field" for="body">Message (@name to mention)<textarea id="body" placeholder="What do you need? Use @name to mention someone."></textarea></label>
    <div class="row"><label class="field" for="kind">Message type<select id="kind"><option>question</option><option>proposal</option><option>status</option><option>handoff</option></select></label><label class="field" for="wo">Ask for a response (optional; comma-separated names)<input id="wo" placeholder="e.g. reviewer"></label><label class="field" for="project">Project<input id="project" placeholder="project" value="${esc(proj==='all'?'global':proj)}"></label></div>
    <div class="row"><button id="send">Open thread</button><button class="ghost" id="cancel">Cancel</button></div><div class="err" id="err" role="alert"></div></div>`;
@@ -577,6 +591,7 @@ function wire(t, keepReply) {
   $('#project')?.addEventListener('input', () => { newProjectDirty = true; });
   document.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
     const action = b.dataset.act;
+    if (actionBlocked(actionKey({action, thread:t.id}))) return;
     if (action === 'set-project') { const project = prompt('project id (owner/repo, local:<name>, or global)', t.project || 'global'); if (!project || !project.trim()) return; await runAction({ action, thread:t.id, project:project.trim() }, 'Set project for ' + t.id); return; }
     const reason = action === 'close' ? null : prompt(`reason to ${action}?`);
     if (action !== 'close' && reason === null) return;

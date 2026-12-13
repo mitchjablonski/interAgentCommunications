@@ -4,16 +4,55 @@ import path from 'node:path';
 import { Rejected } from './rules.js';
 import { envVar } from './env.js';
 
+export const UNSCOPED = 'unscoped';
+export const GLOBAL = 'global';
+export const PROJECT_RE = /^[A-Za-z0-9][\w.\-\/:]{0,119}$/;
+export const LOCAL_NAME_MAX = 40;
+const DEFAULT_PORTS = { http: '80', https: '443', ssh: '22' };
+
+function validRemoteSlug(slug) {
+  if (!PROJECT_RE.test(slug)) return false;
+  if (slug.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return false;
+  const lower = slug.toLowerCase();
+  if (lower === GLOBAL || lower === UNSCOPED || lower.startsWith('local:')) return false;
+  return true;
+}
+
+/** Deterministic, PROJECT_RE-safe fallback project id for a directory path. */
+export function localProject(dir) {
+  const base = path.basename(dir || '');
+  const clean = base.replace(/[^A-Za-z0-9_.-]+/g, '-').slice(0, LOCAL_NAME_MAX);
+  return `local:${clean || 'root'}`;
+}
+
 /** Normalise a git remote URL to owner/repo (host dropped for github.com, kept otherwise). */
 export function slugFromRemote(url) {
   if (!url) return null;
+  const remote = url.trim();
+  if (!remote) return null;
   // GitHub's SSH-over-HTTPS endpoint names the same repositories as github.com.
   // Keep other hosts and ports distinct, including numeric scp-style paths.
-  const remote = url.trim().replace(/^ssh:\/\/git@ssh\.github\.com:443\//, 'ssh://git@github.com/');
-  let m = remote.match(/^(?:git@|ssh:\/\/git@|https?:\/\/(?:[^@\/]+@)?)([^:\/]+)[:\/](.+?)(?:\.git)?\/?$/);
-  if (!m) return null;
-  const [, host, p] = m;
-  return host === 'github.com' ? p : `${host}/${p}`;
+  let host, port = '', p;
+  const urlMatch = remote.match(/^(ssh|https?):\/\/(?:([^@\/\s]+)@)?([^:@\/\s]+)(?::(\d+))?\/(.+?)(?:\.git)?\/?$/i);
+  if (urlMatch) {
+    const scheme = urlMatch[1].toLowerCase();
+    host = urlMatch[3].toLowerCase();
+    port = urlMatch[4] || '';
+    p = urlMatch[5];
+    if (scheme === 'ssh' && host === 'ssh.github.com' && port === '443') {
+      host = 'github.com';
+      port = '';
+    } else if (port && DEFAULT_PORTS[scheme] === port) {
+      port = '';
+    }
+  } else {
+    const scpMatch = remote.match(/^git@([^:@\/\s]+):(.+?)(?:\.git)?\/?$/i);
+    if (!scpMatch) return null;
+    host = scpMatch[1].toLowerCase();
+    p = scpMatch[2];
+  }
+  const slug = host === 'github.com' && !port ? p : (port ? `${host}/${port}/${p}` : `${host}/${p}`);
+  return validRemoteSlug(slug) ? slug : null;
 }
 
 /** Read paths (brief, inbox, hooks) must stay fast; a write can afford to wait for a slow checkout. */
@@ -56,7 +95,7 @@ export function probe(cwd, timeout, { now = Date.now, spawn = spawnSync } = {}) 
     if (r.signal) return `git was killed (${r.signal})`;
     return null;
   };
-  const fallback = { project: `local:${path.basename(cwd)}`, weak: true };
+  const fallback = { project: localProject(cwd), weak: true };
   const remote = run(['config', '--get', 'remote.origin.url']);
   let why = failed(remote);
   if (why) return { unknown: why };
@@ -68,7 +107,7 @@ export function probe(cwd, timeout, { now = Date.now, spawn = spawnSync } = {}) 
   why = failed(top);
   if (why) return { unknown: why };
   const dir = top.status === 0 ? top.stdout.toString().trim() : '';
-  return dir ? { project: `local:${path.basename(dir)}` } : fallback;
+  return dir ? { project: localProject(dir) } : fallback;
 }
 
 /**
@@ -96,8 +135,5 @@ export function detectProject({ explicit, cwd = process.cwd(), env = process.env
     return r.project;
   }
   if (r.unknown && cache.has(key)) return cache.get(key);
-  return r.project || `local:${path.basename(key)}`;
+  return r.project || localProject(key);
 }
-
-export const UNSCOPED = 'unscoped';
-export const GLOBAL = 'global';

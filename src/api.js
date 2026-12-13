@@ -3,18 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { Store, KINDS, DEFAULT_CONFIG, NAME_RE, nameProblem, eventShapeProblem, LOCK_TIMEOUT_MS } from './store.js';
+import { Store, KINDS, DEFAULT_CONFIG, NAME_RE, INSTANCE_RE, nameProblem, eventShapeProblem, LOCK_TIMEOUT_MS } from './store.js';
 import { generateKeypair, signEvent, verifyEvent, eventHash, newId } from './crypto.js';
-import { deriveState, applyIdle, checkPost, checkRevive, checkOpen, checkReason, parseMentions, resolveMention, currentHuman, Rejected } from './rules.js';
-import { detectProject } from './project.js';
+import { deriveState, applyIdle, checkPost, checkRevive, checkAuthor, checkReadable, checkOpen, checkReason, parseMentions, resolveMention, currentHuman, Rejected } from './rules.js';
+import { detectProject, PROJECT_RE } from './project.js';
 import { oneLine, oneLineTitle, titleCap, bodyBlock, wrapRows, BODY_GUTTER, IAC_CONTINUATION } from './text.js';
 import { envVar, envSource } from './env.js';
-import { codexRolloutIdentity, codexTaskId, codexPresent, CODEX_ROOT_ONLY_REASON, MAX_SCAN as CODEX_SCAN_CAP } from './codex-hook.js';
-import { antigravityIdentity, antigravityTaskId, antigravityPresent, MAX_SCAN as ANTIGRAVITY_SCAN_CAP } from './antigravity.js';
+import { codexRolloutIdentity, codexTaskId, codexPresent, CODEX_ROOT_ONLY_REASON, MAX_SCAN as CODEX_SCAN_CAP, MAX_SCAN_RECORDS as CODEX_SCAN_RECORDS, SCAN_DEADLINE_MS as CODEX_SCAN_DEADLINE_MS } from './codex-hook.js';
+import { antigravityIdentity, antigravityTaskId, antigravityPresent, antigravityRuntime, MAX_SCAN as ANTIGRAVITY_SCAN_CAP } from './antigravity.js';
 
-const PROJECT_RE = /^[A-Za-z0-9][\w.\-\/:]{0,119}$/;
-const INSTANCE_RE = /^[A-Za-z0-9][\w.\-\/:@#]{0,79}$/;
 export { NAME_RE, nameProblem };
+
+const regEntry = (reg, key) => (typeof key === 'string' && reg && Object.hasOwn(reg, key) ? reg[key] : null);
 
 /**
  * Instance label: which running task of a model family authored an event.
@@ -27,6 +27,7 @@ export function harnessTaskId(env = process.env) {
   const claude = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID;
   const codex = codexTaskId(env); // CODEX_THREAD_ID only: a root-only CODEX_SESSION_ID names no task
   const agy = antigravityTaskId(env);
+  // an auxiliary Antigravity marker names no task and does not compete with a Claude or Codex id
   if ([!!claude, codexPresent(env), antigravityPresent(env)].filter(Boolean).length > 1) return null;
   if (claude) { const sub = claudeAgentId(env); return sub ? `${claude}/${sub}` : claude; }
   return codex || agy || null;
@@ -128,7 +129,8 @@ function scanModelEvidence(text, agentId) {
       : e.type === 'attachment' && e.attachment?.type === 'model' ? e.attachment.identity?.modelId
         : null;
     // `via` says which record named it, so `iac doctor` can report what the harness wrote
-    if (typeof m === 'string' && m) return { model: m, via: e.type === 'assistant' ? 'assistant' : 'attachment' };
+    // a `<...>` id (Claude Code's `<synthetic>` API-error entry) names no model: keep looking
+    if (typeof m === 'string' && m && !m.startsWith('<')) return { model: m, via: e.type === 'assistant' ? 'assistant' : 'attachment' };
     if (isModelSwitch(e)) return { model: null, switching: true };
   }
   return null;
@@ -197,10 +199,17 @@ function claudeProjectsFile(p, env) {
  * record to read, and the record itself, contained under the Claude config dir, names the
  * model. If both harnesses are present, ambiguity fails read-only.
  */
+/** The fix for an auxiliary-only Antigravity marker: read-only even under iac-launch (resolveIdentity, doctor). */
+export const AUXILIARY_TODO = 'run iac from an Antigravity conversation\'s run_command shell, which exports ANTIGRAVITY_CONVERSATION_ID; a person in this terminal can write from a plain shell without the Antigravity markers (unset ANTIGRAVITY_AGENT and ANTIGRAVITY_LS_ADDRESS, then --as or iac-launch). Until then this shell is read-only, even with iac-launch.';
+
 export function harnessIdentity(env = process.env, store) {
   const session = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID;
   const codex = codexPresent(env);
-  const agy = antigravityPresent(env);
+  // one Antigravity classification with MCP: a conversation id identifies the runtime. An
+  // auxiliary marker (ANTIGRAVITY_AGENT, ANTIGRAVITY_LS_ADDRESS) is ambiguous only when no Claude
+  // or Codex id names the harness; beside one, that harness's own record decides.
+  const agyRt = antigravityRuntime(env);
+  const agy = agyRt?.kind === 'conversation';
   if (session && codex && !agy) {
     return { harness: 'ambiguous', session: null, transcript: null, rollout: null, model: null,
       conflict: 'both Claude and Codex session ids are present; the immediate harness cannot be established safely' };
@@ -209,6 +218,10 @@ export function harnessIdentity(env = process.env, store) {
     const names = [session && 'Claude', codex && 'Codex', agy && 'Antigravity'].filter(Boolean).join(', ');
     return { harness: 'ambiguous', session: null, transcript: null, rollout: null, model: null,
       conflict: `multiple harness session ids are present (${names}); the immediate harness cannot be established safely` };
+  }
+  if (agyRt?.kind === 'auxiliary' && !session && !codex) {
+    return { harness: 'ambiguous', session: null, transcript: null, rollout: null, model: null, auxiliary: agyRt.marker,
+      conflict: `Antigravity runtime marker ${agyRt.marker} is present without ANTIGRAVITY_CONVERSATION_ID; the Antigravity conversation cannot be established safely` };
   }
   if (session) {
     const transcript = claudeTranscriptPath(session, env) || hookTranscript(env, session);
@@ -407,6 +420,12 @@ export function familyOverlaps(family, config = {}) {
  * IAC_AGENT or write the transcript. They make the *accidental* case visible, which is
  * the failure this project has actually suffered twice.
  */
+/** A families glob for an unmapped model: its prefix up to the last '-', else the exact id (never a bare '*'). */
+function modelGlob(model) {
+  const prefix = String(model).replace(/[^-]*$/, '');
+  return prefix ? `${prefix}*` : String(model);
+}
+
 const CODEX_ROOT_ONLY_TODO = 'run iac from a Codex task shell, which exports CODEX_THREAD_ID; do not copy or forward CODEX_SESSION_ID on its own.';
 
 export function resolveIdentity({ explicit, env = process.env, config = {}, registry = {}, store, harness } = {}) {
@@ -422,46 +441,69 @@ export function resolveIdentity({ explicit, env = process.env, config = {}, regi
   const family = incompatibleModel || !h || h.conflict ? null : familyForModel(model, config, { harness: h.harness });
   // a family the model's globs match, but that this harness may not attest
   const foreign = !incompatibleModel && !family && model && h && !h.conflict ? familyForModel(model, config) : null;
-  const attested = family && registry[family] ? family : null;
+  const attested = family && regEntry(registry, family) ? family : null;
   // the model is unknown because a /model switch has not been announced yet
   const switching = !!(h && !h.conflict && !model && h.switching);
   // the record is too long to find any model evidence within the scan cap
   const modelUnknown = !!(h && !h.conflict && !model && !switching && h.modelUnknown);
+  const incompatible = !!(incompatibleModel || foreign);
+  // the record names a model, but no family of this harness maps it: as unattestable as an
+  // incompatible model, so neither a launcher binding nor --as writes for it
+  const unmapped = !!(h && !h.conflict && model && !family && !incompatible);
+  // the model maps to a family that is not a registered agent: the mapping attests nobody
+  const unregistered = !!(h && !h.conflict && family && !regEntry(registry, family));
   const base = { harness: h?.harness || null, session: h?.session || null, model, family,
     familyHarness: family ? declaredHarness(family, config) : null,
     ...(switching ? { switching: true } : {}), ...(modelUnknown ? { modelUnknown: true } : {}),
+    ...(incompatible ? { incompatible: true } : {}), ...(unmapped ? { unmapped: true } : {}), ...(unregistered ? { unregistered: true } : {}),
     ...(h?.subagent ? { subagent: true, agentId: h.agentId } : {}),
     // root-only Codex refuses every write, even under a launcher binding: say so on every resolution
     ...(h?.rootOnly ? { rootOnly: true, readOnly: CODEX_ROOT_ONLY_REASON, readOnlyTodo: CODEX_ROOT_ONLY_TODO } : {}) };
   const scanCapMb = (h?.harness === 'antigravity' ? ANTIGRAVITY_SCAN_CAP : CODEX_SCAN_CAP) / 1024 / 1024;
-  const reason = !h ? 'no IAC_AGENT, and no harness session id in this environment'
+  // Codex scans also stop at a record and time budget
+  const scanWithin = h?.harness === 'antigravity' ? `its last ${scanCapMb}MB` : `its last ${scanCapMb}MB (or ${CODEX_SCAN_RECORDS} records, or ${CODEX_SCAN_DEADLINE_MS / 1000}s of scanning)`;
+  // An auxiliary-only Antigravity marker names no conversation and no record, and cannot tell an
+  // iac-launch binding from one inherited from the parent shell: read-only, binding or not.
+  const launcherBlocked = !!(h && !h.rootOnly && (h.auxiliary || h.unattestable || h.transcriptProblem || h.modelProblem || switching || modelUnknown || incompatible || unmapped || unregistered));
+  const baseReason = !h ? 'no IAC_AGENT, and no harness session id in this environment'
     : h.conflict || h.unattestable || h.subagentProblem
-      || (h.transcriptProblem === 'ambiguous' ? `multiple session records found across Antigravity surfaces for session ${h.session}`
+      || (h.transcriptProblem === 'ambiguous'
+        ? (h.harness === 'antigravity' ? `multiple session records found across Antigravity surfaces for session ${h.session}` : `multiple rollouts found under CODEX_HOME/sessions for session ${h.session}`)
+        : h.transcriptProblem === 'scan-budget' ? `no single rollout could be identified under CODEX_HOME/sessions within the directory scan budget for session ${h.session}`
         : !(h.transcript || h.rollout) ? `no session record found for ${h.harness} session ${h.session}`
         : switching ? `session ${h.session} is switching models${h.harness === 'claude-code' ? ' (/model)' : ''}; the new model is not announced yet`
         : modelUnknown ? `session record for ${h.session} names no model in its last ${TRANSCRIPT_SCAN_CAP / 1024 / 1024}MB, or could not be read`
         : !model && h.modelProblem === 'invalid-record' ? `the newest complete record in the session record for ${h.session} is unparseable or names an invalid model, so the current model cannot be established (fail closed)`
-        : !model && h.modelProblem === 'scan-cap' ? `session record for ${h.session} names no model in its last ${scanCapMb}MB`
+        : !model && h.modelProblem === 'scan-cap' ? `session record for ${h.session} names no model in ${scanWithin}`
         : !model && h.modelProblem === 'unreadable' ? `session record for ${h.session} could not be read`
         : !model ? `session record for ${h.session} names no model yet`
           : incompatibleModel ? `model '${model}' cannot be attested by ${h.harness}`
           : foreign ? `model '${model}' matches family '${foreign}', which ${h.harness} cannot attest (familyHarness: ${declaredHarness(foreign, config) || 'none'})`
           : !family ? `model '${model}' matches no family in config.json (families)`
             : `model '${model}' maps to family '${family}', which is not a registered agent`);
-  const todo = h?.conflict ? 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch.'
+  const boundSource = bound ? (envSource(env, 'AGENT') || 'IAC_AGENT') : null;
+  const reason = bound && launcherBlocked
+    ? `${baseReason} (${boundSource}=${oneLine(bound, 80)} ignored: ${h.auxiliary ? 'launcher binding cannot override an Antigravity runtime marker without a conversation id' : unregistered ? `launcher binding cannot override a session whose model's family '${family}' is not a registered agent` : 'launcher binding cannot override a session whose active model cannot be attested'})`
+    : baseReason;
+  const todo = h?.auxiliary ? AUXILIARY_TODO
+    : h?.conflict ? 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch.'
     : h?.rootOnly ? CODEX_ROOT_ONLY_TODO
     : h?.subagentProblem ? 'a Claude Code subagent writes only under the model its own record names; until iac can read it, stay read-only and hand the post to your lead.'
     : h?.unattestable ? (h.harness === 'antigravity' ? 'set ANTIGRAVITY_APP_DATA_DIR to an absolute path (or unset it for ~/.gemini/antigravity) and retry.' : 'set CODEX_HOME to an absolute path (or unset it for ~/.codex) and restart Codex.')
-    : h?.transcriptProblem === 'ambiguous' ? 'set ANTIGRAVITY_APP_DATA_DIR to the active Antigravity app-data directory so only one transcript matches.'
+    : h?.transcriptProblem === 'ambiguous'
+      ? (h.harness === 'antigravity' ? 'set ANTIGRAVITY_APP_DATA_DIR to the active Antigravity app-data directory so only one transcript matches.' : 'check CODEX_HOME/sessions for duplicate rollout files; leave session history intact and start a new Codex task if needed.')
+    : h?.transcriptProblem === 'scan-budget' ? 'CODEX_HOME/sessions exceeded the directory scan budget before locating a unique rollout; leave session history intact and check CODEX_HOME.'
     : !h ? 'pass --as <name>, or start through iac-launch <name>.'
     : switching ? 'the harness is switching models; retry after the next prompt.'
-    : modelUnknown ? 'retry after the next prompt (it re-announces the model), or bind this session explicitly with iac-launch <name>.'
+    : modelUnknown ? 'send a prompt (it re-announces the model) or check file permissions on the session record; until then, this session stays read-only.'
     : !model && h.modelProblem === 'invalid-record' ? `retry after the next prompt (${h.harness === 'antigravity' ? 'Antigravity writes a new PLANNER_RESPONSE' : 'Codex writes a new turn context'}); until a newer complete record names the model, this session stays read-only.`
+    : !model && h.modelProblem === 'scan-cap' ? `send a prompt so ${h.harness === 'antigravity' ? 'Antigravity writes a fresh PLANNER_RESPONSE' : 'Codex writes a fresh turn context'} within ${scanWithin.replace(/^its /, 'the ')}; until then, this session stays read-only.`
+    : !model && h.modelProblem === 'unreadable' ? 'check file permissions on the session record so iac can read the active model; until then, this session stays read-only.'
     : foreign && declaredHarness(foreign, config) === 'invalid'
       ? `fix config.json familyHarness.${foreign} (iac set-models ${foreign} --harness claude-code|codex|antigravity)`
     : incompatibleModel || foreign ? 'check the harness session record and model; cross-harness models cannot attest identity.'
-    : !family && model ? `iac set-models <agent> --models '${String(model).replace(/[^-]*$/, '')}*'`
-      : family ? `iac add-agent ${family}`
+    : !family && model ? `ask the operator to map this model to an agent: iac set-models <agent> --models '${modelGlob(model)}'`
+      : family ? `ask the operator to register this family as an agent: iac add-agent ${family} (or extend an existing agent's mapping with iac set-models <agent> --models '${modelGlob(model)}')`
         : 'bind this session explicitly with iac-launch <name>.';
 
   // A subagent is its own model's family or nobody: never its lead's binding, never --as.
@@ -469,7 +511,7 @@ export function resolveIdentity({ explicit, env = process.env, config = {}, regi
     if (want) throw new Rejected('identity-override', reason, `${todo} A Claude Code subagent may not choose an identity with --as.`);
     return { ...base, agent: null, source: null, reason, todo };
   }
-  if (bound) {
+  if (bound && !launcherBlocked) {
     if (want && want !== bound) {
       throw new Rejected('identity-override',
         `this session is bound to '${bound}' but --as says '${want}'`,
@@ -484,7 +526,7 @@ export function resolveIdentity({ explicit, env = process.env, config = {}, regi
   }
   if (attested) {
     if (want && want !== attested) {
-      const human = registry[want]?.role === 'human';
+      const human = regEntry(registry, want)?.role === 'human';
       throw new Rejected('identity-override',
         `this session is running ${model}, which iac reads as '${attested}', but --as says '${want}'`,
         human ? `write as ${attested}; an agent may not write as the human (${want}).`
@@ -494,11 +536,24 @@ export function resolveIdentity({ explicit, env = process.env, config = {}, regi
   }
   if (h?.conflict && want) {
     throw new Rejected('identity-override', h.conflict,
-      'do not choose an identity with --as; start the inner harness outside the parent, or bind it through iac-launch.');
+      h.auxiliary ? `do not choose an identity with --as; ${todo}`
+        : 'do not choose an identity with --as; start the inner harness outside the parent, or bind it through iac-launch.');
   }
   if ((switching || modelUnknown) && want) {
     throw new Rejected(switching ? 'model-switching' : 'model-unknown', reason,
       `${todo} Do not choose an identity with --as while the model is unknown.`);
+  }
+  if (incompatible && want) {
+    throw new Rejected('identity-override', reason,
+      `${todo} Do not choose an identity with --as when the session record names an incompatible model.`);
+  }
+  if (unmapped && want) {
+    throw new Rejected('identity-override', reason,
+      `${todo}. Do not choose an identity with --as when the session record names a model no family maps.`);
+  }
+  if (unregistered && want) {
+    throw new Rejected('identity-override', reason,
+      `${todo}. Do not choose an identity with --as when the session record names a family that is not a registered agent.`);
   }
   if (h?.harness === 'codex' && want) {
     throw new Rejected('identity-override', reason,
@@ -600,8 +655,8 @@ export function parseDuration(v) {
 }
 
 export class Agora {
-  constructor(home, { now, env = process.env, autoSweep = true } = {}) {
-    this.store = new Store(home);
+  constructor(home, { now, env = process.env, autoSweep = true, fsync } = {}) {
+    this.store = new Store(home, { fsync });   // fsync: tests only (see Store#writeJson)
     this._now = now || (() => Date.now());
     this.env = env;
     this._autoSweepOn = autoSweep;   // embedders and tests may turn off the bounded sweep after writes
@@ -910,7 +965,7 @@ export class Agora {
     return { cli, mcp, skill, root, store: this.store.home, storeSource: this.store.homeSource, winCli: toWin(cli), winMcp: toWin(mcp), winSkill: toWin(skill), winStore: toWin(this.store.home), winRoot: toWinDir(root, this.env) };
   }
   registry() { return this.store.registry(); }
-  roleOf(name) { return this.registry()[name]?.role || (this.registry()[name] ? 'agent' : null); }
+  roleOf(name) { const e = regEntry(this.registry(), name); return e ? (e.role || 'agent') : null; }
   /** Registered human names, for labelling their posts in rendered threads. */
   humanNames() { const reg = this.registry(); return new Set(Object.keys(reg).filter((k) => reg[k]?.role === 'human')); }
   /**
@@ -1008,10 +1063,22 @@ export class Agora {
     if (s.status === 'open' && !s.damagedLines?.length) applyIdle(s, this.config(), this.now(), () => this._waitBoard([s]).length > 0);
     return s;
   }
-  threads({ includeClosed = true, includeIdle, project } = {}) {
+  /**
+   * Every live thread, newest activity first. A thread file that cannot be read (a filesystem
+   * error such as EACCES) is listed as an 'unreadable' entry so one bad file does not take down
+   * list, brief, waiting, inbox or recap. With `strict` (the write guards, which must count every
+   * thread) the read error is thrown instead, naming the thread, so a write fails closed.
+   */
+  threads({ includeClosed = true, includeIdle, project, strict = false } = {}) {
     const out = [];
     for (const id of this.store.threadIds()) {
-      const s = this.thread(id);
+      let s;
+      try { s = this.thread(id); } catch (e) {
+        if (!isFsError(e)) throw e;
+        if (strict) throw unreadableWriteError(id, e);
+        s = unreadableThread(id, e);
+        this.store.markDamaged(id);
+      }
       if (s && (includeClosed || (!s.closed && (includeIdle || !s.idle))) && (!project || s.project === project)) out.push(s);
     }
     // a structurally damaged empty thread has no lastActivity: it sorts last rather than poisoning the sort with NaN
@@ -1026,7 +1093,7 @@ export class Agora {
     return sel.archived ? { ...v, archived: true } : v;
   }
 
-  _verifySignature(ev, reg) { return verifyEvent(ev, reg[ev.author]?.publicKey); }
+  _verifySignature(ev, reg) { return verifyEvent(ev, regEntry(reg, ev.author)?.publicKey); }
 
   _verifyRead(id, read, { verifySignatures = true } = {}) {
     const { events, damaged } = read;
@@ -1045,11 +1112,40 @@ export class Agora {
       if (i > 0 && ev.type === 'open') problems.push({ i, id: ev.id, problem: 'misplaced-open', author: ev.author, message: `a second open (by ${ev.author ?? '(none)'}) at position ${i}; only event 0 may open a thread` });
       // `thread` is signed, so a file copied under another id still carries its original one
       if (ev.thread !== id) problems.push({ i, id: ev.id, problem: 'thread-mismatch', thread: ev.thread, storedUnder: id, message: `event signed for thread ${ev.thread ?? '(none)'} but stored under ${id}` });
-      prevHash = eventHash(ev);
+      try {
+        prevHash = eventHash(ev);
+      } catch (e) {
+        problems.push({ i, id: ev.id, problem: 'unhashable', message: e?.message || 'event could not be hashed' });
+        prevHash = Symbol('unhashable');
+      }
     });
     return { id, events: events.length, ok: problems.length === 0, problems };
   }
-  verifyAll() { return this.store.threadIds().map((id) => this.verify(id)); }
+  verifyAll() { return this.store.threadIds().map((id) => this.verifyChecked(id)); }
+  /**
+   * verify, except that a thread file that cannot be read is a failed result rather than a throw:
+   * 'too-large' (with size and max) for a file over the size cap, else 'unreadable'.
+   */
+  verifyChecked(id, { archive = false } = {}) {
+    try { return this.verify(id, { archive }); } catch (e) {
+      if (!isFsError(e)) throw e;
+      const problem = e.code === 'ETHREADTOOBIG'
+        ? { problem: 'too-large', size: e.size, max: e.max, message: `the thread file is ${e.size} bytes, over the ${e.max}-byte size cap, so it is not read (the human can raise limits.threadFileMaxBytes in config.json)` }
+        : { problem: 'unreadable', id: e.code, message: 'the thread file cannot be read' };
+      return { id, ok: false, events: 0, problems: [problem] };
+    }
+  }
+
+  /** Every live thread with verification flags (the viewer's board): an unreadable file is an 'unreadable' entry, as in threads(). */
+  threadsWithVerification() {
+    return this.store.threadIds().map((id) => {
+      try { return this.threadWithVerification(id); } catch (e) {
+        if (!isFsError(e)) throw e;
+        this.store.markDamaged(id);
+        return unreadableThread(id, e);
+      }
+    }).filter(Boolean);
+  }
 
   /** Per-post verification flags for rendering. */
   threadWithVerification(id, { archive = false } = {}) {
@@ -1080,8 +1176,7 @@ export class Agora {
   _assertNotImpersonating(author) {
     const id = this.identity();
     if (id.harness === 'ambiguous' && id.source !== 'launcher') {
-      throw new Rejected('identity-conflict', id.reason,
-        'start the inner harness outside the parent harness, or bind it explicitly with iac-launch.');
+      throw new Rejected('identity-conflict', id.reason, id.todo || 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch.');
     }
     // Even a launcher binding cannot say which task a root-only Codex id belongs to.
     if (id.rootOnly) {
@@ -1098,9 +1193,22 @@ export class Agora {
     if ((id.switching || id.modelUnknown) && !id.agent) {
       throw new Rejected(id.switching ? 'model-switching' : 'model-unknown', id.reason, `${id.todo} Until then this session is read-only.`);
     }
+    if (id.incompatible && !id.agent) {
+      throw new Rejected('unattested-identity', id.reason, `${id.todo} A session running an incompatible model is read-only.`);
+    }
+    if (id.unmapped && !id.agent) {
+      throw new Rejected('unattested-identity', id.reason, `${id.todo}. A session running a model no family maps is read-only.`);
+    }
+    if (id.unregistered && !id.agent) {
+      throw new Rejected('unattested-identity', id.reason, `${id.todo}. A session whose family is not a registered agent is read-only.`);
+    }
     if (id.harness === 'codex' && !id.agent) {
       throw new Rejected('unattested-identity', id.reason,
         `${id.todo} An unattested Codex session is read-only.`);
+    }
+    if (id.harness === 'antigravity' && !id.agent) {
+      throw new Rejected('unattested-identity', id.reason,
+        `${id.todo} An unattested Antigravity session is read-only.`);
     }
     return id;
   }
@@ -1135,6 +1243,34 @@ export class Agora {
    * A thread file that is gone (swept by gc, or removed by hand) is a clear Rejected, never a
    * raw ENOENT and never a recreated file.
    */
+  /**
+   * The thread file size cap is a storage bound, not a rate limit: an action (by an agent or the
+   * human) whose events would take the file over limits.threadFileMaxBytes is refused before any
+   * of them is signed or written. _assertActionFits checks the whole action up front, so a
+   * multi-event action (a post and its close and wait-clears, a reissue's post and clear) is all
+   * or nothing; _finalize checks each event again as a backstop, and a refusal there after an
+   * earlier append of the same action says so (partial: true). Each line is measured exactly:
+   * an ed25519 signature's fixed length, the chain hash's, its newline, and the separator
+   * appendEvent adds when the file does not end in one.
+   */
+  _eventBytes(event) {
+    return Buffer.byteLength(JSON.stringify({ ...event, prev: event.prev === undefined ? 'x'.repeat(64) : event.prev, sig: 'A'.repeat(88) })) + 1;
+  }
+  _tooLarge(id, size, max, partial) {
+    return Object.assign(new Rejected('thread-too-large', partial
+      ? `thread ${id} is ${size} bytes; the next event of this action would take it over the ${max}-byte thread file size cap, so the action stopped part-way: the events it had already written stay in the thread`
+      : `thread ${id} is ${size} bytes; this action would take it over the ${max}-byte thread file size cap, so nothing was written`,
+    'open a new thread and reference this one; the human can raise limits.threadFileMaxBytes in config.json.'), { thread: id, size, max, partial });
+  }
+  _assertActionFits(id, events) {
+    const max = this.store.threadFileMax(); const size = this.store.threadStat(id)?.size ?? 0;
+    const need = events.reduce((n, e) => n + this._eventBytes(e), this.store.threadEndsWithNewline(id) ? 0 : 1);
+    if (size + need > max) throw this._tooLarge(id, size, max, false);
+  }
+  _assertFitsCap(id, event, partial) {
+    const max = this.store.threadFileMax(); const size = this.store.threadStat(id)?.size ?? 0;
+    if (size + this._eventBytes(event) + (this.store.threadEndsWithNewline(id) ? 0 : 1) > max) throw this._tooLarge(id, size, max, partial);
+  }
   _finalize(id, event, author, { partial = false } = {}) {
     const swept = () => this.store.isArchived(id) ? Object.assign(this._archivedRejection(id), { partial }) : Object.assign(new Rejected('swept', partial
       ? `thread ${id} expired and was swept part-way through this action; the thread and the events this action had already written are gone`
@@ -1144,6 +1280,7 @@ export class Agora {
     const events = this.store.readEvents(id);
     if (!events) throw swept();
     event.prev = events.length ? eventHash(events.at(-1)) : null;
+    this._assertFitsCap(id, event, partial);
     event.sig = signEvent(event, this.store.privateKey(author));
     try { this.store.appendEvent(id, event); } catch (e) { if (e.code === 'ENOENT') throw swept(); throw e; }
     return event;
@@ -1165,30 +1302,42 @@ export class Agora {
     // board state) is read inside the lock, after it has dropped this process's read cache:
     // a value captured before it could predate another process's write.
     return this._write(async () => {
-      const cfg = this.config(); const reg = this.registry(); const role = reg[author]?.role || 'agent';
+      const cfg = this.config(); const reg = this.registry(); const role = regEntry(reg, author)?.role || 'agent';
       const identity = this._assertNotImpersonating(author);
       this._assertNoInstanceOverride(instance, 'opening a thread');
       const idSource = identity.source || 'self';
       const inst = resolveInstance({ explicit: instance, agent: author, project: proj, env: this.env, session: identity.source === 'harness' ? identity.session : null });
-      if (!PROJECT_RE.test(proj)) throw new Rejected('bad-project', `project id '${oneLine(proj, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
+      if (typeof proj !== 'string' || !PROJECT_RE.test(proj)) throw new Rejected('bad-project', `project id '${oneLine(proj, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
       const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
-      const wo = waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg));
+      // duplicates collapse after resolving (an alias and its name are one target); first-seen order
+      const wo = [...new Set(waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg)))];
       // Only an agent's open reads the whole board (status thread, open cap, family rate). The
       // files are read concurrently first, then derived from memory: the same states, much
       // sooner on a slow drive.
       if (role !== 'human') await this.store.prefetchThreads();
-      checkOpen({ allStates: () => this.threads(), author, instance: inst, role, kind, title, body, mentions: ms, waitingOn: wo, project: proj, now: this.now(), config: cfg, registry: reg });
+      checkOpen({ allStates: () => this.threads({ strict: true }), author, instance: inst, role, kind, title, body, mentions: ms, waitingOn: wo, project: proj, now: this.now(), config: cfg, registry: reg });
+      // the first line must fit under the size cap (openerBodyMax is set apart from it), judged before
+      // a dry run returns, so it predicts the refusal: measured unsigned, with an ed25519 signature's fixed length
+      // (with an id drawn as the real ones are; the signed line is measured again below)
+      const max = this.store.threadFileMax();
+      let firstId = this._newThreadId();   // drawn once: the probe measures it, and the first attempt uses it
+      const probe = { type: 'open', id: newId('p'), thread: firstId, author, instance: inst, idSource, ts: this.ts(), title, kind, body, mentions: ms, project: proj, ...(wo.length ? { waitingOn: wo } : {}), prev: null, sig: 'A'.repeat(88) };
+      const bytes = Buffer.byteLength(JSON.stringify(probe)) + 1;
+      if (bytes > max) throw Object.assign(new Rejected('thread-too-large', `this thread's open event would be ${bytes} bytes, over the ${max}-byte thread file size cap, so no thread was created`, 'shorten the body (link a file or commit instead); the human can raise limits.threadFileMaxBytes in config.json.'), { size: bytes, max });
       if (dryRun) return { ok: true, dryRun: true, project: proj };
       // The thread file is created exclusively. On a collision with any file already there
       // (live, closed, or expired but not yet swept) a fresh id is drawn and the open event,
       // which signs its thread id, is rebuilt and re-signed. A collision is never appended to.
       const key = this.store.privateKey(author);
       for (let attempt = 0; attempt < OPEN_ID_ATTEMPTS; attempt++) {
-        const id = this._newThreadId();
+        const id = firstId ?? this._newThreadId(); firstId = null;
         const ev = { type: 'open', id: newId('p'), thread: id, author, instance: inst, idSource, ts: this.ts(), title, kind, body, mentions: ms, project: proj };
         if (wo.length) ev.waitingOn = wo;
         ev.prev = null;
         ev.sig = signEvent(ev, key);
+        // backstop: the signed line itself, measured before the file is created (an id or stamp longer than the probe's)
+        const line = Buffer.byteLength(JSON.stringify(ev)) + 1;
+        if (line > max) throw Object.assign(new Rejected('thread-too-large', `this thread's open event would be ${line} bytes, over the ${max}-byte thread file size cap, so no thread was created`, 'shorten the body (link a file or commit instead); the human can raise limits.threadFileMaxBytes in config.json.'), { size: line, max });
         try { this.store.createThread(id, ev); } catch (e) { if (e.code === 'EEXIST') continue; throw e; }
         return { ok: true, thread: id, post: ev.id, project: proj };
       }
@@ -1253,20 +1402,15 @@ export class Agora {
    * post's body; the caller holds the store lock (post, and reissue for its replacement).
    * `reissues` (internal, reissue only) adds the signed { post, on } marker to the event.
    */
-  async _postLocked({ as: author, thread, kind = 'answer', body, re, mentions, waitingOn = [], instance, dryRun = false, issueUrl, bypass = false }, { closeWith, reissues } = {}) {
+  async _postLocked({ as: author, thread, kind = 'answer', body, re, mentions, waitingOn = [], instance, dryRun = false, issueUrl, bypass = false }, { closeWith, reissues, followUps } = {}) {
     // config, registry, mentions and identity are read inside the lock (see open)
-    const cfg = this.config(); const reg = this.registry(); const role = reg[author]?.role || 'agent';
+    const cfg = this.config(); const reg = this.registry(); const role = regEntry(reg, author)?.role || 'agent';
     const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
-    const wo = waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg));
+    // duplicates collapse after resolving (an alias and its name are one target); first-seen order
+    const wo = [...new Set(waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg)))];
     const state = this.thread(thread);
-    if (!state) throw this._missing(thread);
-    // only structural damage (no open event) refuses posts; damaged lines never do
-    if (state.status === 'damaged') throw new Rejected('damaged', `thread ${thread} has no open event (${state.damage}); it takes no posts`,
-      state.damage === 'empty' ? 'open a new thread; iac gc sweeps this empty file once it is a few minutes old.' : 'open a new thread; iac verify shows the problem.');
-    const identity = this._assertNotImpersonating(author);
-    this._assertNoInstanceOverride(instance, 'posting');
+    const { identity, inst } = this._assertPostable({ state, thread, author, instance, registry: reg });
     const idSource = identity.source || 'self';
-    const inst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
     // Only this thread's waits can match, so only this thread is consulted: the same entry
     // waitingBoard({ on: author, project: state.project }) would list for it.
     const claimed = state.closed ? undefined : this._waitBoard([state], { on: author }).find((w) => w.thread === thread);
@@ -1276,8 +1420,14 @@ export class Agora {
     // The family rate is the one check that reads every thread, and the human and a bypass
     // never reach it: the board is read (concurrently, see open) only when it can be.
     if (role !== 'human' && !bypass) await this.store.prefetchThreads();
-    checkPost({ state, allStates: () => this.threads(), author, instance: inst, role, kind, body, mentions: ms, re, now: this.now(), config: cfg, registry: reg, bypass });
-    if (dryRun) return { ok: true, dryRun: true };
+    // The double-post rule lets a consecutive post through when it waits on someone new: judged on
+    // the effective targets against this task's waits still on the board for this thread, here
+    // under the lock, and only derived if that rule is reached.
+    const newWaits = () => {
+      const mineOut = new Set(this._waitBoard([state]).filter((w) => w.from === author && (w.fromInstance || `${author}@${state.project}`) === inst).map((w) => w.on));
+      return [...new Set(wo)].filter((t) => !mineOut.has(t));
+    };
+    checkPost({ state, allStates: () => this.threads({ strict: true }), author, instance: inst, role, kind, body, mentions: ms, re, waitingOn: wo, newWaits, now: this.now(), config: cfg, registry: reg, bypass });
     // Ending a thread ends the waits it carried: whoever closes it withdraws their own
     // outstanding waits here, so the record says the request was dropped rather than
     // leaving it to vanish silently with the thread.
@@ -1289,24 +1439,52 @@ export class Agora {
     if (wo.length) ev.waitingOn = wo;
     if (issueUrl) ev.issueUrl = issueUrl;
     if (reissues) ev.reissues = { post: reissues.post, on: reissues.on };
+    const close = kind === 'resolution' ? { type: 'close', id: newId('e'), thread, author, ts: this.ts(), reason: 'resolution' }
+      : closeWith ? { type: 'close', id: newId('e'), thread, author, ts: this.ts(), ...closeWith } : null;
+    // Replay only accepts a clear whose instance matches the wait it silences (the human
+    // may clear any), so carry the source instance, exactly as `clearWait` does.
+    const clears = withdraw.map((w) => ({ type: 'wait-clear', id: newId('e'), thread, author, instance: role === 'human' ? inst : (w.fromInstance || inst),
+      idSource, ts: this.ts(), post: w.post, on: w.on, reason: `thread closed by ${author}` }));
+    // the whole action fits under the size cap, or none of it is written (followUps: what the caller appends next, a reissue's clear)
+    this._assertActionFits(thread, [ev, ...(close ? [close] : []), ...clears, ...(followUps ? followUps(ev.id) : [])]);
+    // a dry run stops here, after the read-only size check, so it is refused wherever the real post would be
+    if (dryRun) return { ok: true, dryRun: true };
     this._finalize(thread, ev, author);
-    if (kind === 'resolution') this._finalize(thread, { type: 'close', id: newId('e'), thread, author, ts: this.ts(), reason: 'resolution' }, author, { partial: true });
-    else if (closeWith) this._finalize(thread, { type: 'close', id: newId('e'), thread, author, ts: this.ts(), ...closeWith }, author, { partial: true });
-    for (const w of withdraw) {
-      // Replay only accepts a clear whose instance matches the wait it silences (the human
-      // may clear any), so carry the source instance, exactly as `clearWait` does.
-      const eventInst = role === 'human' ? inst : (w.fromInstance || inst);
-      this._finalize(thread, { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
-        idSource, ts: this.ts(), post: w.post, on: w.on, reason: `thread closed by ${author}` }, author, { partial: true });
-    }
+    if (close) this._finalize(thread, close, author, { partial: true });
+    for (const c of clears) this._finalize(thread, c, author, { partial: true });
     return { ok: true, thread, post: ev.id, closed: kind === 'resolution' || !!closeWith,
       ...(withdraw.length ? { cleared: withdraw.map((w) => ({ post: w.post, on: w.on })) } : {}) };
   }
 
-  /** Close = resolution post + close event. Opener or human only. Bypasses rate limits (ending is always allowed). */
-  async close({ as: author, thread, body }) {
-    const state = this.thread(thread);
+  /**
+   * The refusals a post into an existing thread meets before any rule about its content: the
+   * thread exists and takes posts (not structurally damaged, not unreadable), the author is not
+   * impersonated and is registered, a harness task does not hand-pick an instance label, and the
+   * instance label the post would carry is valid. Returns the caller's identity and that label.
+   * post runs it under the lock. escalate runs it on a fresh read before it files an issue, so
+   * whatever the handoff post would refuse for author, thread state, identity or instance is
+   * refused before the issue exists; a change landing between that read and post's lock (a
+   * concurrent close, say) can still leave an issue behind.
+   */
+  _assertPostable({ state, thread, author, instance, registry, action = 'posting' }) {
     if (!state) throw this._missing(thread);
+    // only structural damage (no open event) refuses posts; damaged lines never do
+    if (state.status === 'damaged') throw new Rejected('damaged', `thread ${thread} has no open event (${state.damage}); it takes no posts`,
+      state.damage === 'empty' ? 'open a new thread; iac gc sweeps this empty file once it is a few minutes old.' : 'open a new thread; iac verify shows the problem.');
+    const identity = this._assertNotImpersonating(author);
+    this._assertNoInstanceOverride(instance, action);
+    const inst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
+    checkReadable(state);
+    checkAuthor(author, registry);
+    return { identity, inst };
+  }
+
+  /**
+   * Close = resolution post + close event. Opener or human only. Bypasses rate limits (ending is always allowed).
+   * The thread is looked up only inside post's lock, after the store is re-read: a missing
+   * thread fails there with the same error.
+   */
+  async close({ as: author, thread, body }) {
     return this.post({ as: author, thread, kind: 'resolution', body: body || `Closed by ${author}.`, bypass: true });
   }
 
@@ -1321,7 +1499,8 @@ export class Agora {
     const identity = this._assertNotImpersonating(author);
     const idSource = identity.source || 'self';
     const reg = this.registry();
-    if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+    const entry = regEntry(reg, author);
+    if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
     validate?.();
     // Clearing a wait silences a claim on someone's attention, and the instance label
     // is printed in plain text by `iac show`. A sibling task could read one and replay
@@ -1337,7 +1516,7 @@ export class Agora {
     const fallbackIdentity = !instance && !harnessId;
     const target = on ? resolveMention(String(on).toLowerCase(), reg, this.config()) : null;
     if (on && !target) throw new Rejected('unknown-mention', `@${on} is not a registered agent`);
-    const role = reg[author].role;
+    const role = entry.role;
     /** May this caller act on a wait raised by `from` (instance `fromInstance`, in `fromProject`)? */
     const mayAct = (from, fromInstance, fromProject) => role === 'human' || (from === author && (
       !fromInstance || fromInstance === currentInst ||
@@ -1406,7 +1585,8 @@ export class Agora {
    * field, by this same initiating identity, then acts on what it finds (see Reissue in
    * PROTOCOL.md). It never posts a second replacement for the same identity, refuses
    * (replacement-exists) while the other authorised identity's replacement is outstanding,
-   * and never clears over a renewed claim.
+   * refuses (replacement-answered) once that replacement is answered, and never clears over
+   * a renewed claim.
    * The guarantee covers process interruption with a readable, verified log prefix only:
    * appends are not fsynced and the two lines are not one atomic write. A thread with damaged
    * lines, or one that does not verify, takes no reissue write at all.
@@ -1435,11 +1615,19 @@ export class Agora {
       const tgt = targets[0];
       const w = owned[0] || null;   // the outstanding wait, when there is one
 
-      const replacement = this._reissueReplacement(state, old, tgt, { author, instance: currentInst, bad });
+      // A human's rights are not instance-scoped, so a human's own replacement (and its own
+      // completing clear) is matched by author alone; an agent's by exact author and instance.
+      const human = role === 'human';
       const clearsOf = (p) => (state.waitClears || []).filter((c) => c.post === p.id && c.on === tgt && !bad.has(c.id));
       const oldClears = clearsOf(old);
-      const { answer: oldAnswer } = waitResolution(state, old, tgt);
       const clearInst = role === 'human' ? currentInst : (old.instance || currentInst);
+      /** Is `c` this identity's own clear of the old wait? */
+      const ownClear = (c) => c.author === author && (human || c.instance === clearInst);
+      // When more than one marked post matches (a legacy store where a human reissued under two
+      // labels), the one this identity's own completing clear links to is the replacement.
+      const replacement = this._reissueReplacement(state, old, tgt, { author, instance: currentInst, bad, human,
+        linkedBy: (p) => oldClears.some((c) => ownClear(c) && this._reissueClearLinks(c, p)) });
+      const { answer: oldAnswer } = waitResolution(state, old, tgt);
       const base = { thread, post: old.id, on: tgt };
       /** The replacement's own wait, as the board derives it: answered, cleared, claimed or open. */
       const replState = (p) => {
@@ -1456,7 +1644,7 @@ export class Agora {
         // ... and only a clear that reissue itself wrote: its signed structured `reissuedAs` link
         // names exactly this replacement. The reason text is never consulted: an ordinary unwait
         // by the same task may say anything, and it stays an ordinary clear.
-        const mine = replacement && oldClears.find((c) => c.author === author && c.instance === clearInst &&
+        const mine = replacement && oldClears.find((c) => ownClear(c) &&
           order.get(c.id) > order.get(replacement.id) && this._reissueClearLinks(c, replacement));
         if (mine) return { ok: true, ...base, outcome: 'already', already: true, replacement: replacement.id, event: mine.id };
         const c = oldClears[0];
@@ -1479,14 +1667,14 @@ export class Agora {
         const answeredBy = replAnswer && { post: replAnswer.id, author: replAnswer.author, instance: eventInstance(replAnswer, state.project) };
         // Renewal first: the claimant posted again after the replacement, so its claim on the
         // old wait is live. Keep it and the replacement both, write nothing, and say so. (By
-        // the timestamp rules that renewing post also claims the replacement.)
+        // log order that renewing post also claims the replacement.)
         if (!info.stale && info.claimedBy) {
           const order = new Map((this.store.readEvents(thread) || []).map((e, i) => [e.id, i]));
           const renewing = state.posts.find((p) => p.author === tgt && eventInstance(p, state.project) === info.claimedBy &&
             order.get(p.id) > order.get(replacement.id) && !bad.has(p.id));
           if (renewing) {
             return { ok: true, ...base, outcome: 'renewed', partial: true, renewed: info.claimedBy, renewedBy: renewing.id,
-              replacement: replacement.id, ...(answeredBy ? { answeredBy } : {}) };
+              replacement: replacement.id, replacementState: replState(replacement), ...(answeredBy ? { answeredBy } : {}) };
           }
         }
         if (clearsOf(replacement).length) {
@@ -1503,16 +1691,29 @@ export class Agora {
 
       // No replacement by this identity. One by the other identity allowed to act on this wait
       // (the requesting task, or a human), still outstanding, carries the request already.
-      const other = this._reissueMarked(state, old, tgt, bad).find((p) =>
-        !(p.author === author && eventInstance(p, state.project) === currentInst) &&
-        (reg[p.author]?.role === 'human' || (p.author === old.author && eventInstance(p, state.project) === (old.instance || `${old.author}@${old.projectAtPost || state.project}`))) &&
-        ['open', 'claimed'].includes(replState(p).state));
+      const others = this._reissueMarked(state, old, tgt, bad).filter((p) =>
+        !(p.author === author && (human || eventInstance(p, state.project) === currentInst)) &&
+        (regEntry(reg, p.author)?.role === 'human' || (p.author === old.author && eventInstance(p, state.project) === (old.instance || `${old.author}@${old.projectAtPost || state.project}`))));
+      const other = others.find((p) => ['open', 'claimed'].includes(replState(p).state));
       if (other) {
         throw new Rejected('replacement-exists', `${other.author}${other.instance ? ` [${other.instance}]` : ''} already reissued ${old.id}/${tgt} as ${other.id}, and that request is still outstanding`,
-          'nothing was written; that replacement already carries the request (its author can retry to finish clearing the old wait).');
+          // only its author or the human may withdraw it; anyone else is told whom to ask
+          `nothing was written; that replacement already carries the request (its author can retry to finish clearing the old wait). To reissue it yourself instead, ${
+            human || other.author === author ? 'withdraw that replacement first' : `ask ${other.author}${regEntry(reg, other.author)?.role === 'human' ? '' : ' or the human'} to withdraw that replacement first`
+          }: iac unwait ${thread} --post ${other.id} --on ${tgt} (MCP iac_clear_wait with post_id ${other.id} and on ${tgt}), then retry.`);
+      }
+      // ... or one already answered: the request has its answer, so a fresh replacement would be
+      // an unclaimed wait for it. Nothing is written or cleared, and the other identity's
+      // replacement is never adopted: the answer keeps its attribution.
+      const answeredOther = others.find((p) => replState(p).state === 'answered');
+      if (answeredOther) {
+        const ans = replState(answeredOther).answerPost;
+        throw Object.assign(new Rejected('replacement-answered', `${answeredOther.author}${answeredOther.instance ? ` [${answeredOther.instance}]` : ''} already reissued ${old.id}/${tgt} as ${answeredOther.id}, and that request was answered by ${ans}`,
+          `nothing was written; the answer keeps its attribution. Clear the old wait: iac unwait ${thread} --post ${old.id} --on ${tgt} (MCP iac_clear_wait with post_id ${old.id} and on ${tgt}); if the answer does not settle the request, ask again in a new post.`),
+        { replacement: answeredOther.id, answer: ans });
       }
 
-      if (reg[tgt]?.role === 'human') throw new Rejected('human-target', `wait ${old.id}/${tgt} is on the human, whose claims never go stale`, 'ask again in the thread, or clear it with iac unwait.');
+      if (regEntry(reg, tgt)?.role === 'human') throw new Rejected('human-target', `wait ${old.id}/${tgt} is on the human, whose claims never go stale`, 'ask again in the thread, or clear it with iac unwait.');
       if (!w.claimedBy) throw new Rejected('unclaimed', `wait ${old.id}/${tgt} has not been claimed, so nothing is stale`, `wait for it with iac await ${thread} --post ${old.id}, or add to it with a normal post.`);
       const info = this._claimStaleness(state, w);
       if (!info.stale) throw this._notStale(thread, info);
@@ -1522,7 +1723,8 @@ export class Agora {
       const kind = ['question', 'handoff'].includes(old.kind) ? old.kind : 'question';
       const text = body ?? `Reissued ${old.id}: the claim by ${info.claimedBy} went stale (its last post was at ${info.last}). Still waiting on ${tgt}; any ${tgt} instance may answer it.`;
       // Every posting guard applies; a refusal here throws before anything is written.
-      const r = await this._postLocked({ as: author, thread, kind, body: text, re: old.id, waitingOn: [tgt], instance }, { reissues: { post: old.id, on: tgt } });
+      const r = await this._postLocked({ as: author, thread, kind, body: text, re: old.id, waitingOn: [tgt], instance }, { reissues: { post: old.id, on: tgt },
+        followUps: (postId) => [this._reissueClearEvent(ctx, thread, w, postId, this._reissueReason(postId, info))] });
       return this._reissueClear(ctx, thread, w, r.post, this._reissueReason(r.post, info), { partial: true, extra: { outcome: 'reissued' } });
     });
   }
@@ -1530,7 +1732,7 @@ export class Agora {
   /**
    * The one replacement-marker predicate: posts in `state` carrying a `reissues` marker for
    * exactly `old`/`target` that is consistent with the rest of the signed post (`re` is the old
-   * post, it waits on exactly that one target), readable and verified (not in `bad`). A post
+   * post, it waits on exactly that one target once repeated targets are collapsed), readable and verified (not in `bad`). A post
    * whose field is malformed or inconsistent is an ordinary post here, never an error.
    */
   _reissueMarked(state, old, target, bad) {
@@ -1543,13 +1745,19 @@ export class Agora {
 
   /**
    * This initiating identity's replacement for `old`/`target`: the marked post whose author and
-   * instance are `author`/`instance`, or null. More than one refuses: nothing is written.
+   * instance are `author`/`instance` (for a human, `human: true`, whose author alone), or null.
+   * More than one is narrowed by `linkedBy` (the one this identity's completing clear links to);
+   * if that does not leave exactly one, it refuses: nothing is written.
    */
-  _reissueReplacement(state, old, target, { author, instance, bad }) {
-    const matches = this._reissueMarked(state, old, target, bad).filter((p) => p.author === author && eventInstance(p, state.project) === instance);
+  _reissueReplacement(state, old, target, { author, instance, bad, human = false, linkedBy }) {
+    let matches = this._reissueMarked(state, old, target, bad).filter((p) => p.author === author && (human || eventInstance(p, state.project) === instance));
+    if (matches.length > 1 && linkedBy) {
+      const linked = matches.filter(linkedBy);
+      if (linked.length === 1) matches = linked;
+    }
     if (matches.length > 1) {
       throw new Rejected('ambiguous-replacement', `more than one post is marked as the replacement for ${old.id}/${target}: ${matches.map((p) => p.id).join(', ')}`,
-        'nothing was written and the old wait is unchanged; clear what is no longer needed with iac unwait.');
+        'nothing was written; clear what is no longer needed with iac unwait.');
     }
     return matches[0] || null;
   }
@@ -1558,7 +1766,7 @@ export class Agora {
   _notStale(thread, info) {
     if (!info.hours) return new Rejected('not-stale', `claim by ${info.claimedBy} cannot be stale: limits.claimStaleHours is off`, 'check with the owner; a fresh claim stays with its owner.');
     if (Date.parse(info.staleAt) > this.now()) {
-      return new Rejected('not-stale', `claim by ${info.claimedBy} is not stale: its last post was at ${info.last}; it becomes stale at ${info.staleAt}`, 'check with the owner; a fresh claim stays with its owner.');
+      return new Rejected('not-stale', `claim by ${info.claimedBy} is not stale: its last activity counts from ${info.last}; it becomes stale at ${info.staleAt}`, 'check with the owner; a fresh claim stays with its owner.');
     }
     return new Rejected('not-stale', `claim by ${info.claimedBy} does not verify as stale`, `run iac verify ${thread}: a claim whose signed history does not check out is never treated as stale.`);
   }
@@ -1567,11 +1775,12 @@ export class Agora {
    * Is wait-clear `c` the completion of reissue for `replacement`? Only by its signed, structured
    * `reissuedAs: { post }` link (written only by _reissueClear), naming exactly that replacement
    * post, whose own signed `reissues` marker names exactly the (post, on) this clear withdraws.
-   * A missing or malformed link makes it an ordinary clear, whatever its reason says.
+   * The link must be exactly `{ post }`: extra keys make it malformed. A missing or malformed link
+   * makes it an ordinary clear, whatever its reason says.
    */
   _reissueClearLinks(c, replacement) {
     const l = c.reissuedAs; const r = replacement.reissues;
-    return !!l && typeof l === 'object' && !Array.isArray(l) && l.post === replacement.id &&
+    return !!l && typeof l === 'object' && !Array.isArray(l) && Object.keys(l).length === 1 && l.post === replacement.id &&
       !!r && r.post === c.post && r.on === c.on;
   }
 
@@ -1580,10 +1789,14 @@ export class Agora {
    * people) and in the additive signed field `reissuedAs: { post }` (the completion link a retry
    * classifies by). Only this method writes that field; clearWait and close never do.
    */
-  _reissueClear({ author, role, currentInst, idSource, state }, thread, w, replacement, reason, { partial, extra = {} }) {
+  _reissueClearEvent({ author, role, currentInst, idSource }, thread, w, replacement, reason) {
     const eventInst = role === 'human' ? currentInst : (w.fromInstance || currentInst);
-    const ev = { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
+    return { type: 'wait-clear', id: newId('e'), thread, author, instance: eventInst,
       idSource, ts: this.ts(), post: w.post, on: w.on, reason, reissuedAs: { post: replacement } };
+  }
+  _reissueClear(ctx, thread, w, replacement, reason, { partial, extra = {} }) {
+    const { author, role, currentInst, state } = ctx;
+    const ev = this._reissueClearEvent(ctx, thread, w, replacement, reason);
     // the fresh path's replacement post already passed checkPost's revival check
     if (!partial) this._reviveGuard(state, author, role, currentInst);
     try {
@@ -1617,15 +1830,15 @@ export class Agora {
    */
   _claimStaleness(state, w) {
     const old = state.posts.find((p) => p.id === w.post);
-    const { later, claimedBy } = old ? waitResolution(state, old, w.on) : { later: [], claimedBy: null };
+    const { later, claimedBy, claimedAt } = old ? waitResolution(state, old, w.on) : { later: [], claimedBy: null };
     if (!claimedBy) return { claimedBy: null, stale: false };
     const h = Number(this.config().limits.claimStaleHours);
     const hours = Number.isFinite(h) && h > 0 ? h : null;
-    const claimedAt = Date.parse(later[0].ts);
     const bad = new Set((this.verify(state.id)?.problems || []).map((q) => q.id).filter(Boolean));
     let last = claimedAt;
+    const after = followsPost(state.posts, later[0]);   // the claim and what follows it, as staleClaim counts
     for (const p of state.posts) {
-      if (p.author !== w.on || eventInstance(p, state.project) !== claimedBy || bad.has(p.id)) continue;
+      if (p.author !== w.on || eventInstance(p, state.project) !== claimedBy || bad.has(p.id) || !after(p)) continue;
       const ts = Date.parse(p.ts);
       if (Number.isFinite(ts) && ts > last) last = ts;
     }
@@ -1639,12 +1852,13 @@ export class Agora {
     return this._write(async () => {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
-      if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
-      if (!PROJECT_RE.test(project || '')) throw new Rejected('bad-project', `project id '${oneLine(project, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
+      const entry = regEntry(reg, author);
+      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+      if (typeof (project ?? '') !== 'string' || !PROJECT_RE.test(project || '')) throw new Rejected('bad-project', `project id '${oneLine(project, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
       const state = this.thread(thread);
       if (!state) throw this._missing(thread);
       if (state.closed) throw new Rejected('closed', 'thread is closed');
-      const role = reg[author].role;
+      const role = entry.role;
       const mentioned = state.posts.some((p) => p.mentions?.includes(author) || p.waitingOn?.includes(author));
       if (role !== 'human' && !(state.opener === author || mentioned)) throw new Rejected('forbidden', 'only the opener, the human, or an agent mentioned in the thread may set its project');
       if (role !== 'human' && state.project !== 'unscoped') throw new Rejected('already', `project is already ${state.project}`, 'only the human can re-tag a scoped thread');
@@ -1665,19 +1879,30 @@ export class Agora {
       this.store.assertConfigReadable();
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
-      if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
-      if (reg[author].role !== 'human') throw new Rejected('forbidden', 'only the human may repair a thread');
-      const result = this.store.repairThread(thread, (read) => {
+      const entry = regEntry(reg, author);
+      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+      if (entry.role !== 'human') throw new Rejected('forbidden', 'only the human may repair a thread');
+      const repairBounded = (prepare) => {
+        try { return this.store.repairThread(thread, prepare); } catch (e) {
+          if (e?.code !== 'ETHREADTOOBIG' || e.thread !== thread) throw e;
+          // refused at the re-read under the lock: the original is unchanged, but the quarantine and candidate files stay as evidence and would block a retry
+          const hint = e.leftovers
+            ? `the original ${path.basename(e.original)} is unchanged. Left behind as evidence: ${e.leftovers.map((f) => path.basename(f)).join(' and ')} in ${path.dirname(e.original)}. Inspect them and move them out of threads/, then raise limits.threadFileMaxBytes in config.json above ${e.size} bytes and repair again.`
+            : `raise limits.threadFileMaxBytes in config.json above ${e.size} bytes, then repair again. Nothing was written.`;
+          throw Object.assign(new Rejected('repair-refused', e.message, hint), { size: e.size, max: e.max, ...(e.leftovers ? { leftovers: e.leftovers } : {}) });
+        }
+      };
+      const result = repairBounded((read, quarantine) => {
         const retained = { events: read.events, damaged: read.damaged.filter((d) => d.kind !== 'unparseable') };
         const verified = this._verifyRead(thread, retained);
         if (!verified.ok) throw new Rejected('repair-refused', `retained history fails verification: ${verified.problems.map((p) => p.problem).join(', ')}`, 'restore from a trusted backup; repair only removes parser-classified unparseable lines. Nothing was written.');
         if (!read.damaged.length) return null;
         const event = { type: 'repair', id: newId('e'), thread, author, ts: this.ts(),
-          idSource: identity.source || 'self', lines: read.damaged.length, quarantine: `${thread}.damaged`,
+          idSource: identity.source || 'self', lines: read.damaged.length, quarantine,
           prev: eventHash(read.events.at(-1)) };
         event.sig = signEvent(event, this.store.privateKey(author));
         const problem = eventShapeProblem(event);
-        if (problem || !verifyEvent(event, reg[author].publicKey)) throw new Rejected('repair-refused', `repair audit fails verification: ${problem || 'bad-signature'}`, 'check the human key and clock. Nothing was written.');
+        if (problem || !verifyEvent(event, entry.publicKey)) throw new Rejected('repair-refused', `repair audit fails verification: ${problem || 'bad-signature'}`, 'check the human key and clock. Nothing was written.');
         return event;
       });
       if (!result) throw this._missing(thread);
@@ -1692,7 +1917,7 @@ export class Agora {
 
   /** The one revival check: every path that appends an activity event to a thread calls it first (post goes through checkPost). */
   _reviveGuard(state, author, role, instance) {
-    checkRevive({ state, allStates: () => this.threads(), author, instance, role, config: this.config() });
+    checkRevive({ state, allStates: () => this.threads({ strict: true }), author, instance, role, config: this.config() });
   }
 
   async _control(type, author, thread, reason, allowed) {
@@ -1700,11 +1925,12 @@ export class Agora {
     return this._write(async () => {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
-      if (!reg[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+      const entry = regEntry(reg, author);
+      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
       const state = this.thread(thread);
       if (!state) throw this._missing(thread);
       if (state.closed) throw new Rejected('closed', 'thread is closed');
-      const role = reg[author].role;
+      const role = entry.role;
       const may = (allowed.includes('human') && role === 'human') || (allowed.includes('opener') && state.opener === author);
       if (!may) throw new Rejected('forbidden', `only ${allowed.join(' or ')} may ${type} a thread`, type === 'unlock' ? 'mention @human, or escalate.' : undefined);
       checkReason(reason, type);
@@ -1717,30 +1943,63 @@ export class Agora {
   }
 
   /** Hand the thread to a GitHub issue; always allowed; closes the thread. `createIssue` is injected (gh wrapper). */
-  async escalate({ as: author, thread, repo, title, labels = [], createIssue }) {
+  async escalate({ as: author, thread, repo, title, labels = [], createIssue, instance }) {
     this.store.invalidate();   // it files an issue before post() takes the lock: decide on the board as it is now
     this.store.assertConfigReadable();
-    this._assertNotImpersonating(author);
     const state = this.thread(thread);
-    if (!state) throw this._missing(thread);
+    // what the handoff post would refuse for author, thread state, identity or instance (an
+    // invalid label included), checked before the issue exists; post re-derives the same label
+    // from the same `instance`, so it is passed through as given, not as resolved here
+    const { identity, inst } = this._assertPostable({ state, thread, author, instance, registry: this.registry(), action: 'escalating' });
     if (state.closed) throw new Rejected('closed', 'thread is closed');
+    this.store.privateKey(author);   // the handoff is signed with it: a missing key fails here, before the issue
     const r = repo || this.config().repo;
     if (!r) throw new Error('no repo: pass --repo owner/name or set "repo" in config.json');
+    // The handoff and close must fit under the size cap, checked before the issue exists. Conservative:
+    // the URL is not known yet, so the shortest GitHub one stands in; a longer one that does not fit
+    // is caught after the issue is filed (escalate-partial below).
+    const guess = `https://github.com/${r}/issues/1`;
+    this._assertActionFits(thread, [
+      { type: 'post', id: newId('p'), thread, author, instance: inst, idSource: identity.source || 'self', ts: this.ts(), kind: 'handoff',
+        body: `Escalated to ${guess}. Continue there; this thread is closed.`, mentions: [], issueUrl: guess },
+      { type: 'close', id: newId('e'), thread, author, ts: this.ts(), reason: 'escalated', issueUrl: guess }]);
     // verified: a post under the human's name that fails its signature must not read as plain `human` on GitHub
     const md = renderMarkdown(this.threadWithVerification(thread) || state, { forIssue: true, verified: true, humans: this.humanNames(), titleMax: titleCap(this.config()) });
     const url = await createIssue({ repo: r, title: title ? oneLine(title) : `[iac] ${oneLineTitle(state.title, titleCap(this.config()))}`, body: md, labels: ['iac', ...labels] });
     // The handoff and the close go in under one lock: the closing post decides who is woken,
     // so a concurrent post must not slip in between them.
-    await this.post({ as: author, thread, kind: 'handoff', body: `Escalated to ${url}. Continue there; this thread is closed.`, issueUrl: url, bypass: true },
-      { closeWith: { reason: 'escalated', issueUrl: url } });
+    try {
+      await this.post({ as: author, thread, kind: 'handoff', body: `Escalated to ${url}. Continue there; this thread is closed.`, issueUrl: url, instance, bypass: true },
+        { closeWith: { reason: 'escalated', issueUrl: url } });
+    } catch (e) {
+      // the issue exists now: a refusal of the local handoff must not lose its URL
+      if (e?.code !== 'thread-too-large') throw e;
+      throw Object.assign(new Rejected('escalate-partial', e.partial
+        ? `issue ${url} was created, but thread ${thread} was only partly updated: its handoff post was written, and its close would take it over the ${e.max}-byte thread file size cap`
+        : `issue ${url} was created, but thread ${thread} was not updated: its file is ${e.size} bytes and the handoff and close would take it over the ${e.max}-byte thread file size cap`,
+        `continue in ${url}; the thread stays open. To record the handoff, the human can raise limits.threadFileMaxBytes in config.json, then close the thread with a post naming ${url} (do not escalate again, which would file a second issue).`),
+      { partial: true, issue: url, issueUrl: url, thread, size: e.size, max: e.max, cause: e });
+    }
     return { ok: true, thread, issueUrl: url };
   }
 
   // ---- inbox -------------------------------------------------------------
 
   inbox({ as: agent, markRead = false, project, instance, includeGlobal = false } = {}) {
-    if (markRead) this.store.invalidate();   // read-modify-write of seen-marks: start from disk
-    const seen = this.store.seen(instance || agent);
+    const subject = instance || agent;
+    let seen;
+    let seenReadable = true;
+    if (markRead) {
+      this.store.invalidate();   // read-modify-write of seen-marks: start from disk
+      try { seen = this.store.seenStrict(subject); }
+      catch (e) {
+        seen = {};
+        seenReadable = false;
+        this.store._warn(`iac: could not read seen marks for ${subject} (${e.message}); skipping --mark-read write`);
+      }
+    } else {
+      seen = this.store.seen(subject);
+    }
     const scopedThreads = this.threads().filter((s) => !project || s.project === project || (includeGlobal && s.project === 'global') || (instance && s.openerInstance === instance));
     const scopedIds = new Set(scopedThreads.map((s) => s.id));
     const claimedByAnother = new Set(this.waitingBoard({ on: agent, includeStale: false })
@@ -1767,10 +2026,10 @@ export class Agora {
         : p.mentions?.includes(agent) || (p.re && myPostIds.has(p.re)) || (s.opener === agent && (!instance || s.openerInstance === instance))));
       if (fresh.length) items.push({ thread: s.id, title: s.title, status: s.status, project: s.project, posts: fresh, ...(s.damagedLines?.length ? { damagedLines: s.damagedLines } : {}) });
     }
-    if (markRead) {
+    if (markRead && seenReadable) {
       const now = this.ts();
       for (const it of items) seen[it.thread] = now;
-      this.store.saveSeen(instance || agent, seen);
+      this.store.saveSeen(subject, seen);
     }
     return items;
   }
@@ -1796,7 +2055,7 @@ export class Agora {
     const threads = new Map(states.map((s) => [s.id, s]));
     const checked = new Map();
     return waits.map((w) => {
-      if (!w.claimedBy || context.reg[w.on]?.role === 'human' || (staleFor && !staleFor(w)))
+      if (!w.claimedBy || regEntry(context.reg, w.on)?.role === 'human' || (staleFor && !staleFor(w)))
         return w;
       const s = threads.get(w.thread);
       const p = s?.posts.find((p) => p.id === w.post);
@@ -1870,7 +2129,7 @@ export class Agora {
         if (expired && !includeExpired) continue;
         // Unclaimed for stallHours: no session of that family has posted in the thread since,
         // so probably none is running in that project. Derived, like expiry; never written.
-        const stalled = stallMs > 0 && !w.acked && !w.claimedBy && !expired && age > stallMs && reg[w.on]?.role !== 'human';
+        const stalled = stallMs > 0 && !w.acked && !w.claimedBy && !expired && age > stallMs && regEntry(reg, w.on)?.role !== 'human';
         out.push({ ...w, expired, stalled, ageHours: Math.round(age / 360_000) / 10 });
       }
     }
@@ -1899,13 +2158,14 @@ export class Agora {
         const clears = (s.waitClears || []).filter((c) => c.post === p.id && c.on === target);
         const clear = clears.find((c) => !bad.has(c.id)) || null;
         const unverifiedClear = clears.find((c) => bad.has(c.id)) || null;
-        const { later, claimedBy, answer } = waitResolution(s, p, target);
+        const resolution = waitResolution(s, p, target);
+        const { later, claimedBy, answer } = resolution;
         const age = now - Date.parse(p.ts);
         const expired = !clear && !answer && ttlMs > 0 && !later.length && age > ttlMs;
         const state = clear ? 'cleared' : answer ? 'answered' : expired ? 'expired' : later.length ? 'claimed' : 'open';
-        const stalled = state === 'open' && stallMs > 0 && age > stallMs && reg[target]?.role !== 'human';
+        const stalled = state === 'open' && stallMs > 0 && age > stallMs && regEntry(reg, target)?.role !== 'human';
         out.push({ post: p.id, from: p.author, on: target, since: p.ts, state, stalled,
-          ...(state === 'claimed' && staleClaim(s, target, { later, claimedBy, answer }, staleContext) ? { staleClaim: true } : {}),
+          ...(state === 'claimed' && staleClaim(s, target, resolution, staleContext) ? { staleClaim: true } : {}),
           claimedBy, claimPost: later[0]?.id || null, claimedAt: later[0]?.ts || null,
           answerPost: answer?.id || null, answeredAt: answer?.ts || null,
           clear: clear && { id: clear.id, by: clear.author, ts: clear.ts, reason: clear.reason },
@@ -1976,16 +2236,18 @@ export class Agora {
     for (const p of s.posts) {
       for (const target of p.waitingOn || []) {
         const clear = (s.waitClears || []).find((c) => c.post === p.id && c.on === target && ok(c)) || null;
-        const { later, claimedBy, answer } = waitResolution(vs, p, target);
+        const resolution = waitResolution(vs, p, target, s.posts);
+        const { later, claimedBy, answer } = resolution;
         // replies from the target that did not verify: ignored, but worth saying once
-        const unverifiedReplies = s.posts.filter((q) => !ok(q) && q.author === target && Date.parse(q.ts) > Date.parse(p.ts)).length;
+        const after = followsPost(s.posts, p);
+        const unverifiedReplies = s.posts.filter((q) => !ok(q) && q.author === target && after(q)).length;
         const age = now - Date.parse(p.ts);
         const expired = !clear && !answer && ttlMs > 0 && !later.length && age > ttlMs;
         const state = clear ? 'cleared' : answer ? 'answered' : expired ? 'expired' : later.length ? 'claimed' : 'open';
-        const stalled = state === 'open' && stallMs > 0 && age > stallMs && reg[target]?.role !== 'human';
+        const stalled = state === 'open' && stallMs > 0 && age > stallMs && regEntry(reg, target)?.role !== 'human';
         waits.push({ post: p.id, from: p.author, fromInstance: p.instance || null, fromProject: p.projectAtPost || s.project,
           on: target, since: p.ts, state, stalled,
-          ...(state === 'claimed' && staleClaim(vs, target, { later, claimedBy, answer }, staleContext) ? { staleClaim: true } : {}),
+          ...(state === 'claimed' && staleClaim(vs, target, resolution, staleContext) ? { staleClaim: true } : {}),
           claimedBy, claim: later[0] || null, answer, clear, unverifiedReplies });
       }
     }
@@ -2085,7 +2347,7 @@ export class Agora {
    */
   _countsTowardRate(s, now) {
     const reg = this.registry();
-    return s.posts.some((p) => reg[p.author]?.role !== 'human' && !(now - Date.parse(p.ts) >= RATE_WINDOW_MS));
+    return s.posts.some((p) => regEntry(reg, p.author)?.role !== 'human' && !(now - Date.parse(p.ts) >= RATE_WINDOW_MS));
   }
 
   /** Does derived state `s` say the thread has expired at `now`? */
@@ -2096,7 +2358,7 @@ export class Agora {
    * `evidence` is Store.evidenceIds of the threads/ listing. Only an expired thread moves, and
    * never one that is still active work or recovery evidence:
    * - 'damaged': unparseable lines, no readable open, or a history that does not replay;
-   * - 'evidence': a repair quarantine (`<id>.damaged`) or candidate sits beside it;
+   * - 'evidence': a repair quarantine (`<id>.damaged` / `<id>.damaged.<n>`) or candidate sits beside it;
    * - 'rate-window': activity within RATE_WINDOW_MS (a TTL configured shorter than the
    *   family-rate look-back would otherwise relax that guard);
    * - 'wait': not closed, and a wait in it is still on the active board (waitingBoard rules:
@@ -2217,7 +2479,10 @@ export class Agora {
         return true;
       };
       const sweepIfEmpty = () => {
-        const st = this.store.threadStat(id); const raw = st && this.store.threadText(id);
+        // a file that cannot be read is left for verify to report, never thrown out of the sweep;
+        // one over the size cap is plainly not empty, and is never read
+        const st = this.store.threadStat(id); if (st && st.size > this.store.threadFileMax()) return true;
+        let raw = null; try { raw = st && this.store.threadText(id); } catch { return true; }
         if (st && raw != null && !raw.trim() && Date.now() - st.mtimeMs > EMPTY_THREAD_GRACE_MS) return remove();
         return true;
       };
@@ -2388,29 +2653,78 @@ async function statScan(ids, pathOf, { until, full = () => false, min = 1 }, eac
 }
 
 /** Any damage in derived state: unparseable lines, no readable open, or a replay error. */
+/**
+ * A thread file that could not be read (the store tags that failure), as opposed to a bug in
+ * derivation or a process-wide fault: running out of file descriptors is not the thread's fault.
+ */
+const isFsError = (e) => !!e && e.iacUnreadable === true && e.code !== 'EMFILE' && e.code !== 'ENFILE';
+/** The list entry for a thread whose file cannot be read: visible and damaged, nothing derived. */
+function unreadableThread(id, e) {
+  const big = e.code === 'ETHREADTOOBIG';
+  return { id, title: big ? `(too large: ${e.size} bytes, cap ${e.max})` : '(unreadable thread)', opener: null, created: null, project: 'unscoped', posts: [], participants: [], waitClears: [], locked: false, closed: false,
+    idle: false, idleSince: null, status: 'unreadable', lastActivity: '1970-01-01T00:00:00.000Z', expiresAt: null, cooldown: null, eventCount: 0,
+    damagedLines: [{ kind: 'read-error', reason: e.code, ...(big ? { size: e.size, max: e.max } : {}) }] };
+}
+/** The write guards' error for a thread they cannot count (threads({ strict })): it names the thread and the way out. */
+function unreadableWriteError(id, e) {
+  const msg = e.code === 'ETHREADTOOBIG'
+    ? `thread ${id} cannot be read: its file is ${e.size} bytes, over the ${e.max}-byte thread file size cap; writes are refused until it is under the cap (run iac verify; the human can raise limits.threadFileMaxBytes in config.json)`
+    : `thread ${id} cannot be read (${e.code}); writes are refused until it is readable again (check its permissions, or run iac verify)`;
+  return Object.assign(new Error(msg), { code: e.code, thread: id, ...(e.code === 'ETHREADTOOBIG' ? { size: e.size, max: e.max } : {}) });
+}
 function damaged(s) { return !!(s.damagedLines?.length || s.status === 'damaged' || s.status === 'unreadable'); }
 
 /**
- * How a wait (post `p` waiting on family `target`) has been taken up in thread `s`: the target's
- * later posts; the instance of the first of them, which claims it; and the first later non-ack
- * post by that same instance, which answers it. Shared by the wait board and the thread timeline.
+ * A test for "q comes after p" in a thread: by position in `order` (the thread's posts in log
+ * order), never by wall clock, which on WSL can step backwards and often repeats a millisecond
+ * (deriveState tolerates both). Only when `p` is not in `order` at all does it fall back to
+ * comparing timestamps.
  */
-function waitResolution(s, p, target) {
-  const later = s.posts.filter((q) => q.author === target && Date.parse(q.ts) > Date.parse(p.ts));
+function followsPost(order, p) {
+  // first occurrence wins: a later signed event reusing a post's id must not move that post
+  const pos = new Map();
+  order.forEach((x, i) => { if (!pos.has(x.id)) pos.set(x.id, i); });
+  const at = pos.get(p.id);
+  if (at === undefined) return (q) => Date.parse(q.ts) > Date.parse(p.ts);
+  return (q) => (pos.get(q.id) ?? -1) > at;
+}
+
+/**
+ * How a wait (post `p` waiting on family `target`) has been taken up in thread `s`: the target's
+ * posts logged after `p`; the instance of the first of them, which claims it; and the first later
+ * non-ack post by that same instance, which answers it. Shared by the wait board and the thread
+ * timeline. `order` is the full post sequence positions are read from, when `s.posts` is a
+ * filtered subset of it (awaitView passes only the posts that verify).
+ */
+function waitResolution(s, p, target, order = s.posts) {
+  const after = followsPost(order, p);
+  const later = s.posts.filter((q) => q.author === target && after(q));
   const claimedBy = later.length ? eventInstance(later[0], s.project) : null;
   const answer = claimedBy ? later.find((q) => q.kind !== 'ack' && eventInstance(q, s.project) === claimedBy) || null : null;
-  return { later, claimedBy, answer };
+  return { later, claimedBy, answer, claimedAt: later.length ? claimTime(later[0], p) : null };
+}
+
+/**
+ * When a claim took effect, in ms, for staleness: its own timestamp, but never earlier than the
+ * wait it claims. Order is the log's, so a claim whose clock stepped back can carry a timestamp
+ * before the wait's; it cannot have been made before the wait existed. NaN when unparseable.
+ */
+function claimTime(claim, p) {
+  const at = Date.parse(claim?.ts); const waited = Date.parse(p?.ts);
+  return Number.isFinite(waited) && at < waited ? waited : at;
 }
 
 /** Passive stale status from signed posts only; first-claim ownership is never reinterpreted. */
-function staleClaim(s, target, { later, claimedBy, answer }, { hours, now, reg, bad }) {
-  if (!claimedBy || answer || reg[target]?.role === 'human' || !Number.isFinite(hours) || hours <= 0) return false;
+function staleClaim(s, target, { later, claimedBy, answer, claimedAt }, { hours, now, reg, bad }) {
+  if (!claimedBy || answer || regEntry(reg, target)?.role === 'human' || !Number.isFinite(hours) || hours <= 0) return false;
   const claim = later[0];
-  const claimedAt = Date.parse(claim?.ts);
   const cutoff = now - hours * 3_600_000;
   // Even a valid claim cannot be stale yet; do not pay for signature verification.
   if (!Number.isFinite(claimedAt) || claimedAt > cutoff) return false;
-  const relevant = s.posts.filter((post) => post.author === target && eventInstance(post, s.project) === claimedBy && Date.parse(post.ts) >= claimedAt);
+  // the claim and the owner's posts logged after it (log order, as in waitResolution); activity
+  // time is the latest timestamp among them, never earlier than claimedAt (see claimTime)
+  const after = followsPost(s.posts, claim);
+  const relevant = s.posts.filter((post) => post.author === target && eventInstance(post, s.project) === claimedBy && (post.id === claim.id || after(post)));
   const invalid = typeof bad === 'function' ? bad(relevant) : bad;
   if (!invalid || invalid.has(claim.id)) return false;
   let latest = claimedAt;

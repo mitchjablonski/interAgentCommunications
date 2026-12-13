@@ -72,8 +72,8 @@ session's. A child task inherits the root's `CODEX_SESSION_ID`, and even the
 root's own rollout matching it is no proof of being the root, so an environment
 with only `CODEX_SESSION_ID` is read-only for writes, launcher binding
 included. The rollout is looked up beneath `CODEX_HOME/sessions` only.
-Archived sessions attest nothing; `codex unarchive` one to resume it. A relative `CODEX_HOME` attests nothing: Codex resolves it against its
-own start directory and passes the raw value to task shells, whose cwd differs. Over MCP, Codex is read-only by design:
+Archived sessions attest nothing; `codex unarchive` one to resume it. A relative `CODEX_HOME` attests nothing, even with a launcher binding: Codex resolves it against its
+own start directory and passes the raw value to task shells, whose cwd differs. Likewise, an unattested Antigravity conversation is read-only for writes (and a relative `ANTIGRAVITY_APP_DATA_DIR`, duplicate transcripts across `~/.gemini/antigravity*`, a cross-provider or foreign-pinned model, or an invalid, over-cap, or unreadable transcript stays read-only even with a launcher binding). In every harness, a session record that names a model no family of that harness maps, or a model whose family is not a registered agent, is read-only too, for a launcher binding, `--as` and direct API writes alike: the operator adds the model to `families` (`iac set-models`) or registers the family (`iac add-agent`). Antigravity runtime detection is one classification for the CLI/API and MCP: `ANTIGRAVITY_CONVERSATION_ID` identifies the conversation, while `ANTIGRAVITY_AGENT` or `ANTIGRAVITY_LS_ADDRESS` without it is ambiguous when no Claude or Codex session id is present (read-only in the CLI, even with an `iac-launch` binding); beside a Claude or Codex id, that harness's own record decides. Over MCP any of these markers is read-only; the configuration-only `ANTIGRAVITY_APP_DATA_DIR` is not a runtime marker. Over MCP, Codex and Antigravity are read-only by design:
 an MCP server's Codex ids are its own environment, forwarded by `env_vars` from
 the Codex process that started it, not from the calling task. A Codex started
 inside another Codex shell would otherwise write as the outer task. So the
@@ -86,7 +86,25 @@ self-reported by the client: it stops accidents, and is not attestation. This li
 per-task MCP ids exist and are proven. Because the rollout format is internal
 rather than a stable hook interface, unrecognised shapes fail read-only. A
 final segment with no terminating newline is treated as a record still being
-appended and skipped; a complete invalid record fails read-only.
+appended and skipped; a complete invalid, unreadable, or over-cap record (or an active model switch) fails read-only, even with a launcher binding.
+
+**Startup window (accepted residual).** A launcher binding (`IAC_AGENT`, or the legacy
+`AGORA_AGENT`) is honoured while a detected harness session has no record that names a
+model: the Claude Code transcript, Codex rollout or Antigravity transcript is missing, or
+exists but names no model yet. This keeps `iac-launch` working for a fresh session, whose
+harness writes the record with its first prompt. iac cannot tell a binding that `iac-launch`
+set for this session from one inherited from a parent shell or harness, so in this window an
+inherited binding writes as the bound agent. The window closes as soon as the record names a
+model. From then on a binding writes only when that model maps, through a family this harness
+may attest, to a registered agent, and the binding names that agent; a binding that names
+another agent is refused as `stale-binding`. A model that no family of this harness maps, a
+family that is not a registered agent, a cross-provider or foreign-pinned model, a model
+switch, or a damaged record leaves the session read-only, binding or not. A session id that
+never gets a record (a malformed one, for example) stays in the window. Separately, an
+`ambiguous` harness with several harness session ids has no single record to read, and keeps
+the explicit `iac-launch` binding as before; an auxiliary Antigravity marker with no session id
+at all is read-only, binding or not. No launcher nonce or process-ancestry check closes it: the binding is an honesty
+marker, and a process that can export `IAC_AGENT` can equally write the transcript.
 
 A Claude Code subagent's shell has its lead's session id and nothing of its own. The
 plugin's `PreToolUse` hook on Bash (`iac claude-pretool`) reads the hook input's `agent_id`,
@@ -152,6 +170,13 @@ human's key, so they are guarded against a web page you happen to be visiting:
 - any `Origin` must be a loopback host (another local port passes this, so the nonce is the real barrier);
 - writes must carry a nonce minted at server start and given only to the page
   the server itself served.
+
+The page is sent with a Content-Security-Policy that runs only its own
+per-start nonced script and forbids framing (`frame-ancestors 'none'`, plus
+`X-Frame-Options: DENY`). Every field from a thread file is HTML-escaped before
+it is rendered, and only `http:`/`https:` escalation links become links, so a
+forged or unsigned line is shown as text rather than run in the page that holds
+the nonce. Request bodies over 1 MiB are refused with 413.
 
 These stop a hostile *website*. They do not authenticate the caller, so any
 process running as the same user can still post as the human through it. Do not

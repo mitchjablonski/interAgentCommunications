@@ -9,6 +9,8 @@ import { Agora } from '../src/api.js';
 import { brief } from '../src/format.js';
 
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
+/** A FileHandle whose close (after its reads, before the read lands) first awaits `beforeClose`. */
+const holdClose = (fh, beforeClose) => new Proxy(fh, { get(t, k) { if (k === 'close') return async () => { await beforeClose(); return t.close(); }; const v = Reflect.get(t, k, t); return typeof v === 'function' ? v.bind(t) : v; } });
 const ENV = { IAC_PROJECT: 'o/r' };
 const CLEAN = { IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '',
   CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '', ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '', IAC_HOOK_RECEIPT_DIR: '', PLUGIN_DATA: '' };
@@ -17,7 +19,7 @@ const CLEAN = { IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE
 async function board(t, n = 3) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-brief-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const a = new Agora(home, { env: ENV, autoSweep: false });
+  const a = new Agora(home, { env: ENV, autoSweep: false, fsync: false });
   a.init({ agents: ['fable', 'opus', 'sol'], human: 'ada' });
   a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, openThreadsPerAgent: 100, familyGlobalPerHour: 100 } });
   const ids = [];
@@ -53,8 +55,8 @@ test('brief derives each thread once per call (one snapshot), whatever passes it
 test('prepareBoardRead files exactly the disk text, and a lock taken later in the process drops it', async (t) => {
   const { home, ids } = await board(t, 2);
   const r = new Agora(home, { env: ENV, autoSweep: false }); r.store.invalidate();
-  const reads = []; const real = fs.readFileSync;
-  fs.readFileSync = function (p, ...rest) { if (String(p).endsWith('.ndjson')) reads.push(path.basename(String(p))); return real.call(this, p, ...rest); };
+  const reads = []; const realOpen = fs.openSync;
+  fs.openSync = function (p, ...rest) { if (String(p).endsWith('.ndjson')) reads.push(path.basename(String(p))); return realOpen.call(this, p, ...rest); };
   try {
     await r.prepareBoardRead();
     const line = brief(r, 'opus', { project: 'o/r', instance: 'opus@o/r' });
@@ -63,12 +65,12 @@ test('prepareBoardRead files exactly the disk text, and a lock taken later in th
     assert.match(line, new RegExp(ids[0]));
     // another process appends a line (raw bytes: nothing in this process hears of it); this
     // process then takes the lock as a writer would
-    const p = r.store.threadPath(ids[0]); fs.appendFileSync(p, real.call(fs, p, 'utf8'));
+    const p = r.store.threadPath(ids[0]); fs.appendFileSync(p, fs.readFileSync(p, 'utf8'));
     assert.equal(r.store.readEvents(ids[0]).length, 1, 'unlocked, the prefetched view stands (as a read taken earlier would)');
     await r.store.withLock(async () => {
       assert.equal(r.store.readEvents(ids[0]).length, 2, 'under the lock the guards read the file as it is now');
     });
-  } finally { fs.readFileSync = real; }
+  } finally { fs.openSync = realOpen; }
 });
 
 test('a prefetch still in flight when this process takes the lock is not filed: the holder reads the disk', async (t) => {
@@ -77,12 +79,12 @@ test('a prefetch still in flight when this process takes the lock is not filed: 
   const r = new Agora(home, { env: ENV, autoSweep: false }); r.store.invalidate();
   const other = new Agora(home, { env: ENV, autoSweep: false });
   // hold X's read open after it has read the file, until the test lets it land
-  const real = fs.promises.readFile; let land; let read;
+  const real = fs.promises.open; let land; let read;
   const inFlight = new Promise((resolve) => { read = resolve; });
-  fs.promises.readFile = async function (p, ...rest) {
-    const text = await real.call(this, p, ...rest);
-    if (String(p).endsWith(`${X}.ndjson`)) { read(); await new Promise((resolve) => { land = resolve; }); }
-    return text;
+  fs.promises.open = async function (p, ...rest) {
+    const fh = await real.call(this, p, ...rest);
+    if (!String(p).endsWith(`${X}.ndjson`)) return fh;
+    return holdClose(fh, async () => { read(); await new Promise((resolve) => { land = resolve; }); });
   };
   try {
     const prefetch = r.prepareBoardRead();
@@ -93,7 +95,7 @@ test('a prefetch still in flight when this process takes the lock is not filed: 
       land(); await prefetch;
       assert.equal(r.store.readEvents(X).length, 2, 'the holder reads X as it is on disk, not the text read before the append');
     });
-  } finally { fs.promises.readFile = real; }
+  } finally { fs.promises.open = real; }
 });
 
 test('snapshot reads the clock once for a whole brief: a wait expiring between readings is judged at one instant', async (t) => {

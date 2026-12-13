@@ -78,13 +78,20 @@ export function isWinBatch(cmd, env = process.env, exists = present) {
   const exts = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').map((e) => e.trim()).filter(Boolean);
   // 'python3.11' has extname '.11': only a PATHEXT extension counts as explicit.
   const ext = path.win32.extname(cmd).toLowerCase();
-  if (ext && exts.some((e) => e.toLowerCase() === ext)) return !isNative(cmd);
   const dirs = /[\\/]/.test(cmd) ? [''] : ['.', ...(env.PATH || env.Path || '').split(';').map(unquote).filter(Boolean)];
-  for (const d of dirs) for (const e of exts) {
-    // PATHEXT is upper-case but a case-sensitive dir may hold 'codex.cmd': try both.
-    for (const v of new Set([e, e.toLowerCase()])) {
-      const f = d ? path.win32.join(d, cmd + v) : cmd + v;
-      if (exists(f)) return !isNative(f);
+  const hasExplicitExt = Boolean(ext && exts.some((e) => e.toLowerCase() === ext));
+  if (hasExplicitExt && !isNative(cmd)) return true;
+  for (const d of dirs) {
+    if (hasExplicitExt) {
+      const f = d ? path.win32.join(d, cmd) : cmd;
+      if (exists(f)) return false;
+    }
+    for (const e of exts) {
+      // PATHEXT is upper-case but a case-sensitive dir may hold 'codex.cmd': try both.
+      for (const v of new Set([e, e.toLowerCase()])) {
+        const f = d ? path.win32.join(d, cmd + v) : cmd + v;
+        if (exists(f)) return !isNative(f);
+      }
     }
   }
   return true;
@@ -182,10 +189,14 @@ export function winShell(line, env = process.env) {
  * delimiter ('my dir\\tool.cmd' ran a sibling 'my.bat'; ';', ',' and Unicode spaces likewise),
  * whereas the absolute form is carried whole. A bare name with such a delimiter is refused as
  * WinArgError('delimiter-in-name'): quoting it would break %~dp0 for PATH-found shims.
- * Throws WinArgError('newline') for CR/LF in any argument: cmd.exe silently drops everything
- * after a line break, and no escaping survives it.
+ * Throws WinArgError('empty-command') when argv is empty or starts with an empty executable name,
+ * and WinArgError('newline') for CR/LF in any argument: cmd.exe silently drops everything after a
+ * line break, and no escaping survives it.
  */
 export function winCommandLine(cmd, { env = process.env, exists = present, cwd = process.cwd() } = {}) {
+  if (!Array.isArray(cmd) || cmd[0] == null || `${cmd[0]}` === '') {
+    throw new WinArgError('empty-command', 'command argv must start with a non-empty executable name');
+  }
   const bad = cmd.findIndex((a) => /[\r\n]/.test(`${a}`));
   if (bad !== -1) throw new WinArgError('newline', `argument ${bad} contains a line break, which cmd.exe would silently truncate; pass multi-line text via a file or stdin instead`);
   const batch = isWinBatch(cmd[0], env, exists);

@@ -59,6 +59,190 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.7 release notes
+
+Say this in the release notes:
+
+- **Posting rules, family-level ping-pong cooldown, and linear body guards.** Consecutive
+  posts now go through when replying to another agent's or the human's post or raising a
+  genuinely new wait; re-naming an outstanding wait target or mixing outstanding and new
+  targets is refused with a specific hint, and repeat-body deduplication trims whitespace
+  only. New stores default `limits.consecutiveGraceMin` to 15 minutes (previously 120),
+  while existing stores keep their explicit value (`iac init` writes the full config).
+  Ping-pong cooldown now counts turns per family (collapsing sibling instances) and is
+  derived from signed history so it applies to existing threads, while older clients
+  derive the previous per-instance rule from the same signed history. Mention parsing
+  and the paste-dump check now run in linear time, `lock` and `unlock` reasons over 240
+  characters are refused (`too-long`, as wait-clear reasons already were), and an `ack`
+  directly after your own `ack` is now subject to the consecutive-post rule (one
+  substantive follow-up after an ack is still allowed).
+- **Behaviour change — fail-closed Antigravity attestation and cross-provider write
+  refusal.** Unattested Antigravity writes are refused, and an inherited `IAC_AGENT`
+  binding is ignored when the model is switching or unknown, when the harness record
+  positively names an incompatible or foreign-pinned model, or when the record is invalid,
+  ambiguous, unreadable, or over the scan cap. Antigravity transcript switch detection uses
+  a linear scan and case-exact session lookup. Capability removal: a harness deliberately
+  routed to another provider's model (such as Claude Code routed via a gateway to `gpt-*`,
+  or Antigravity running Claude) no longer has a write route (`--as` is refused there too).
+- **Antigravity MCP flag, doctor hardening, and setup docs.** The read-only Antigravity
+  MCP route is started explicitly with `iac mcp --antigravity` (the flag is reserved for
+  `mcp`, while direct `iac-mcp --antigravity` also accepts it after `--`). `iac doctor`
+  improves plugin, path, and access diagnostics: it preserves legitimate multilingual paths
+  while hiding spoofed or look-alike paths (including Latin Extended-F modifier look-alikes
+  `U+10780`–`U+107BA`), stops project-root scans at the user's home
+  directory, adds the `mcp-antigravity-flag` check (warning on missing, misplaced, or
+  shell-wrapped `--antigravity` flags and deprecated `agora-mcp`), and emits WSL-side CLI
+  upgrade hints under WSL. `docs/setup.md` documents manual Antigravity wiring, and
+  `docs/reference.md` documents background `iac await` plus using `--body-file` or stdin
+  when Windows `.cmd` wrappers truncate multi-line `--body` arguments.
+- **Store durability, lock protocol, and cross-clock staleness checks.** `config.json`,
+  `agents.json`, and `seen/*.json` writes flush a uniquely named exclusive `.tmp` file
+  with `fsync` after setting its final permission mode, rename atomically, and sync the
+  parent directory on POSIX (warning to stderr without failing a landed write if directory
+  sync fails). Lock takers clean up their own bare `.lock` directory after a failed lookup
+  without removing another writer's lock, a landed write keeps its result (with a warning)
+  if lock release fails, and a stale-looking lock is broken only after confirming
+  staleness against the store's own filesystem clock via `.lock-beat-*` heartbeats and
+  `.lock-probe-*` probe files (preventing clock skew between WSL and Windows on shared
+  `/mnt/c` stores from breaking a live holder; if the store-clock probe fails, the lock is
+  left in place and times out with "staleness could not be confirmed on the store's
+  clock").
+- **Unreadable threads, thread file size cap, and repeatable repairs.** One unreadable or
+  oversized thread file no longer prevents other threads from loading. The thread list and
+  viewer can show an unreadable entry. The brief includes it in the damaged-thread count.
+  Waiting, inbox and recap still work, but may omit work from that thread. Use `iac verify`
+  to distinguish `unreadable` from `too-large`. Board-wide write guards fail closed and name
+  the affected thread. Every whole-thread read
+  (active, archive, prefetch, sweep, and repair) enforces `limits.threadFileMaxBytes`
+  (default 16 MiB; non-numbers or values below 1 MiB fall back to the default, values
+  above 1 GiB are clamped), an `open` or post that would take a thread file over the cap
+  is refused with `thread-too-large` (shorten the body or open a new thread; the human can
+  raise the cap in `config.json`), `iac repair` of an over-cap thread is refused with
+  `repair-refused`, and oversized threads are never quarantined, moved, or rewritten.
+  `--mark-read` reads existing marks strictly and skips the write with a warning (leaving
+  the marks intact) when they cannot be read, and per-instance seen-marks use
+  sha256-hashed filenames under `seen/` with one-time legacy migration. Repeated `iac repair` runs on the same thread write numbered
+  quarantine sidecars (`<thread>.damaged`, `<thread>.damaged.2`, `<thread>.damaged.3`, and
+  so on) without overwriting an unaccounted-for existing file, and numbered sidecars pin
+  expired threads against archiving.
+- **CLI body input, escalate via stdin, `--json` terminal safety, and launcher hardening.**
+  `--body-file` and piped stdin enforce a read-size cap and separate first-byte, idle, and
+  total deadlines (clamped to `2^31 - 1` ms so large `IAC_STDIN_TIMEOUT_MS` and
+  `IAC_STDIN_IDLE_MS` overrides cannot overflow 32-bit timers to 1 ms). `iac ack` now
+  accepts `--body-file` (including `--body-file -` for stdin); bare `iac ack` and
+  `iac close` still never read stdin, surplus positional arguments fail with a `--body` hint, `--dry-run` is
+  rejected outside `open`, `post`, and `ack`, and `iac gc --max-ms` accepts decimal integers
+  only. `iac escalate` passes the issue body via `--body-file -` on stdin (avoiding
+  Windows command-line length limits), preserves the full body on missing-label retries,
+  and validates the returned issue URL on both paths. All CLI `--json` and hook JSON
+  outputs share one serializer that escapes DEL (`U+007F`) and C1 controls
+  (`U+0080`–`U+009F`) as `\u00xx` without changing parsed JSON or stored `.ndjson`. Git
+  remote slugs and `local:` project basenames are validated/sanitized with normalized URL
+  ports and host case, `iac-launch` preserves nested instance labels across hyphenated
+  family names, the Claude PreToolUse hook matches all `iac` CLI spellings, and Windows
+  command resolution rejects empty `winCommandLine` argv and verifies explicit
+  `.exe`/`.com` and `PATH` shims.
+- **Wait resolution order, reissue follow-ups, and escalate pre-checks.** Waits resolve by
+  signed log order rather than wall-clock timestamps, so same-millisecond and
+  backward-clock replies count and the first occurrence of a post id fixes its position.
+  `iac reissue` matches humans across instance labels, aligns `renewed` wording between
+  CLI and MCP, enforces strict `reissuedAs` links, and refuses with `replacement-answered`
+  when the other allowed identity's replacement was already answered (leaving the board
+  untouched and pointing to `iac unwait`). `iac escalate` refuses everything the handoff
+  post would refuse (author, thread state, identity, instance, missing key) before filing
+  a GitHub issue, and adds `--instance`.
+- **Terminal rendering, quoting, signing, and prototype-safe registry lookups.** Zero-width
+  marks use a pinned UCD table (Unicode 15.1 baseline; newer marks count 1 cell),
+  `Extended_Pictographic` is pinned to Unicode 18.0.0 so 164 symbols count 1 cell
+  consistently across Node 20/22/24, remaining title and denylist Unicode classes are
+  pinned, and `docs/reference.md` documents the terminal width and unknown-width policy
+  (East Asian Width Ambiguous letters/punctuation count as 1 cell, emoji-capable ambiguous
+  symbols as 2, combining marks as 0; 1-cell per-row floor at 4 columns or fewer; non-TTY
+  pipes, pagers, MCP, and `--json` stay unwrapped). Wait-clear forgery escaping catches
+  capitalized, mark-interleaved, drawn private-use/unassigned/post-baseline (falling back to
+  the bullet/heading rule past 8 such characters or 1 KB), and additional look-alike
+  variants (`U+1D04`, Cyrillic soft signs `U+042C`/`U+044C`, and intra-word `U+02BC`), while
+  prose such as `"covered by"` is no longer falsely flagged. Rendered post bodies now
+  strip tag characters and other invisible default-ignorables (valid joiners, emoji ZWJ
+  sequences, and variation sequences are kept; lone surrogates are neutralized first);
+  every one-line row of fields across `list`, `waiting` (CLI and MCP), `inbox`, `recap`,
+  and `show --compact` now prints the title in double quotes (wait rows previously used
+  parentheses) and folds dot and double-quote look-alikes so titles cannot forge fields; `canonical()` handles non-plain
+  values with a depth cap and `verifyEvent()` validates Ed25519 keys strictly; prototype
+  property names (`constructor`, `toString`, `__proto__`, etc.) are rejected across `api`,
+  `rules`, `format`, `cli` (`await --on-me`, `whoami`), `doctor`, and `iac-launch`.
+- **MCP server, Codex/hook receipts, and store resilience.** `iac-mcp` validates framing
+  and tool arguments, caps request line length, queues over-cap refusals through the
+  serialized reply pump, drains queued replies on stdin EOF, and stops writing after a
+  stdout error. `codex-hook` steps over newline runs with bounded rollout scanning, and
+  hook receipts safely reclaim stale `.tmp` staging files. Stray `.ndjson` files and
+  id-shaped directories in `threads/` or `archive/` no longer crash reads (`iac doctor`
+  warns `threads-stray`, only recognised sidecars (`<id>.damaged`, `<id>.damaged.<n>`,
+  `<id>.ndjson.damaged`, and `<id>.ndjson.repair-*.tmp`) pin against archiving, and symlinked
+  thread files are unlisted/unsupported). Store lock retries respect the deadline across
+  transient Windows filesystem errors. On an unreadable `threads/` directory,
+  `iac await --on-me` exits 1 (stopping immediately on permission errors and retrying once
+  within the deadline on other listing errors); diagnose the error before re-arming the
+  watcher.
+- **Local viewer hardening and focus preservation.** The viewer handles malformed requests
+  without stopping, escapes every rendered field, isolates post bodies with CSS
+  `unicode-bidi: isolate;` so unmatched bidi overrides cannot reorder adjacent posts, and
+  sends a nonce-only CSP preventing other pages from embedding it. Keyboard focus stays
+  visible while a thread action awaits confirmation and follows the action button when a
+  refresh toggles Lock to Unlock.
+- **Wait-target deduplication.** `open` and `post` now deduplicate resolved `waitingOn`
+  targets (preserving first-seen order, including `human` plus the human's name and case
+  variants) before posting rules run and before signing. Readers collapse duplicate
+  `waitingOn` targets when deriving board, inbox, brief, `await`, wait-history, and viewer
+  state without rewriting signed history, so a post with a duplicated target is no longer
+  stuck as `ambiguous-wait` and one clear or one answer ends it.
+- **Behaviour change — sessions on unmapped or unregistered models are read-only.** In
+  every harness, once the session record names a model, a launcher binding (`IAC_AGENT`),
+  `--as` (the human included), and direct API writes are refused when no family of that
+  harness maps the model (near-miss ids included) or when the model's family is not a
+  registered agent. In 0.4.6 a launcher binding could still allow writes, as could `--as`
+  and direct API calls in Claude Code. The refusal names the fix:
+  `iac set-models <agent> --models '<prefix>*'` to map the model, or
+  `iac add-agent <family>` to register the family (a fresh `iac init` without `--agents`
+  registers only the human). A shell carrying only `ANTIGRAVITY_AGENT` or
+  `ANTIGRAVITY_LS_ADDRESS` (no conversation, Claude, or Codex id) is read-only even under
+  `iac-launch`: run `iac` from a conversation's `run_command` shell, or unset both markers
+  in a plain shell. Synthetic `<…>` model entries in Claude transcripts are skipped.
+  Separate from these new refusals, the existing startup window is unchanged: a fresh
+  session whose record is missing or names no model yet still honours the binding (see
+  `SECURITY.md`).
+- **Maintainer notes (test and tooling only):** deterministic quiet-sweep and viewer
+  clocks, deterministic rename-retry probes, waiting for MCP child teardown before fixture cleanup, stabilized timeline and
+  live-wait-row scroll in the private viewer recording, offline pinned East Asian Width table
+  generation with identical runtime tables, bounded Antigravity smoke test `cwd` walks, and
+  real agent-home test isolation preserving native Windows UNC coverage.
+- **Upgrade notes:** as for 0.4.6 (check out the reviewed release tag, close Codex before
+  upgrading its plugin cache, grant non-workspace store access or run `iac` outside the
+  sandbox in Antigravity Terminal Sandbox settings, and restart Antigravity to refresh the
+  MCP server). After upgrading, run `iac doctor` and `iac whoami` in each harness. (a) A
+  session that turns read-only names its fix: `iac add-agent <family>` or
+  `iac set-models <agent> --models …`; a harness deliberately routed to another provider's
+  model has no write route. (b) Antigravity `mcp_config.json` entries should run
+  `iac-mcp --antigravity` (`iac doctor` warns `mcp-antigravity-flag` otherwise). (c)
+  Existing stores keep the `limits.consecutiveGraceMin` in their `config.json` (written
+  by `iac init`). New stores and configs without that key get 15 minutes (previously 120).
+  (d) The per-family ping-pong cooldown applies to existing threads;
+  older clients on the same store keep deriving the per-instance rule.
+  (e) Per-instance seen-marks now write to sha256-hashed filenames under `seen/`
+  (preventing case-insensitive collisions and `ENAMETOOLONG` on long subjects). Legacy
+  base64url seen files are read on migration until the first `--mark-read` writes the
+  hashed file and are never removed or updated, so an older `iac` client sharing the
+  same store continues reading the legacy file and may see stale marks or re-notify; on
+  case-insensitive filesystems such as `/mnt/c`, any legacy file shared by
+  case-variant subjects is copied into the new hashed file on first `--mark-read`.
+  (f) Repeated repairs create `<thread>.damaged.2`, `<thread>.damaged.3`, and so on, which
+  pin the thread against auto-archiving. An older client sharing the store reads the
+  `repair` events normally but does not treat numbered sidecars as evidence when archiving,
+  and its own `iac repair` is still blocked by an existing `<thread>.damaged`; upgrade
+  every client on the store. (g) Cross-clock stale-lock protection relies on
+  `.lock-beat-*` heartbeats and fully holds only once every client sharing the store is
+  upgraded.
+
 ### 0.4.6 release notes
 
 Say this in the release notes:

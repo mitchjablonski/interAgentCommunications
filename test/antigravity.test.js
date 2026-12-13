@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { Agora, HARNESSES, Rejected } from '../src/api.js';
-import {
-  antigravityIdentity, antigravityHookSession, antigravityHookSessionDetail,
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Agora, HARNESSES, Rejected, resolveIdentity } from '../src/api.js';
+import { codexRolloutIdentity, codexHookSessionDetail } from '../src/codex-hook.js';
+import { antigravityIdentity, antigravityHookSession, antigravityHookSessionDetail,
   antigravityTranscriptPath, findAntigravityTranscriptDetail, scanAntigravityTranscript,
 } from '../src/antigravity.js';
 import { agyHook } from '../src/cli.js';
@@ -23,6 +23,7 @@ const MCP_BIN = path.join(ROOT, 'bin', 'iac-mcp.js');
 
 const CLEAN = {
   IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE: '',
+  IAC_PROJECT: '', AGORA_PROJECT: '', IAC_KEY: '', AGORA_KEY: '',
   CODEX_THREAD_ID: '', CODEX_SESSION_ID: '',
   CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '',
   ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '',
@@ -30,10 +31,23 @@ const CLEAN = {
   IAC_DOCTOR_WSL_USERS: '', IAC_DOCTOR_MANAGED_SETTINGS: '',
 };
 
+function isolateKeyEnv(t) {
+  const saved = { IAC_KEY: process.env.IAC_KEY, AGORA_KEY: process.env.AGORA_KEY };
+  delete process.env.IAC_KEY;
+  delete process.env.AGORA_KEY;
+  t?.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
 function freshStore(t) {
+  isolateKeyEnv(t);
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-store-'));
   t?.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const a = new Agora(home, { env: { IAC_PROJECT: 'o/r' }, autoSweep: false });
+  const a = new Agora(home, { env: { IAC_PROJECT: 'o/r' }, autoSweep: false, fsync: false });
   a.init({ agents: ['fable', 'opus', 'sol', 'gemini', 'flash'], human: 'ada' });
   a.setFamilyModels('gemini', ['gemini-4-pro*', 'gemini-4-carbon*']);
   a.setFamilyHarness('gemini', 'antigravity');
@@ -423,6 +437,9 @@ test('Antigravity MCP is read-only by design across --antigravity, clientInfo, a
     as: 'ada', project: 'o/r', title: 'mcp read test', body: 'waiting', waitingOn: ['gemini'],
   });
   const s = fakeAgySession(t, { models: ['gemini-4-pro'] });
+  // the servers' doctor looks for ~/.claude, ~/.codex and ~/.gemini: give it an empty synthetic home, never the real one
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-mcp-home-'));
+  t.after(() => fs.rmSync(emptyHome, { recursive: true, force: true }));
 
   const cases = [
     { name: '--antigravity flag with static IAC_AGENT', args: ['--antigravity'], env: { ...CLEAN, IAC_HOME: home, IAC_AGENT: 'gemini' }, init: {}, preInitReadOnly: true },
@@ -438,7 +455,7 @@ test('Antigravity MCP is read-only by design across --antigravity, clientInfo, a
   ];
 
   for (const entry of cases) {
-    const proc = spawn(process.execPath, [MCP_BIN, ...entry.args], { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...entry.env } });
+    const proc = spawn(process.execPath, [MCP_BIN, ...entry.args], { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, HOME: emptyHome, USERPROFILE: emptyHome, ...entry.env } });
     let buf = ''; let seq = 0; const pending = new Map();
     proc.stderr.resume();
     proc.stdout.setEncoding('utf8');
@@ -490,7 +507,7 @@ test('Antigravity MCP is read-only by design across --antigravity, clientInfo, a
   // Negative control: unrelated `agyle-editor` client with launcher binding and config-only ANTIGRAVITY_APP_DATA_DIR stays writable.
   {
     const proc = spawn(process.execPath, [MCP_BIN], {
-      env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...CLEAN, IAC_HOME: home, IAC_AGENT: 'fable', ANTIGRAVITY_APP_DATA_DIR: s.appDir },
+      env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, HOME: emptyHome, USERPROFILE: emptyHome, ...CLEAN, IAC_HOME: home, IAC_AGENT: 'fable', ANTIGRAVITY_APP_DATA_DIR: s.appDir },
     });
     let buf = ''; let seq = 0; const pending = new Map();
     proc.stderr.resume();
@@ -784,4 +801,1165 @@ test('doctor, paths, and resolveHomeWhy: healthy Antigravity setup is ok, hook c
     onLocalCfgRead = null;
     fs.readFileSync = origReadFileSync;
   }
+});
+
+test('Antigravity direct API writes fail closed across write paths when unattested', async (t) => {
+  const { a, home } = freshStore(t);
+  const seeded = await a.open({ as: 'fable', project: 'o/r', title: 'seed', body: 'need gemini', waitingOn: ['gemini'] });
+  const expectRejected = async (promise, code) => {
+    await assert.rejects(promise, (e) => e instanceof Rejected && e.code === code);
+  };
+
+  // 1. Direct Agora API writes in unattested Antigravity envs fail closed (including writing as human).
+  const freshTurn = fakeAgySession(t, { id: 'conv-fresh', models: [] });
+  const unattestedFresh = new Agora(home, { env: { ...CLEAN, ...freshTurn.env, IAC_PROJECT: 'o/r' }, autoSweep: false });
+  assert.equal(unattestedFresh.identity().agent, null);
+  await expectRejected(unattestedFresh.open({ as: 'gemini', project: 'o/r', title: 'bypass', body: 'x' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.open({ as: 'ada', project: 'o/r', title: 'human bypass', body: 'x' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.post({ as: 'gemini', thread: seeded.thread, kind: 'answer', body: 'x' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.close({ as: 'fable', thread: seeded.thread, body: 'x' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.clearWait({ as: 'fable', thread: seeded.thread, reason: 'x' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.reissue({ as: 'fable', thread: seeded.thread }), 'unattested-identity');
+  await expectRejected(unattestedFresh.lock({ as: 'ada', thread: seeded.thread, reason: 'lock' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.setProject({ as: 'ada', thread: seeded.thread, project: 'o/other' }), 'unattested-identity');
+  await expectRejected(unattestedFresh.repair({ as: 'ada', thread: seeded.thread }), 'unattested-identity');
+  let createIssueCalls = 0;
+  await expectRejected(
+    unattestedFresh.escalate({
+      as: 'ada', thread: seeded.thread, repo: 'o/r',
+      createIssue: async () => { createIssueCalls++; return 'https://tracker.example.org/item/1'; },
+    }),
+    'unattested-identity',
+  );
+  assert.equal(createIssueCalls, 0, 'unattested Antigravity escalate must fail closed before calling createIssue');
+
+  for (const model of ['claude-opus-5', 'gpt-6-sol', 'gemini-unmapped-9']) {
+    const unmapped = fakeAgySession(t, { models: [model] });
+    const client = new Agora(home, { env: { ...CLEAN, ...unmapped.env, IAC_PROJECT: 'o/r' }, autoSweep: false });
+    await expectRejected(client.open({ as: 'gemini', project: 'o/r', title: 'unmapped', body: 'x' }), 'unattested-identity');
+  }
+
+  const missingConv = new Agora(home, {
+    env: { ...CLEAN, HOME: freshTurn.home, USERPROFILE: freshTurn.home, ANTIGRAVITY_APP_DATA_DIR: freshTurn.appDir, ANTIGRAVITY_CONVERSATION_ID: 'conv-missing', IAC_PROJECT: 'o/r' },
+    autoSweep: false,
+  });
+  await expectRejected(missingConv.open({ as: 'gemini', project: 'o/r', title: 'missing', body: 'x' }), 'unattested-identity');
+});
+
+test('resolveIdentity ignores inherited IAC_AGENT on unattestable, ambiguous, or damaged session records', async (t) => {
+  const { a, home } = freshStore(t);
+  const freshTurn = fakeAgySession(t, { id: 'conv-fresh-bound', models: [] });
+  const expectRejected = async (promise, code) => {
+    await assert.rejects(promise, (e) => e instanceof Rejected && e.code === code);
+  };
+
+  // 2. Inherited IAC_AGENT / AGORA_AGENT fails closed on unattestable, ambiguous-transcript, and modelProblem states.
+  // (a) Antigravity relative ANTIGRAVITY_APP_DATA_DIR + IAC_AGENT
+  const relAgy = new Agora(home, {
+    env: { ...CLEAN, HOME: freshTurn.home, USERPROFILE: freshTurn.home, ANTIGRAVITY_CONVERSATION_ID: freshTurn.id, ANTIGRAVITY_APP_DATA_DIR: 'rel/agy', IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' },
+    autoSweep: false,
+  });
+  assert.equal(relAgy.identity().agent, null);
+  assert.equal(relAgy.identity().source, null);
+  assert.match(relAgy.identity().reason, /relative path/);
+  assert.match(relAgy.identity().reason, /IAC_AGENT=gemini ignored/);
+  const whoamiRel = spawnSync(process.execPath, [BIN, '--home', home, 'whoami'], {
+    env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...CLEAN, HOME: freshTurn.home, USERPROFILE: freshTurn.home, ANTIGRAVITY_CONVERSATION_ID: freshTurn.id, ANTIGRAVITY_APP_DATA_DIR: 'rel/agy', IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' },
+    encoding: 'utf8',
+  });
+  assert.equal(whoamiRel.status, 0, whoamiRel.stderr);
+  assert.match(whoamiRel.stdout, /why: .*IAC_AGENT=gemini ignored/);
+  assert.throws(() => relAgy.identity({ explicit: 'gemini' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+  await expectRejected(relAgy.open({ as: 'gemini', project: 'o/r', title: 'rel-agy', body: 'x' }), 'unattested-identity');
+
+  // (b) Codex relative CODEX_HOME + IAC_AGENT (while CODEX_SESSION_ID rootOnly keeps read-only launcher reporting)
+  const relCodex = new Agora(home, {
+    env: { ...CLEAN, CODEX_THREAD_ID: '019a0000-0000-7000-8000-000000000001', CODEX_HOME: 'rel/codex', IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' },
+    autoSweep: false,
+  });
+  assert.equal(relCodex.identity().agent, null);
+  assert.match(relCodex.identity().reason, /relative path/);
+  assert.throws(() => relCodex.identity({ explicit: 'sol' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+  await expectRejected(relCodex.open({ as: 'sol', project: 'o/r', title: 'rel-codex', body: 'x' }), 'unattested-identity');
+
+  const rootOnlyCodex = new Agora(home, {
+    env: { ...CLEAN, CODEX_SESSION_ID: '019a0000-0000-7000-8000-000000000002', IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' },
+    autoSweep: false,
+  });
+  assert.equal(rootOnlyCodex.identity().agent, 'sol');
+  assert.equal(rootOnlyCodex.identity().source, 'launcher');
+  assert.equal(rootOnlyCodex.identity().rootOnly, true);
+  await expectRejected(rootOnlyCodex.open({ as: 'sol', project: 'o/r', title: 'root-only', body: 'x' }), 'unattested-identity');
+
+  // (c) Ambiguous Antigravity transcript across surfaces + AGORA_AGENT
+  const multiRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-ambig-bound-'));
+  t.after(() => fs.rmSync(multiRoot, { recursive: true, force: true }));
+  fakeAgySession(t, { id: 'conv-dup', surface: 'antigravity', root: multiRoot, withAppDir: false });
+  fakeAgySession(t, { id: 'conv-dup', surface: 'antigravity-ide', root: multiRoot, withAppDir: false });
+  const ambigAgy = new Agora(home, {
+    env: { ...CLEAN, HOME: multiRoot, USERPROFILE: multiRoot, ANTIGRAVITY_CONVERSATION_ID: 'conv-dup', AGORA_AGENT: 'gemini', IAC_PROJECT: 'o/r' },
+    autoSweep: false,
+  });
+  assert.equal(ambigAgy.identity().agent, null);
+  assert.match(ambigAgy.identity().reason, /multiple session records/);
+  assert.match(ambigAgy.identity().reason, /AGORA_AGENT=gemini ignored/);
+  assert.throws(() => ambigAgy.identity({ explicit: 'gemini' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+  await expectRejected(ambigAgy.open({ as: 'gemini', project: 'o/r', title: 'ambig', body: 'x' }), 'unattested-identity');
+
+  // (d) Antigravity invalid-record + IAC_AGENT
+  const badRec = fakeAgySession(t, { id: 'conv-bad-rec', models: [] });
+  fs.appendFileSync(badRec.file, JSON.stringify({ type: 'PLANNER_RESPONSE', model: '' }) + '\n');
+  const badRecAgy = new Agora(home, { env: { ...CLEAN, ...badRec.env, IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' }, autoSweep: false });
+  assert.equal(badRecAgy.identity().agent, null);
+  assert.match(badRecAgy.identity().reason, /newest complete record/);
+  assert.throws(() => badRecAgy.identity({ explicit: 'gemini' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+  await expectRejected(badRecAgy.open({ as: 'gemini', project: 'o/r', title: 'bad-rec', body: 'x' }), 'unattested-identity');
+
+  // (e) Antigravity unreadable transcript + IAC_AGENT (and todo does not advise iac-launch)
+  const expectedTranscript = antigravityTranscriptPath('conv-bad-rec', badRec.env);
+  assert.ok(expectedTranscript, 'locator resolves canonical transcript path');
+  const canonicalReal = (p) => {
+    try { return process.platform === 'win32' ? fs.realpathSync.native(String(p)) : fs.realpathSync(String(p)); }
+    catch { return path.resolve(String(p)); }
+  };
+  const targetReal = canonicalReal(expectedTranscript);
+  const origOpenSync = fs.openSync;
+  let injectedReads = 0;
+  fs.openSync = function (p, ...rest) {
+    if (canonicalReal(p) === targetReal) {
+      injectedReads++;
+      const err = new Error('EACCES: permission denied');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origOpenSync.call(this, p, ...rest);
+  };
+  try {
+    const unreadId = badRecAgy.identity();
+    assert.ok(injectedReads > 0, 'injected transcript read failure was reached');
+    assert.equal(unreadId.agent, null);
+    assert.match(unreadId.reason, /could not be read/);
+    assert.doesNotMatch(unreadId.todo, /iac-launch/);
+    assert.throws(() => badRecAgy.identity({ explicit: 'gemini' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+    await expectRejected(badRecAgy.open({ as: 'gemini', project: 'o/r', title: 'unreadable', body: 'x' }), 'unattested-identity');
+  } finally {
+    fs.openSync = origOpenSync;
+  }
+
+  // (f) Codex invalid-record rollout + duplicate rollout + IAC_AGENT
+  const codexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-codex-bad-rec-'));
+  t.after(() => fs.rmSync(codexDir, { recursive: true, force: true }));
+  const codexTid = '019a0000-0000-7000-8000-000000000009';
+  const rolloutDir = path.join(codexDir, 'sessions', '2026', '12', '02');
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const rolloutFile = path.join(rolloutDir, `rollout-2026-12-02T00-00-00-${codexTid}.jsonl`);
+  fs.writeFileSync(rolloutFile, `{"type":"session_meta","payload":{"id":"${codexTid}"}}\n{"type":"turn_context","payload":{"model":""}}\n`);
+  const badCodex = new Agora(home, { env: { ...CLEAN, CODEX_HOME: codexDir, CODEX_THREAD_ID: codexTid, IAC_AGENT: 'sol', IAC_PROJECT: 'o/r' }, autoSweep: false });
+  assert.equal(badCodex.identity().agent, null);
+  assert.match(badCodex.identity().reason, /newest complete record/);
+  assert.throws(() => badCodex.identity({ explicit: 'sol' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+  await expectRejected(badCodex.open({ as: 'sol', project: 'o/r', title: 'bad-codex', body: 'x' }), 'unattested-identity');
+
+  fs.writeFileSync(rolloutFile, `{"type":"session_meta","payload":{"id":"${codexTid}"}}\n{"type":"turn_context","payload":{"model":"gpt-6-sol"}}\n`);
+  fs.copyFileSync(rolloutFile, path.join(rolloutDir, `rollout-2026-12-02T01-00-00-${codexTid}.jsonl`));
+  assert.equal(badCodex.identity().agent, null);
+  assert.match(badCodex.identity().reason, /multiple rollouts/);
+  assert.throws(() => badCodex.identity({ explicit: 'sol' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+  await expectRejected(badCodex.open({ as: 'sol', project: 'o/r', title: 'dup-codex', body: 'x' }), 'unattested-identity');
+
+  // (g) scan-cap modelProblem + IAC_AGENT fails closed and does not advise iac-launch
+  const scanCapHarness = { harness: 'antigravity', session: 'conv-cap', transcript: badRec.file, model: null, modelProblem: 'scan-cap' };
+  const scanCapId = resolveIdentity({
+    env: { ...CLEAN, IAC_AGENT: 'gemini' },
+    config: a.config(),
+    registry: a.registry(),
+    harness: scanCapHarness,
+  });
+  assert.equal(scanCapId.agent, null);
+  assert.match(scanCapId.reason, /IAC_AGENT=gemini ignored/);
+  assert.doesNotMatch(scanCapId.todo, /iac-launch/);
+  assert.throws(() => resolveIdentity({ explicit: 'gemini', env: { ...CLEAN, IAC_AGENT: 'gemini' }, config: a.config(), registry: a.registry(), harness: scanCapHarness }),
+    (e) => e instanceof Rejected && e.code === 'identity-override');
+
+  // (h) Codex directory scan-budget exhaustion is distinguished from duplicate rollouts
+  const budgetCodexHarness = { harness: 'codex', session: codexTid, rollout: null, model: null, transcriptProblem: 'scan-budget' };
+  const budgetId = resolveIdentity({
+    env: { ...CLEAN, IAC_AGENT: 'sol' },
+    config: a.config(),
+    registry: a.registry(),
+    harness: budgetCodexHarness,
+  });
+  assert.equal(budgetId.agent, null);
+  assert.match(budgetId.reason, /no single rollout could be identified.*directory scan budget/);
+  assert.doesNotMatch(budgetId.reason, /multiple rollouts/);
+  assert.match(budgetId.reason, /IAC_AGENT=sol ignored/);
+  assert.match(budgetId.todo, /leave session history intact/);
+  assert.doesNotMatch(budgetId.todo, /remove|delete|prune/i);
+  assert.match(badCodex.identity().todo, /leave session history intact/);
+  assert.doesNotMatch(badCodex.identity().todo, /remove|delete|prune/i);
+
+  // (h2) Positively incompatible current models (cross-provider prefix and foreign harness pin) disregard IAC_AGENT,
+  // while valid attested writes and fresh-launch sessions without a model record keep working.
+  a.setFamilyModels('sol', ['gpt-6-sol', 'my-sol-*']);
+  a.setFamilyHarness('sol', 'codex');
+  for (const incompatibleSlug of ['claude-opus-5', 'gpt-6-sol', 'my-sol-6']) {
+    const crossSess = fakeAgySession(t, { models: [incompatibleSlug] });
+    const crossBound = new Agora(home, { env: { ...CLEAN, ...crossSess.env, IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' }, autoSweep: false });
+    const crossId = crossBound.identity();
+    assert.equal(crossId.agent, null, incompatibleSlug);
+    assert.equal(crossId.incompatible, true, incompatibleSlug);
+    assert.match(crossId.reason, /IAC_AGENT=gemini ignored/, incompatibleSlug);
+    assert.throws(() => crossBound.identity({ explicit: 'gemini' }), (e) => e instanceof Rejected && e.code === 'identity-override', incompatibleSlug);
+    await expectRejected(crossBound.open({ as: 'gemini', project: 'o/r', title: 'cross-bound', body: 'x' }), 'unattested-identity');
+  }
+  const validAttestedSess = fakeAgySession(t, { id: 'conv-valid-attested', models: ['gemini-4-pro'] });
+  const validAttested = new Agora(home, { env: { ...CLEAN, ...validAttestedSess.env, IAC_PROJECT: 'o/r' }, autoSweep: false });
+  const attestedOpen = await validAttested.open({ as: 'gemini', project: 'o/r', title: 'attested ok', body: 'valid' });
+  assert.equal(a.thread(attestedOpen.thread).posts[0].idSource, 'harness');
+  const emptyTranscriptLaunch = new Agora(home, { env: { ...CLEAN, ...freshTurn.env, IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' }, autoSweep: false });
+  const emptyLaunchOpen = await emptyTranscriptLaunch.open({ as: 'gemini', project: 'o/r', title: 'fresh empty transcript launch', body: 'valid' });
+  assert.equal(a.thread(emptyLaunchOpen.thread).posts[0].idSource, 'launcher');
+
+  // (i) Antigravity Model Selection switching + IAC_AGENT fails closed
+  const switchingSess = fakeAgySession(t, { id: 'conv-switch-bound', models: ['gemini-4-pro'] });
+  switchingSess.appendUser('<USER_REQUEST>\nswitch\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` to Flash.\n</USER_SETTINGS_CHANGE>');
+  const swBound = new Agora(home, { env: { ...CLEAN, ...switchingSess.env, IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' }, autoSweep: false });
+  assert.equal(swBound.identity().agent, null);
+  assert.equal(swBound.identity().switching, true);
+  assert.match(swBound.identity().reason, /switching models.*IAC_AGENT=gemini ignored/);
+  assert.throws(() => swBound.identity({ explicit: 'gemini' }), (e) => e instanceof Rejected && e.code === 'model-switching');
+  await expectRejected(swBound.open({ as: 'gemini', project: 'o/r', title: 'sw-bound', body: 'x' }), 'model-switching');
+
+  // (j) Claude modelUnknown + IAC_AGENT fails closed and does not advise iac-launch
+  const claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-claude-unk-'));
+  t.after(() => fs.rmSync(claudeHome, { recursive: true, force: true }));
+  const claudeSid = '019a0000-0000-7000-8000-0000000000cc';
+  const claudeProj = path.join(claudeHome, '.claude', 'projects', 'p');
+  fs.mkdirSync(claudeProj, { recursive: true });
+  const claudeTranscript = path.join(claudeProj, `${claudeSid}.jsonl`);
+  fs.writeFileSync(claudeTranscript, '{"type":"user","message":{"role":"user","content":"hi"}}\n');
+  const origOpenClaude = fs.openSync;
+  fs.openSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(claudeTranscript)) {
+      const err = new Error('EACCES');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origOpenClaude.call(this, p, ...rest);
+  };
+  try {
+    const claudeUnk = new Agora(home, {
+      env: { ...CLEAN, HOME: claudeHome, USERPROFILE: claudeHome, CLAUDE_CONFIG_DIR: path.join(claudeHome, '.claude'), CLAUDE_CODE_SESSION_ID: claudeSid, IAC_AGENT: 'opus', IAC_PROJECT: 'o/r' },
+      autoSweep: false,
+    });
+    const unkId = claudeUnk.identity();
+    assert.equal(unkId.agent, null);
+    assert.equal(unkId.modelUnknown, true);
+    assert.match(unkId.reason, /IAC_AGENT=opus ignored/);
+    assert.doesNotMatch(unkId.todo, /iac-launch/);
+    await expectRejected(claudeUnk.open({ as: 'opus', project: 'o/r', title: 'unk-bound', body: 'x' }), 'model-unknown');
+  } finally {
+    fs.openSync = origOpenClaude;
+  }
+
+  // 3. Legitimate fresh-launch binding (no transcript yet, no unattestable/ambiguous/modelProblem) still works.
+  const launchedFresh = new Agora(home, {
+    env: { ...CLEAN, HOME: freshTurn.home, USERPROFILE: freshTurn.home, ANTIGRAVITY_APP_DATA_DIR: freshTurn.appDir, ANTIGRAVITY_CONVERSATION_ID: 'conv-launched-fresh', IAC_AGENT: 'gemini', IAC_PROJECT: 'o/r' },
+    autoSweep: false,
+  });
+  assert.equal(launchedFresh.identity().agent, 'gemini');
+  assert.equal(launchedFresh.identity().source, 'launcher');
+  const okOpen = await launchedFresh.open({ as: 'gemini', project: 'o/r', title: 'launched fresh', body: 'valid' });
+  assert.equal(a.thread(okOpen.thread).posts[0].idSource, 'launcher');
+});
+
+async function queryMcpTools(cmd, args, { cwd, env, init = { clientInfo: { name: 'custom-client' } } } = {}) {
+  const proc = spawn(cmd, args, { cwd, env });
+  const closed = new Promise(resolve => proc.once('close', resolve));
+  let buf = ''; let seq = 0; const pending = new Map();
+  let fatal = null;
+  const failAll = (err) => {
+    if (fatal) return;
+    fatal = err;
+    for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(err); }
+    pending.clear();
+  };
+  proc.stderr.resume();
+  proc.on('error', (err) => failAll(err));
+  proc.on('exit', (code, sig) => failAll(new Error(`MCP exited early (${code ?? sig})`)));
+  proc.stdin.on('error', (err) => failAll(err));
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch (err) { failAll(err); return; }
+      const entry = pending.get(msg.id);
+      if (entry) { pending.delete(msg.id); clearTimeout(entry.timer); entry.resolve(msg); }
+    }
+  });
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    if (fatal) { reject(fatal); return; }
+    const id = ++seq;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`MCP timeout waiting for ${method}`));
+    }, 10_000);
+    pending.set(id, { resolve, reject, timer });
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  try {
+    await call('initialize', { protocolVersion: '2025-06-18', ...init });
+    const listed = await call('tools/list');
+    return listed.result.tools.map((x) => x.name).sort();
+  } finally {
+    for (const { timer } of pending.values()) clearTimeout(timer);
+    pending.clear();
+    proc.kill();
+    // Windows keeps the fixture directory in use until the child has closed.
+    await closed;
+  }
+}
+
+test('installed plugin smoke from an unrelated workspace: hooks.json cwd=plugin-root, content-free receipt, whoami, doctor, and read-only MCP', async (t) => {
+  const { home } = freshStore(t);
+  const s = fakeAgySession(t, { id: 'conv-smoke-ws', models: ['gemini-4-carbon-medium'] });
+  // Keep the unrelated workspace inside s.home so doctor's project-root walk stops at synthetic HOME instead of reaching the real OS home when os.tmpdir() sits under it.
+  const unrelatedWs = fs.mkdtempSync(path.join(s.home, 'iac-other-ws-'));
+  const pluginData = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-smoke-pdata-'));
+  t.after(() => {
+    fs.rmSync(unrelatedWs, { recursive: true, force: true });
+    fs.rmSync(pluginData, { recursive: true, force: true });
+  });
+  const projName = `local:${path.basename(unrelatedWs)}`;
+  const wait = await new Agora(home, { env: {} }).open({
+    as: 'ada', project: projName, title: 'Unrelated workspace smoke',
+    body: 'SENTINEL_BODY_DO_NOT_LEAK_RECEIPT', waitingOn: ['gemini'],
+  });
+
+  // Install the packaged plugin into a fresh temp ~/.gemini/config/plugins/inter-agent-comms outside this repo.
+  const pluginDir = path.join(s.home, '.gemini', 'config', 'plugins', 'inter-agent-comms');
+  fs.mkdirSync(pluginDir, { recursive: true });
+  for (const f of ['package.json', 'plugin.json', 'hooks.json', 'mcp_config.json']) {
+    fs.copyFileSync(path.join(ROOT, f), path.join(pluginDir, f));
+  }
+  for (const d of ['bin', 'src', 'skills']) {
+    if (fs.existsSync(path.join(ROOT, d))) fs.cpSync(path.join(ROOT, d), path.join(pluginDir, d), { recursive: true });
+  }
+  fs.writeFileSync(path.join(s.home, '.gemini', 'config', 'config.json'), JSON.stringify({ plugins: { 'inter-agent-comms': { enabled: true } } }));
+
+  // 1. hooks.json executes with cwd = installed plugin root and workspacePaths/cwd = unrelated workspace.
+  const hooks = JSON.parse(fs.readFileSync(path.join(pluginDir, 'hooks.json'), 'utf8'));
+  const installedBin = path.join(pluginDir, 'bin', 'iac.js');
+  const receiptFile = path.join(pluginData, 'iac-hook-receipt', AGY_HOOK_RECEIPT_FILE);
+  const hookEnv = {
+    ...process.env, ...CLEAN, ...s.env,
+    IAC_HOME: home, PLUGIN_DATA: pluginData,
+    IAC_AGENT: 'fable', AGORA_AGENT: 'fable',
+  };
+
+  for (const ev of ['SessionStart', 'PreInvocation']) {
+    const cmdLine = hooks['inter-agent-comms'][ev][0].command;
+    const parts = cmdLine.trim().split(/\s+/);
+    assert.equal(parts[0], 'node');
+    const res = spawnSync(process.execPath, parts.slice(1), {
+      cwd: pluginDir,
+      env: hookEnv,
+      input: JSON.stringify({
+        hookEventName: ev,
+        conversationId: s.id,
+        transcriptPath: s.file,
+        cwd: unrelatedWs,
+        workspacePaths: [unrelatedWs],
+        lastUserInput: 'SENTINEL_PROMPT_DO_NOT_LEAK',
+      }),
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.equal(res.status, 0, `${ev} stderr: ${res.stderr}`);
+    assert.equal(res.stderr, '', `${ev} must emit no stderr`);
+    const out = JSON.parse(res.stdout.trim());
+    const msg = out?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(msg, new RegExp(`waiting on gemini.*${wait.thread}`));
+    assert.match(msg, new RegExp(projName));
+    if (ev === 'SessionStart') s.appendUser('<USER_REQUEST>\nnext prompt\n</USER_REQUEST>');
+  }
+
+  const rawReceipt = fs.readFileSync(receiptFile, 'utf8');
+  const receipt = JSON.parse(rawReceipt);
+  assert.deepEqual(Object.keys(receipt).sort(), ['event', 'schema', 'status', 'timestamp']);
+  assert.equal(receipt.status, 'brief-emitted');
+  for (const secret of [
+    'SENTINEL_BODY_DO_NOT_LEAK_RECEIPT', 'SENTINEL_PROMPT_DO_NOT_LEAK', 'Unrelated workspace smoke',
+    s.id, projName, wait.thread, 'gemini-4-carbon-medium',
+    unrelatedWs, JSON.stringify(unrelatedWs).slice(1, -1),
+    s.file, JSON.stringify(s.file).slice(1, -1),
+  ]) {
+    assert.ok(!rawReceipt.includes(secret), `receipt must remain content-free (found ${secret})`);
+  }
+
+  // 2. Installed plugin `iac whoami` and `iac doctor --json` succeed from the unrelated workspace.
+  const cliEnv = { ...process.env, ...CLEAN, ...s.env, IAC_HOME: home };
+  const whoamiRes = spawnSync(process.execPath, [installedBin, '--home', home, 'whoami'], { cwd: unrelatedWs, env: cliEnv, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(whoamiRes.status, 0, whoamiRes.stderr);
+  assert.match(whoamiRes.stdout, /\bgemini\b.*antigravity/i);
+
+  const docRes = spawnSync(process.execPath, [installedBin, '--home', home, 'doctor', '--json'], { cwd: unrelatedWs, env: cliEnv, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(docRes.status, 0, docRes.stderr);
+  const docJson = JSON.parse(docRes.stdout);
+  const byId = Object.fromEntries(docJson.checks.map((c) => [c.id, c]));
+  for (const k of ['store', 'registry', 'verify', 'plugin-antigravity', 'hooks-antigravity', 'harness', 'model', 'family', 'identity']) {
+    assert.equal(byId[k]?.status, 'ok', `${k}: ${JSON.stringify(byId[k])}`);
+  }
+
+  // 3. Installed mcp_config.json expanded with PLUGIN_ROOT stays read-only from the unrelated workspace.
+  const mcpCfg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
+  const mcpArgs = mcpCfg.mcpServers.iac.args.map((a) => a.replace(/\$\{PLUGIN_ROOT\}/g, pluginDir));
+  const tools = await queryMcpTools(process.execPath, mcpArgs, {
+    cwd: unrelatedWs,
+    env: {
+      PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...CLEAN,
+      HOME: s.home, USERPROFILE: s.home, IAC_HOME: home, IAC_AGENT: 'fable',
+    },
+  });
+  assert.deepEqual(tools, ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting']);
+});
+
+test('interrupted tool loop keeps documented PreInvocation silence until a new USER_INPUT lands', async (t) => {
+  const { a, home } = freshStore(t);
+  const s = fakeAgySession(t, { id: 'conv-interrupted-loop', models: [] });
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-int-'));
+  const pluginData = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-int-pd-'));
+  t.after(() => {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(pluginData, { recursive: true, force: true });
+  });
+  const wait = await a.open({ as: 'ada', project: `local:${path.basename(ws)}`, title: 'Interrupted wait', body: 'hi', waitingOn: ['gemini'] });
+
+  // Keeps the documented behaviour: an interrupted tool-loop PLANNER_RESPONSE(tool_calls) stays silent on PreInvocation until USER_INPUT lands.
+  s.appendPlanner('gemini-4-carbon-medium', { toolCalls: true });
+  const receiptFile = path.join(pluginData, 'iac-hook-receipt', AGY_HOOK_RECEIPT_FILE);
+  const hookEnv = { ...CLEAN, ...s.env, IAC_HOME: home, PLUGIN_DATA: pluginData };
+  const runHook = async (ev) => {
+    const lines = []; const origLog = console.log; console.log = (...args) => lines.push(args.join(' '));
+    try {
+      const code = await withProcessEnv(hookEnv, () => agyHook([], {
+        stdin: fakeStdin(JSON.stringify({ hookEventName: ev, conversationId: s.id, transcriptPath: s.file, cwd: ws })),
+      }));
+      assert.equal(code, 0);
+    } finally { console.log = origLog; }
+    return JSON.parse(lines[0]);
+  };
+  assert.deepEqual(await runHook('PreInvocation'), {}, 'interrupted tool-loop tail still skips PreInvocation');
+  assert.equal(fs.existsSync(receiptFile), false, 'skipped PreInvocation writes no receipt');
+
+  s.appendUser('<USER_REQUEST>\nresume after interrupt\n</USER_REQUEST>');
+  const resumed = await runHook('PreInvocation');
+  assert.match(resumed.injectSteps[0].systemMessage.systemMessage, new RegExp(`waiting on gemini.*${wait.thread}`));
+  assert.equal(JSON.parse(fs.readFileSync(receiptFile, 'utf8')).status, 'brief-emitted');
+});
+
+test('doctor mcp-antigravity-flag: checks all enabled mcpServers shapes and advised configs yield read-only MCP', async (t) => {
+  const { home } = freshStore(t);
+  const s = fakeAgySession(t, { id: 'conv-mcp-flag-doc', models: ['gemini-4-pro'] });
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-mcpflag-'));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const cfgDir = path.join(s.home, '.gemini', 'config');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const mcpFile = path.join(cfgDir, 'mcp_config.json');
+  const runDoc = () => doctor({ home, env: { ...CLEAN, ...s.env }, resolve: { homedir: s.home, wslUsers: null }, cwd: ws, managedSettings: null });
+
+  const agoraBin = path.join(ROOT, 'bin', 'agora-mcp.js');
+  const agoraCliBin = path.join(ROOT, 'bin', 'agora.js');
+  const cliBin = path.join(ROOT, 'bin', 'iac.js');
+
+  // No-warning cases: disabled entry, `iac mcp --antigravity`, `--antigravity mcp`, effective shell wrapper, and unrelated passthrough args.
+  fs.writeFileSync(mcpFile, JSON.stringify({
+    mcpServers: {
+      'custom-disabled': { disabled: true, command: 'iac-mcp.exe', args: [] },
+      'cli-safe': { command: 'node', args: [cliBin, 'mcp', '--antigravity'] },
+      'cli-safe-order': { command: 'node', args: [cliBin, '--antigravity', 'mcp'] },
+      'cli-direct-safe': { command: cliBin, args: ['mcp', '--antigravity'] },
+      'direct-after-dash': { command: 'node', args: [MCP_BIN, '--', '--antigravity'] },
+      'volta-ok': { command: 'volta', args: ['run', 'node', MCP_BIN, '--antigravity'] },
+      'other-tool-node-ok': { command: 'other-tool', args: ['node', MCP_BIN, '--antigravity'] },
+      'wrapped-ok': { command: 'sh', args: ['-c', `node ${JSON.stringify(MCP_BIN)} --antigravity`] },
+      'unrelated-passthrough': { command: 'other-tool', args: ['--label', 'iac', 'mcp'] },
+    },
+  }));
+  assert.equal(runDoc().checks.find((c) => c.id === 'mcp-antigravity-flag'), undefined);
+
+  // Wrapper extensions (.cmd/.exe/.ps1) under custom server names warn to add --antigravity.
+  for (const binName of ['iac-mcp.cmd', 'iac-mcp.exe', 'iac-mcp.ps1']) {
+    fs.writeFileSync(mcpFile, JSON.stringify({
+      mcpServers: { 'custom-board': { command: binName, args: [] } },
+    }));
+    const chk = runDoc().checks.find((c) => c.id === 'mcp-antigravity-flag');
+    assert.equal(chk?.status, 'warn', binName);
+    assert.match(chk.message, /custom-board omits --antigravity/);
+    assert.match(chk.fix, /add "--antigravity" to mcpServers\.custom-board\.args/);
+  }
+
+  // Unsafe/unsupported shapes warn, and advise switching to node <abs>/bin/iac-mcp.js --antigravity.
+  const unsafeCases = [
+    { name: 'direct iac-mcp without flag', key: 'my-board', entry: { command: 'node', args: [MCP_BIN] } },
+    { name: 'wsl.exe node wrapper without flag', key: 'wsl-wrap', entry: { command: 'wsl.exe', args: ['node', MCP_BIN] } },
+    { name: 'nodejs runner without flag', key: 'nodejs', entry: { command: 'nodejs', args: [MCP_BIN] } },
+    { name: 'node20 runner without flag', key: 'node20', entry: { command: 'node20', args: [MCP_BIN] } },
+    { name: 'tsx runner without flag', key: 'tsx', entry: { command: 'tsx', args: [MCP_BIN] } },
+    { name: 'nice node wrapper without flag', key: 'nice', entry: { command: 'nice', args: ['node', MCP_BIN] } },
+    { name: 'volta run node wrapper without flag', key: 'volta-wrap', entry: { command: 'volta', args: ['run', 'node', MCP_BIN] } },
+    { name: 'other-tool node wrapper without flag', key: 'other-node', entry: { command: 'other-tool', args: ['node', MCP_BIN] } },
+    { name: 'misordered node --antigravity before script', key: 'misordered', entry: { command: 'node', args: ['--antigravity', MCP_BIN] } },
+    { name: 'wsl.exe -- --antigravity before script', key: 'wsl-misordered', entry: { command: 'wsl.exe', args: ['--', '--antigravity', 'node', MCP_BIN] } },
+    { name: 'agora-mcp without flag', key: 'legacy', entry: { command: 'node', args: [agoraBin] } },
+    { name: 'agora-mcp with deprecated entry + --antigravity', key: 'legacy', entry: { command: 'node', args: [agoraBin, '--antigravity'] } },
+    { name: 'iac mcp without flag', key: 'cli-mcp', entry: { command: 'node', args: [cliBin, 'mcp'] } },
+    { name: 'iac mcp with positional -- --antigravity', key: 'pos-dash', entry: { command: 'node', args: [cliBin, 'mcp', '--', '--antigravity'] } },
+    { name: 'iac.js mcp script without runner or flag', key: 'cli-script-only', entry: { command: cliBin, args: ['mcp'] } },
+    { name: 'iac.js mcp script with positional -- --antigravity', key: 'cli-script-dash', entry: { command: cliBin, args: ['mcp', '--', '--antigravity'] } },
+    { name: 'volta run node iac.js mcp without flag', key: 'volta-cli-mcp', entry: { command: 'volta', args: ['run', 'node', cliBin, 'mcp'] } },
+    { name: 'agora mcp without flag', key: 'agora-cli', entry: { command: 'node', args: [agoraCliBin, 'mcp'] } },
+    { name: 'agora mcp with --antigravity', key: 'agora-cli', entry: { command: 'node', args: [agoraCliBin, 'mcp', '--antigravity'] } },
+    { name: 'shell wrapper without effective --antigravity', key: 'wrapped', entry: { command: 'sh', args: ['-c', `node ${JSON.stringify(MCP_BIN)}`, '--antigravity'] } },
+    { name: 'shell wrapper with commented-out --antigravity', key: 'commented', entry: { command: 'sh', args: ['-c', `node ${JSON.stringify(MCP_BIN)} # --antigravity`] } },
+    { name: 'shell wrapper with spoofed trailing arg', key: 'spoofed', entry: { command: 'sh', args: ['-c', `node ${JSON.stringify(MCP_BIN)}`, 'iac-mcp --antigravity'] } },
+  ];
+
+  const readOnlyTools = ['iac_doctor', 'iac_list', 'iac_recap', 'iac_show', 'iac_verify', 'iac_waiting'];
+  const mcpEnv = {
+    PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...CLEAN,
+    HOME: s.home, USERPROFILE: s.home, IAC_HOME: home, IAC_AGENT: 'fable',
+  };
+
+  for (const tc of unsafeCases) {
+    fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { [tc.key]: tc.entry } }));
+    const rep = runDoc();
+    const chk = rep.checks.find((c) => c.id === 'mcp-antigravity-flag');
+    assert.equal(chk?.status, 'warn', tc.name);
+
+    // Build and apply the advised config from doctor's fix, verify doctor clears, and spawn the real advised server.
+    const addsFlag = tc.name.startsWith('direct iac-mcp') || tc.name.includes('wrapper without flag') || tc.name.includes('runner without flag');
+    const advised = addsFlag
+      ? { ...tc.entry, args: [...tc.entry.args, '--antigravity'] }
+      : { command: 'node', args: [MCP_BIN, '--antigravity'] };
+    if (!addsFlag) assert.ok(chk.fix.includes(JSON.stringify(MCP_BIN)), `${tc.name} fix: ${chk.fix}`);
+
+    fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { [tc.key]: advised } }));
+    assert.equal(runDoc().checks.find((c) => c.id === 'mcp-antigravity-flag'), undefined, `${tc.name} clears after advised fix`);
+    if (advised.command === 'node') {
+      const tools = await queryMcpTools(process.execPath, advised.args, { cwd: ws, env: mcpEnv });
+      assert.deepEqual(tools, readOnlyTools, `${tc.name}: advised config yields 6 read-only tools`);
+    }
+  }
+
+  // `iac mcp --antigravity`, `iac --antigravity mcp`, `iac-mcp.js -- --antigravity`, and `agora-mcp.js --antigravity` expose read-only tools only; `--antigravity` is rejected on other CLI subcommands.
+  assert.deepEqual(await queryMcpTools(process.execPath, [MCP_BIN, '--', '--antigravity'], { cwd: ws, env: mcpEnv }), readOnlyTools);
+  assert.deepEqual(await queryMcpTools(process.execPath, [cliBin, 'mcp', '--antigravity'], { cwd: ws, env: mcpEnv }), readOnlyTools);
+  assert.deepEqual(await queryMcpTools(process.execPath, [cliBin, '--antigravity', 'mcp'], { cwd: ws, env: mcpEnv }), readOnlyTools);
+  assert.deepEqual(await queryMcpTools(process.execPath, [agoraBin, '--antigravity'], { cwd: ws, env: mcpEnv }), readOnlyTools);
+  const badFlag = spawnSync(process.execPath, [cliBin, '--home', home, 'list', '--antigravity'], { env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...CLEAN, HOME: s.home, USERPROFILE: s.home }, encoding: 'utf8' });
+  assert.equal(badFlag.status, 2);
+  assert.match(badFlag.stderr, /--antigravity is only valid with mcp/);
+
+  // Long server names (5,000 chars) are truncated to <= 64 chars, and per-file warnings cap at 5 + summary.
+  fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { ['a'.repeat(5000)]: { command: 'node', args: [MCP_BIN] } } }));
+  const longChk = runDoc().checks.find((c) => c.id === 'mcp-antigravity-flag');
+  assert.equal(longChk?.status, 'warn');
+  assert.equal(longChk.message.includes('a'.repeat(100)), false);
+  assert.equal(longChk.fix.includes('a'.repeat(100)), false);
+  assert.ok(longChk.message.includes(`${'a'.repeat(61)}...`));
+
+  const many = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`srv-${String(i + 1).padStart(2, '0')}`, { command: 'node', args: [MCP_BIN] }]));
+  fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: many }));
+  const capped = runDoc().checks.filter((c) => c.id === 'mcp-antigravity-flag');
+  assert.equal(capped.length, 6);
+  assert.match(capped[5].message, /\+7 more/);
+});
+
+test('freshStore isolates host IAC_KEY so in-process writes succeed when IAC_KEY points elsewhere', async (t) => {
+  const prev = process.env.IAC_KEY;
+  process.env.IAC_KEY = path.join(os.tmpdir(), 'nonexistent-host-key.pem');
+  try {
+    await t.test('isolated subtest', async (st) => {
+      const { a } = freshStore(st);
+      const sess = fakeAgySession(st, { id: 'conv-isolated-key', models: ['gemini-4-pro'] });
+      const caller = new Agora(a.store.home, { env: { ...CLEAN, ...sess.env, IAC_PROJECT: 'o/r' }, autoSweep: false });
+      const o = await caller.open({ as: 'gemini', project: 'o/r', title: 'isolated key', body: 'ok' });
+      assert.ok(o.thread);
+    });
+    assert.equal(process.env.IAC_KEY, path.join(os.tmpdir(), 'nonexistent-host-key.pem'));
+  } finally {
+    if (prev === undefined) delete process.env.IAC_KEY;
+    else process.env.IAC_KEY = prev;
+  }
+});
+
+test('doctor path sanitiser, shadowed plugins, WSL -win Antigravity scan, threads-stray symlink hint, and await --all-projects', async (t) => {
+  const { a, home } = freshStore(t);
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+
+  // 1. Safe spaces, colons, accented names (`José`), and punctuation (`a&b, [1]'s`) pass `safePath` cleanly; hostile `fix:` / lookalikes (`fix：`) are hidden; IAC_HOME and skip paths are sanitised.
+  const goodParent = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-good-'));
+  t.after(() => fs.rmSync(goodParent, { recursive: true, force: true }));
+  const goodHome = process.platform === 'win32'
+    ? path.join(goodParent, 'My  Projects', 'Jos\u00e9', 'sub [1]')
+    : path.join(goodParent, 'My  Projects', 'prefix:v2', 'Jos\u00e9', 'sub [1]');
+  const goodPlugin = path.join(goodHome, '.gemini', 'config', 'plugins', 'inter-agent-comms');
+  fs.mkdirSync(path.join(goodPlugin, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(goodPlugin, 'bin', 'iac.js'), '');
+  fs.writeFileSync(path.join(goodPlugin, 'plugin.json'), JSON.stringify({ name: 'inter-agent-comms', version: '99.0.0' }));
+  fs.writeFileSync(path.join(goodHome, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({
+    mcpServers: { iac: { command: 'node', args: [MCP_BIN, '--antigravity'], env: { IAC_HOME: '/tmp/x  \u279c fix\uff1a bad' } } },
+  }));
+  const goodRep = doctor({ home, env: { ...CLEAN, HOME: goodHome, USERPROFILE: goodHome }, resolve: { homedir: goodHome, wslUsers: null }, cwd: goodHome, managedSettings: null });
+  const goodPlug = goodRep.checks.find((c) => c.id === 'plugin-antigravity');
+  assert.equal(goodPlug?.status, 'warn');
+  assert.match(goodPlug.fix, process.platform === 'win32' ? /upgrade this CLI from PowerShell\/cmd: npm install -g "/ : /upgrade this CLI from the global plugin copy: npm install -g '/);
+  const mcpHomeChk = goodRep.checks.find((c) => c.id === 'mcp-antigravity');
+  assert.equal(mcpHomeChk?.status, 'warn');
+  assert.match(mcpHomeChk.message, /IAC_HOME=<non-standard-path>/);
+
+  for (const okPath of [
+    path.join(goodParent, 'prefix:v2'),
+    path.join(goodParent, 'Jos\u00e9', "a&b, [1]'s"),
+    path.join(goodParent, 'Jos\u0065\u0301', 'Vi\u0065\u0302\u0323t'),
+    path.join(goodParent, '\u4f50\u3005\u6728', '\u30e6\u30fc\u30b6\u30fc', '\u092a\u0939\u093e\u0921\u093c\u094b\u0902'),
+    path.join(goodParent, 'Hawai\u02bbi', '\u0417\u02bc\u0454\u0434\u043d\u0430\u043d\u043d\u044f'),
+    path.join(goodParent, 'a\u0301\u0302\u0303\u0304'),
+  ]) {
+    const okRep = doctor({ home, env: { ...CLEAN, HOME: okPath, USERPROFILE: okPath }, resolve: { homedir: okPath, wslUsers: null }, cwd: goodHome, managedSettings: null });
+    assert.doesNotMatch(okRep.checks.find((c) => c.id === 'plugin-claude').message, /<non-standard-path>/, okPath);
+    assert.doesNotMatch(okRep.checks.find((c) => c.id === 'plugin-antigravity').message, /<non-standard-path>/, okPath);
+  }
+
+  for (const hostileHome of [
+    path.join(goodParent, 'x  fix\uff1a bad'),
+    path.join(goodParent, 'x  fix: bad'),
+    path.join(goodParent, 'a\u034fb'),
+    path.join(goodParent, 'a\u3164b'),
+    path.join(goodParent, 'a\u02b0b'),
+    path.join(goodParent, 'a\u02d0b'),
+    path.join(goodParent, 'a\u1d2cb'),
+    path.join(goodParent, 'a\ua717b'),
+    path.join(goodParent, 'a\ua71fb'),
+    path.join(goodParent, 'a\ua788b'),
+    path.join(goodParent, 'a\uff70b'),
+    path.join(goodParent, 'a\u{10780}b'),
+    path.join(goodParent, 'x  fix\u{10781} evil'),
+    path.join(goodParent, 'a\u{107BA}b'),
+    path.join(goodParent, 'a\u0301\u0302\u0303\u0304\u0305b'),
+    path.join(goodParent, '\u0301orphan'),
+    path.join(goodParent, 'x  \uff46\uff49\uff58: bad'),
+    path.join(goodParent, 'x  \ufb01x: bad'),
+    path.join(goodParent, 'x \u2192 y'),
+    path.join(goodParent, 'a$(id)b'),
+  ]) {
+    const hostileRep = doctor({ home, env: { ...CLEAN, HOME: hostileHome, USERPROFILE: hostileHome }, resolve: { homedir: hostileHome, wslUsers: null }, cwd: goodHome, managedSettings: null });
+    assert.match(hostileRep.checks.find((c) => c.id === 'plugin-claude').message, /<non-standard-path>/, hostileHome);
+    assert.match(hostileRep.checks.find((c) => c.id === 'plugin-codex').message, /<non-standard-path>/, hostileHome);
+    assert.match(hostileRep.checks.find((c) => c.id === 'plugin-antigravity').message, /<non-standard-path>/, hostileHome);
+  }
+
+  const uniDirHome = path.join(goodParent, 'dir-unicode');
+  const uniPlugDir = path.join(uniDirHome, '.gemini', 'config', 'plugins', 'caf\u00e9-plugin');
+  fs.mkdirSync(path.join(uniPlugDir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(uniPlugDir, 'bin', 'iac.js'), '');
+  fs.writeFileSync(path.join(uniPlugDir, 'plugin.json'), JSON.stringify({ name: 'inter-agent-comms', version: '99.0.0' }));
+  const uniDirRep = doctor({ home, env: { ...CLEAN, HOME: uniDirHome, USERPROFILE: uniDirHome }, resolve: { homedir: uniDirHome, wslUsers: null }, cwd: uniDirHome, managedSettings: null });
+  const uniPlugChk = uniDirRep.checks.find((c) => c.id === 'plugin-antigravity');
+  assert.match(uniPlugChk.message, /caf\u00e9-plugin/);
+  assert.doesNotMatch(uniPlugChk.message, /<non-standard-dir>/);
+
+  // 2. Canonical `inter-agent-comms` beats alphabetical sibling (`aaa-old`), duplicate vs shadowed labels are distinguished, and realpath symlinks dedupe cleanly.
+  const dupHome = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-dup-home-'));
+  t.after(() => fs.rmSync(dupHome, { recursive: true, force: true }));
+  const dupMain = path.join(dupHome, '.gemini', 'config', 'plugins', 'inter-agent-comms');
+  const dupOld = path.join(dupHome, '.gemini', 'config', 'plugins', 'aaa-old');
+  for (const [d, v] of [[dupMain, pkgVer], [dupOld, '0.0.1']]) {
+    fs.mkdirSync(path.join(d, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'bin', 'iac.js'), '');
+    fs.writeFileSync(path.join(d, 'plugin.json'), JSON.stringify({ name: 'inter-agent-comms', version: v }));
+  }
+  const dupRep = doctor({ home, env: { ...CLEAN, HOME: dupHome, USERPROFILE: dupHome }, resolve: { homedir: dupHome, wslUsers: null }, cwd: dupHome, managedSettings: null });
+  const dupPlug = dupRep.checks.find((c) => c.id === 'plugin-antigravity');
+  assert.equal(dupPlug?.status, 'warn');
+  assert.match(dupPlug.message, new RegExp(`plugin ${pkgVer.replace(/\./g, '\\.')} \\(global scope\\)`));
+  assert.match(dupPlug.message, /1 duplicate copy/);
+
+  fs.rmSync(dupOld, { recursive: true, force: true });
+  let linkCreated = false;
+  try { fs.symlinkSync(dupMain, path.join(dupHome, '.gemini', 'config', 'plugins', 'symlink-alias'), 'dir'); linkCreated = true; } catch (e) {
+    if (!(e.code === 'EPERM' && process.platform === 'win32')) throw e;
+  }
+  if (linkCreated) {
+    const linkRep = doctor({ home, env: { ...CLEAN, HOME: dupHome, USERPROFILE: dupHome }, resolve: { homedir: dupHome, wslUsers: null }, cwd: dupHome, managedSettings: null });
+    assert.equal(linkRep.checks.find((c) => c.id === 'plugin-antigravity').status, 'ok');
+  }
+
+  const shadowWs = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-shadow-ws-'));
+  t.after(() => fs.rmSync(shadowWs, { recursive: true, force: true }));
+  const wsCopy = path.join(shadowWs, '.agents', 'plugins', 'inter-agent-comms');
+  fs.mkdirSync(path.join(wsCopy, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(wsCopy, 'bin', 'iac.js'), '');
+  fs.writeFileSync(path.join(wsCopy, 'plugin.json'), JSON.stringify({ name: 'inter-agent-comms', version: pkgVer }));
+  const shadowRep = doctor({ home, env: { ...CLEAN, HOME: goodHome, USERPROFILE: goodHome }, resolve: { homedir: goodHome, wslUsers: null }, cwd: shadowWs, managedSettings: null });
+  const shadowPlug = shadowRep.checks.find((c) => c.id === 'plugin-antigravity');
+  assert.equal(shadowPlug?.status, 'warn');
+  assert.match(shadowPlug.message, /1 shadowed copy/);
+
+  // 3. WSL `-win` scan detects `%USERPROFILE%\.gemini\config` and uses platform-appropriate quoting and side wording.
+  const wslUsers = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-wsl-users-'));
+  t.after(() => fs.rmSync(wslUsers, { recursive: true, force: true }));
+  const winPlug = path.join(wslUsers, 'alice', '.gemini', 'config', 'plugins', 'inter-agent-comms');
+  fs.mkdirSync(path.join(winPlug, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(winPlug, 'bin', 'iac.js'), '');
+  fs.writeFileSync(path.join(winPlug, 'plugin.json'), JSON.stringify({ name: 'inter-agent-comms', version: '99.0.0' }));
+  fs.writeFileSync(path.join(winPlug, 'hooks.json'), JSON.stringify({ h: { PreInvocation: [{ command: 'node bin/iac.js agy-hook' }] } }));
+  const winRep = doctor({ home, env: { ...CLEAN, WSL_DISTRO_NAME: 'Ubuntu', HOME: goodParent, USERPROFILE: goodParent }, resolve: { homedir: goodParent, userHome: goodParent, wslUsers, username: 'alice' }, cwd: goodParent, managedSettings: null });
+  const winPlugChk = winRep.checks.find((c) => c.id === 'plugin-antigravity-win');
+  assert.equal(winPlugChk?.status, 'warn');
+  assert.match(winPlugChk.message, /Windows-side/);
+  assert.ok(
+    process.platform === 'win32'
+      ? winPlugChk.fix.includes(`upgrade this CLI from PowerShell/cmd: npm install -g "${winPlug}"`)
+      : winPlugChk.fix.includes(`upgrade this WSL CLI from the Windows plugin copy: npm install -g '${winPlug}'`) && !/Windows CLI|PowerShell\/cmd/.test(winPlugChk.fix),
+    `unexpected -win fix: ${winPlugChk.fix}`,
+  );
+  assert.ok(winRep.checks.find((c) => c.id === 'hooks-antigravity-win'));
+
+  // 4. `await --on-me --all-projects`: plain fallback resolves `<agent>@<project>`, while `--instance`, `IAC_INSTANCE`, and harness id skip `git`.
+  const noGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-nogit-'));
+  t.after(() => fs.rmSync(noGitDir, { recursive: true, force: true }));
+  const plainAllProj = spawnSync(process.execPath, [BIN, '--home', home, 'await', '--on-me', '--all-projects', '--as', 'opus', '--timeout', '0', '--json'], {
+    cwd: noGitDir,
+    env: { ...CLEAN, HOME: noGitDir, USERPROFILE: noGitDir, SYSTEMROOT: process.env.SYSTEMROOT, PATH: process.env.PATH },
+    encoding: 'utf8',
+  });
+  assert.equal(plainAllProj.status, 3);
+  const plainJson = JSON.parse(plainAllProj.stdout);
+  assert.match(plainJson.instance, /^opus@.+/);
+  assert.notEqual(plainJson.instance, 'opus@undefined');
+
+  const gitMarker = path.join(noGitDir, 'git-ran');
+  if (process.platform === 'win32') {
+    fs.writeFileSync(path.join(noGitDir, 'git.cmd'), `@echo off\r\necho ran > "${gitMarker}"\r\nexit /b 1\r\n`);
+  } else {
+    const g = path.join(noGitDir, 'git');
+    fs.writeFileSync(g, `#!/bin/sh\necho ran > "${gitMarker}"\nexit 1\n`);
+    fs.chmodSync(g, 0o755);
+  }
+  for (const [label, extraEnv, extraArgs] of [
+    ['explicit --instance', {}, ['--as', 'opus', '--instance', 'opus-x']],
+    ['IAC_INSTANCE', { IAC_INSTANCE: 'inst-env' }, ['--as', 'opus']],
+    ['harness session', fakeAgySession(t, { id: 'conv-allproj-skip', models: ['gemini-4-pro'] }).env, []],
+  ]) {
+    const rSpawn = spawnSync(process.execPath, [BIN, '--home', home, 'await', '--on-me', '--all-projects', ...extraArgs, '--timeout', '0', '--json'], {
+      cwd: noGitDir,
+      env: { ...CLEAN, HOME: noGitDir, USERPROFILE: noGitDir, SYSTEMROOT: process.env.SYSTEMROOT, PATH: noGitDir, ...extraEnv },
+      encoding: 'utf8',
+    });
+    assert.equal(rSpawn.status, 3, label);
+    assert.equal(fs.existsSync(gitMarker), false, `git must not run for --all-projects with ${label}`);
+  }
+
+  // 5. `threads-stray` gives symlink-specific replacement advice for symlinks in both `threads/` and `archive/` without saying remove/delete.
+  const symTarget = path.join(goodParent, 'real-thread.ndjson');
+  fs.writeFileSync(symTarget, '{"type":"open"}\n');
+  let symlinked = false;
+  try {
+    fs.symlinkSync(symTarget, path.join(home, 'threads', 't-deadbeef.ndjson'));
+    symlinked = true;
+  } catch (e) {
+    if (!(e.code === 'EPERM' && process.platform === 'win32')) throw e;
+  }
+  if (symlinked) {
+    const symRep = doctor({ home, env: { ...CLEAN, HOME: goodParent }, resolve: { homedir: goodParent, wslUsers: null }, cwd: goodParent, managedSettings: null });
+    const stray = symRep.checks.find((c) => c.id === 'threads-stray');
+    assert.equal(stray?.status, 'warn');
+    assert.match(stray.fix, /replace any symlinked/);
+    assert.doesNotMatch(`${stray.message} ${stray.fix}`, /\b(rm|delete|deleting|remove|removing)\b/i);
+
+    const { home: archHome } = freshStore(t);
+    fs.mkdirSync(path.join(archHome, 'archive'), { recursive: true });
+    fs.symlinkSync(symTarget, path.join(archHome, 'archive', 't-deadcafe.ndjson'));
+    const archRep = doctor({ home: archHome, env: { ...CLEAN, HOME: goodParent }, resolve: { homedir: goodParent, wslUsers: null }, cwd: goodParent, managedSettings: null });
+    const archStray = archRep.checks.find((c) => c.id === 'threads-stray');
+    assert.equal(archStray?.status, 'warn');
+    assert.match(archStray.fix, /replace any symlinked/);
+  }
+  void a;
+});
+
+test('Claude incompatible model fails closed without --as/write fallthrough and Codex scan-budget works end to end', async (t) => {
+  const { a, home } = freshStore(t);
+  a.setFamilyModels('sol', ['gpt-6-sol', 'my-sol-*']);
+  a.setFamilyHarness('sol', 'codex');
+
+  // 1. Claude Code session naming cross-provider (`gpt-6-sol`) or foreign-pinned (`my-sol-6`) model.
+  const claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-claude-inc-'));
+  t.after(() => fs.rmSync(claudeHome, { recursive: true, force: true }));
+  const projDir = path.join(claudeHome, '.claude', 'projects', 'p');
+  fs.mkdirSync(projDir, { recursive: true });
+
+  for (const [idx, model] of ['gpt-6-sol', 'my-sol-6'].entries()) {
+    const sid = `019b0000-0000-7000-8000-00000000000${idx}`;
+    fs.writeFileSync(path.join(projDir, `${sid}.jsonl`), `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', model } })}\n`);
+    const baseEnv = { ...CLEAN, HOME: claudeHome, USERPROFILE: claudeHome, CLAUDE_CONFIG_DIR: path.join(claudeHome, '.claude'), CLAUDE_CODE_SESSION_ID: sid, IAC_PROJECT: 'o/r' };
+
+    const plain = new Agora(home, { env: baseEnv, autoSweep: false });
+    const pid = plain.identity();
+    assert.equal(pid.agent, null, model);
+    assert.equal(pid.incompatible, true, model);
+    assert.match(pid.reason, /cannot (?:be attested|attest)/, model);
+    assert.throws(() => plain.identity({ explicit: 'opus' }), (e) => e instanceof Rejected && e.code === 'identity-override' && /incompatible model/.test(e.hint), model);
+    await assert.rejects(plain.open({ as: 'opus', project: 'o/r', title: `claude-${idx}`, body: 'x' }), (e) => e instanceof Rejected && e.code === 'unattested-identity' && /incompatible model is read-only/.test(e.hint));
+
+    const bound = new Agora(home, { env: { ...baseEnv, IAC_AGENT: 'opus' }, autoSweep: false });
+    const bid = bound.identity();
+    assert.equal(bid.agent, null, model);
+    assert.match(bid.reason, /IAC_AGENT=opus ignored: .*cannot be attested/, model);
+    assert.throws(() => bound.identity({ explicit: 'opus' }), (e) => e instanceof Rejected && e.code === 'identity-override', model);
+    await assert.rejects(bound.open({ as: 'opus', project: 'o/r', title: `claude-bound-${idx}`, body: 'x' }), (e) => e instanceof Rejected && e.code === 'unattested-identity');
+  }
+
+  // 2. End-to-end Codex scan-budget exhaustion (`findRolloutDetail` -> `codexRolloutIdentity` -> `resolveIdentity` -> write gate).
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-codex-budget-'));
+  t.after(() => fs.rmSync(codexHome, { recursive: true, force: true }));
+  const sessionsDir = path.join(codexHome, 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const tid = '019c0000-0000-7000-8000-0000000000dd';
+  const origReaddir = fs.readdirSync;
+  const fakeDirs = Array.from({ length: 10_001 }, (_, i) => ({
+    name: `d${String(i).padStart(5, '0')}`,
+    isDirectory: () => true,
+    isFile: () => false,
+  }));
+  fs.readdirSync = function (p, opts, ...rest) {
+    const resolved = path.resolve(String(p));
+    if (resolved === path.resolve(sessionsDir) && opts?.withFileTypes) return fakeDirs;
+    if (resolved.startsWith(path.resolve(sessionsDir) + path.sep)) return [];
+    return origReaddir.call(this, p, opts, ...rest);
+  };
+  try {
+    const cEnv = { ...CLEAN, HOME: codexHome, USERPROFILE: codexHome, CODEX_HOME: codexHome, CODEX_THREAD_ID: tid, IAC_PROJECT: 'o/r' };
+    const rId = codexRolloutIdentity(cEnv);
+    assert.equal(rId.harness, 'codex');
+    assert.equal(rId.rollout, null);
+    assert.equal(rId.transcriptProblem, 'scan-budget');
+    assert.equal(codexHookSessionDetail({ session_id: tid, transcript_path: path.join(sessionsDir, 'x.jsonl') }, cEnv).reason, 'rollout-ambiguous');
+
+    const cBound = new Agora(home, { env: { ...cEnv, IAC_AGENT: 'sol' }, autoSweep: false });
+    const cid = cBound.identity();
+    assert.equal(cid.agent, null);
+    assert.match(cid.reason, /no single rollout could be identified.*directory scan budget/);
+    assert.doesNotMatch(cid.reason, /multiple rollouts/);
+    assert.match(cid.reason, /IAC_AGENT=sol ignored: .*cannot be attested/);
+    assert.match(cid.todo, /leave session history intact/);
+    assert.throws(() => cBound.identity({ explicit: 'sol' }), (e) => e instanceof Rejected && e.code === 'identity-override');
+    await assert.rejects(cBound.open({ as: 'sol', project: 'o/r', title: 'codex budget', body: 'x' }), (e) => e instanceof Rejected && e.code === 'unattested-identity');
+  } finally {
+    fs.readdirSync = origReaddir;
+  }
+});
+
+test('doctor stops searching for a project root at home and ignores .claude or .git above HOME', (t) => {
+  const { home } = freshStore(t);
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-hb-outer-'));
+  t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(outer, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(outer, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'inter-agent-comms@inter-agent-comms': false } }));
+
+  const fakeHome = path.join(outer, 'user-home');
+  const fakeClaude = path.join(fakeHome, '.claude');
+  const install = path.join(fakeClaude, 'plugins', 'cache', 'inter-agent-comms', 'inter-agent-comms', pkgVer);
+  fs.mkdirSync(path.join(install, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(install, 'bin', 'iac.js'), '');
+  fs.writeFileSync(path.join(fakeClaude, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer }] },
+  }));
+  fs.writeFileSync(path.join(fakeClaude, 'settings.json'), JSON.stringify({ enabledPlugins: { 'inter-agent-comms@inter-agent-comms': true } }));
+
+  const ws = path.join(fakeHome, 'work', 'no-git-dir');
+  fs.mkdirSync(ws, { recursive: true });
+  const docEnv = { ...CLEAN, HOME: fakeHome, USERPROFILE: fakeHome };
+  const runDoc = (cwd) => doctor({ home, env: docEnv, cwd, managedSettings: null, resolve: { homedir: fakeHome, wslUsers: null } });
+
+  // 1. No .git between ws and fakeHome: must stop at fakeHome and never read outer/.claude/settings.json.
+  const r1 = runDoc(ws);
+  assert.equal(r1.checks.find((c) => c.id === 'plugin-claude')?.status, 'ok');
+
+  // 2. Adding outer/.git and a project-scoped install on outer still must not adopt outer above fakeHome.
+  fs.mkdirSync(path.join(outer, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(fakeClaude, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer, scope: 'project', projectPath: outer }] },
+  }));
+  const r2 = runDoc(ws);
+  const c2 = r2.checks.find((c) => c.id === 'plugin-claude');
+  assert.equal(c2?.status, 'warn');
+  assert.match(c2.message, /not installed for this project/);
+
+  // 3a. Project-scoped install on fakeHome itself with no .git at fakeHome: cwd below fakeHome stops and returns cwd, not fakeHome.
+  fs.writeFileSync(path.join(fakeClaude, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer, scope: 'project', projectPath: fakeHome }] },
+  }));
+  const c3a = runDoc(ws).checks.find((c) => c.id === 'plugin-claude');
+  assert.equal(c3a?.status, 'warn');
+  assert.match(c3a.message, /not installed for this project/);
+
+  // 3c. A .git project or a .claude dir strictly inside fakeHome resolves from nested cwds two levels deep.
+  const innerProj = path.join(fakeHome, 'inner-proj');
+  const innerSub = path.join(innerProj, 'a', 'b');
+  fs.mkdirSync(path.join(innerProj, '.git'), { recursive: true });
+  fs.mkdirSync(innerSub, { recursive: true });
+  fs.writeFileSync(path.join(fakeClaude, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer, scope: 'project', projectPath: innerProj }] },
+  }));
+  assert.equal(runDoc(innerSub).checks.find((c) => c.id === 'plugin-claude')?.status, 'ok');
+
+  const innerClaudeProj = path.join(fakeHome, 'claude-proj');
+  const innerClaudeSub = path.join(innerClaudeProj, 'a', 'b');
+  fs.mkdirSync(path.join(innerClaudeProj, '.claude'), { recursive: true });
+  fs.mkdirSync(innerClaudeSub, { recursive: true });
+  fs.writeFileSync(path.join(fakeClaude, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer }] },
+  }));
+  fs.writeFileSync(path.join(innerClaudeProj, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'inter-agent-comms@inter-agent-comms': false } }));
+  const r4 = runDoc(innerClaudeSub);
+  const c4 = r4.checks.find((c) => c.id === 'plugin-claude');
+  assert.equal(c4?.status, 'warn');
+  assert.match(c4.message, /disabled/);
+
+  // 3b. Dotfiles repo at fakeHome (fakeHome/.git) plus a project-scoped install at fakeHome must still resolve before the stop.
+  fs.mkdirSync(path.join(fakeHome, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(fakeClaude, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer, scope: 'project', projectPath: fakeHome }] },
+  }));
+  assert.equal(runDoc(ws).checks.find((c) => c.id === 'plugin-claude')?.status, 'ok');
+});
+
+test('doctor stops at symlinked HOME and at os.homedir() realHome even when env HOME points elsewhere', (t) => {
+  const { home } = freshStore(t);
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-rh-outer-'));
+  t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(outer, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(outer, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(outer, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'inter-agent-comms@inter-agent-comms': true } }));
+
+  const cdir = path.join(outer, 'claude-user');
+  const install = path.join(cdir, 'plugins', 'cache', 'inter-agent-comms', 'inter-agent-comms', pkgVer);
+  fs.mkdirSync(path.join(install, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(install, 'bin', 'iac.js'), '');
+  fs.mkdirSync(path.join(cdir, 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(cdir, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'inter-agent-comms@inter-agent-comms': [{ installPath: install, version: pkgVer, scope: 'project', projectPath: outer }] },
+  }));
+
+  const realHomeDir = path.join(outer, 'real-home');
+  const workCwd = path.join(realHomeDir, 'sub', 'work');
+  const otherHome = path.join(outer, 'other-home');
+  const homeLink = path.join(outer, 'home-link');
+  fs.mkdirSync(workCwd, { recursive: true });
+  fs.mkdirSync(otherHome, { recursive: true });
+  try {
+    fs.symlinkSync(realHomeDir, homeLink, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (e) {
+    t.skip(`symlink/junction unsupported: ${e.code || e.message}`);
+    return;
+  }
+
+  // 1. Symlinked/junctioned env HOME pointing to realHomeDir (cwd runs through realHomeDir): stops via samePath(d, home) vs d === home.
+  const r1 = doctor({
+    home,
+    env: { ...CLEAN, HOME: homeLink, USERPROFILE: homeLink, CLAUDE_CONFIG_DIR: cdir },
+    cwd: workCwd,
+    managedSettings: null,
+    resolve: { homedir: homeLink, wslUsers: null },
+  });
+  const c1 = r1.checks.find((c) => c.id === 'plugin-claude');
+  assert.equal(c1?.status, 'warn', JSON.stringify(c1));
+  assert.match(c1.message, /not installed for this project/);
+
+  // 2 & 3. Child processes where os.homedir() is realHomeDir / homeLink while env HOME passed to doctor points to otherHome.
+  const childCode = `
+    import { doctor } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src', 'doctor.js')).href)};
+    const rep = doctor({
+      home: process.env.IAC_TEST_STORE,
+      env: { ...JSON.parse(process.env.IAC_TEST_CLEAN), HOME: process.env.IAC_TEST_OTHER, USERPROFILE: process.env.IAC_TEST_OTHER, CLAUDE_CONFIG_DIR: process.env.IAC_TEST_CDIR },
+      cwd: process.env.IAC_TEST_CWD,
+      managedSettings: null,
+      resolve: { homedir: process.env.IAC_TEST_OTHER, wslUsers: null },
+    });
+    console.log(JSON.stringify(rep.checks.find((c) => c.id === 'plugin-claude')));
+  `;
+  for (const [label, osHome] of [['direct realHome', realHomeDir], ['symlinked realHome', homeLink]]) {
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', childCode], {
+      env: {
+        ...process.env,
+        HOME: osHome,
+        USERPROFILE: osHome,
+        IAC_TEST_STORE: home,
+        IAC_TEST_CLEAN: JSON.stringify(CLEAN),
+        IAC_TEST_OTHER: otherHome,
+        IAC_TEST_CDIR: cdir,
+        IAC_TEST_CWD: workCwd,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+    const check = JSON.parse(res.stdout.trim());
+    assert.equal(check?.status, 'warn', `${label}: ${JSON.stringify(check)}`);
+    assert.match(check.message, /not installed for this project/, label);
+  }
+});
+
+
+test('Antigravity transcript scanner: linear switch detection against repeated USER_SETTINGS_CHANGE tokens', (t) => {
+  const baselineSession = fakeAgySession(t, { id: 'conv-linear-small', models: ['gemini-4-pro'] });
+  const smallCount = 10_000;
+  baselineSession.appendUser(`<USER_REQUEST>x</USER_REQUEST>${'<USER_SETTINGS_CHANGE>'.repeat(smallCount)}`);
+  const tSmall = performance.now();
+  const resSmall = scanAntigravityTranscript(baselineSession.file);
+  const dtSmall = performance.now() - tSmall;
+  assert.deepEqual(resSmall, { model: 'gemini-4-pro', switching: false, midTurn: false, problem: null });
+
+  const s = fakeAgySession(t, { id: 'conv-linear-switch', models: ['gemini-4-pro'] });
+  const largeCount = 80_000;
+  const padding = '<USER_SETTINGS_CHANGE>'.repeat(largeCount);
+  const maxMs = Math.max(dtSmall * 32, 1000);
+
+  // Non-switching huge payload (8x larger than baseline): repeated tags without `changed setting \`Model Selection\`` after them.
+  s.appendUser(`<USER_REQUEST>x</USER_REQUEST>${padding}`);
+  const t0 = performance.now();
+  const res1 = scanAntigravityTranscript(s.file);
+  const dt1 = performance.now() - t0;
+  assert.deepEqual(res1, { model: 'gemini-4-pro', switching: false, midTurn: false, problem: null });
+  assert.ok(dt1 < maxMs && dt1 < 5000, `non-switching 8x scan took ${dt1.toFixed(1)} ms (baseline ${dtSmall.toFixed(1)} ms)`);
+
+  // Phrase appearing before <USER_SETTINGS_CHANGE> (and only repeated open tags after) must not trigger switch.
+  s.appendPlanner('gemini-4-pro');
+  s.appendUser('<USER_REQUEST>x</USER_REQUEST>changed setting `Model Selection`<USER_SETTINGS_CHANGE>no match');
+  assert.deepEqual(scanAntigravityTranscript(s.file), { model: 'gemini-4-pro', switching: false, midTurn: false, problem: null });
+
+  // Phrase between two <USER_SETTINGS_CHANGE> tags must trigger switch (catches lastIndexOf(SETTINGS_TAG)).
+  s.appendUser('<USER_REQUEST>x</USER_REQUEST><USER_SETTINGS_CHANGE>changed setting `Model Selection`<USER_SETTINGS_CHANGE>trailing');
+  assert.deepEqual(scanAntigravityTranscript(s.file), { model: null, switching: true, midTurn: false, problem: null });
+
+  // Phrase appearing past index 22 without any <USER_SETTINGS_CHANGE> tag must not trigger switch.
+  s.appendPlanner('gemini-4-pro');
+  s.appendUser('<USER_REQUEST>x</USER_REQUEST><ADDITIONAL_METADATA>padding text longer than twenty-two bytes changed setting `Model Selection`</ADDITIONAL_METADATA>');
+  assert.deepEqual(scanAntigravityTranscript(s.file), { model: 'gemini-4-pro', switching: false, midTurn: false, problem: null });
+
+  // Matching phrase after <USER_SETTINGS_CHANGE> in a repeated-token record scales linearly (and case-insensitively).
+  s.appendUser(`<USER_REQUEST>x</USER_REQUEST>${padding}Changed Setting \`Model Selection\``);
+  const t1 = performance.now();
+  const res2 = scanAntigravityTranscript(s.file);
+  const dt2 = performance.now() - t1;
+  assert.deepEqual(res2, { model: null, switching: true, midTurn: false, problem: null });
+  assert.ok(dt2 < maxMs && dt2 < 5000, `switching 8x scan took ${dt2.toFixed(1)} ms (baseline ${dtSmall.toFixed(1)} ms)`);
+});
+
+test('Antigravity attestation: conversation id lookup requires exact directory casing on case-insensitive filesystems', (t) => {
+  const s = fakeAgySession(t, { id: 'conv-abc', models: ['gemini-4-pro'] });
+  const brainDir = path.join(s.appDir, 'brain');
+  const origReaddir = fs.readdirSync;
+
+  // Baseline exact case resolves cleanly.
+  assert.ok(findAntigravityTranscriptDetail('conv-abc', s.env).path);
+
+  // Case-variant via readdirSync works cross-platform (canonicalising 8.3/drive/prefix paths on Windows).
+  const canon = (p) => {
+    try { return process.platform === 'win32' ? fs.realpathSync.native(String(p)) : fs.realpathSync(String(p)); }
+    catch { return path.resolve(String(p)); }
+  };
+  const brainCanon = canon(brainDir);
+  let mockHits = 0;
+  t.mock.method(fs, 'readdirSync', (p, ...rest) => {
+    if (path.relative(canon(p), brainCanon) === '') { mockHits++; return ['CONV-ABC']; }
+    return origReaddir.call(fs, p, ...rest);
+  });
+  assert.equal(findAntigravityTranscriptDetail('conv-abc', s.env).reason, 'transcript-not-found');
+  assert.equal(antigravityIdentity({ ...CLEAN, ...s.env, ANTIGRAVITY_CONVERSATION_ID: 'conv-abc' }).transcript, null);
+  assert.ok(mockHits >= 2, `expected readdirSync mock to intercept brainDir (hits=${mockHits})`);
+  t.mock.restoreAll();
+
+  // Real case-insensitive filesystem check (Windows NTFS / macOS / WSL /mnt/c).
+  if (fs.existsSync(path.join(brainDir, 'CONV-ABC'))) {
+    for (const variant of ['CONV-ABC', 'Conv-Abc']) {
+      assert.equal(findAntigravityTranscriptDetail(variant, s.env).reason, 'transcript-not-found');
+      const id = antigravityIdentity({ ...CLEAN, ...s.env, ANTIGRAVITY_CONVERSATION_ID: variant });
+      assert.equal(id.transcript, null);
+      assert.equal(id.model, null);
+      assert.equal(antigravityHookSessionDetail({ conversationId: variant, transcriptPath: s.file }, { ...CLEAN, ANTIGRAVITY_APP_DATA_DIR: s.appDir }).reason, 'transcript-not-found');
+    }
+    assert.ok(findAntigravityTranscriptDetail('conv-abc', s.env).path);
+  }
+});
+
+test('Antigravity agy-hook attestation accepts sibling transcript_full.jsonl while rejecting uncontained or non-allowlisted paths', async (t) => {
+  const { home } = freshStore(t);
+  const s = fakeAgySession(t, { id: 'conv-full-hook', models: ['gemini-4-carbon-medium'] });
+  const logsDir = path.dirname(s.file);
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  const otherSibling = path.join(logsDir, 'other.jsonl');
+  const peer = fakeAgySession(t, { id: 'conv-full-peer', root: s.home, models: ['gemini-4-carbon-medium'] });
+  const peerFull = path.join(path.dirname(peer.file), 'transcript_full.jsonl');
+  fs.writeFileSync(fullPath, `${fs.readFileSync(s.file, 'utf8')}{"step_index":99,"type":"OMITTED_STEP"}\n`);
+  fs.writeFileSync(otherSibling, '');
+  fs.writeFileSync(peerFull, '');
+
+  const hookEnv = { ...CLEAN, ...s.env };
+  const accepted = antigravityHookSessionDetail({ conversationId: s.id, transcriptPath: fullPath }, hookEnv);
+  assert.equal(accepted.session, s.id);
+  assert.equal(accepted.transcript, fs.realpathSync.native ? fs.realpathSync.native(s.file) : fs.realpathSync(s.file));
+  assert.equal(antigravityHookSessionDetail({ conversationId: s.id, transcriptPath: otherSibling }, hookEnv).reason, 'transcript-mismatch');
+  assert.equal(antigravityHookSessionDetail({ conversationId: s.id, transcriptPath: peerFull }, hookEnv).reason, 'transcript-mismatch');
+
+  const outside = path.join(s.home, 'outside-transcript-full.jsonl');
+  fs.writeFileSync(outside, '');
+  const dirSession = fakeAgySession(t, { id: 'conv-full-dir', root: s.home, models: ['gemini-4-carbon-medium'] });
+  const dirFull = path.join(path.dirname(dirSession.file), 'transcript_full.jsonl');
+  fs.mkdirSync(dirFull);
+  assert.equal(antigravityHookSessionDetail({ conversationId: dirSession.id, transcriptPath: dirFull }, { ...CLEAN, ...dirSession.env }).reason, 'transcript-mismatch');
+
+  const missingSession = fakeAgySession(t, { id: 'conv-full-missing', root: s.home, models: ['gemini-4-carbon-medium'] });
+  assert.equal(antigravityHookSessionDetail({ conversationId: missingSession.id, transcriptPath: path.join(path.dirname(missingSession.file), 'transcript_full.jsonl') }, { ...CLEAN, ...missingSession.env }).reason, 'transcript-unresolvable');
+
+  if (process.platform !== 'win32') {
+    const symSession = fakeAgySession(t, { id: 'conv-full-sym', root: s.home, models: ['gemini-4-carbon-medium'] });
+    const symFull = path.join(path.dirname(symSession.file), 'transcript_full.jsonl');
+    fs.symlinkSync(outside, symFull);
+    assert.equal(antigravityHookSessionDetail({ conversationId: symSession.id, transcriptPath: symFull }, { ...CLEAN, ...symSession.env }).reason, 'transcript-mismatch');
+  }
+
+  // End-to-end PreInvocation CLI invocation passing transcript_full.jsonl emits brief-emitted receipt and injects the wait.
+  const ws = fs.mkdtempSync(path.join(s.home, 'iac-full-ws-'));
+  const pluginData = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-full-pdata-'));
+  t.after(() => {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(pluginData, { recursive: true, force: true });
+  });
+  const projName = `local:${path.basename(ws)}`;
+  const opened = await new Agora(home, { env: {} }).open({
+    as: 'ada', project: projName, title: 'Transcript full live smoke check', body: 'Need gemini check', waitingOn: ['gemini'],
+  });
+  const res = spawnSync(process.execPath, [BIN, 'agy-hook'], {
+    env: { ...process.env, ...CLEAN, ...s.env, IAC_HOME: home, PLUGIN_DATA: pluginData },
+    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: s.id, transcriptPath: fullPath, cwd: ws, workspacePaths: [ws] }),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stderr, '');
+  const out = JSON.parse(res.stdout.trim());
+  assert.match(out?.injectSteps?.[0]?.systemMessage?.systemMessage || '', new RegExp(`waiting on gemini.*${opened.thread}`));
+  const receipt = JSON.parse(fs.readFileSync(path.join(pluginData, 'iac-hook-receipt', AGY_HOOK_RECEIPT_FILE), 'utf8'));
+  assert.equal(receipt.status, 'brief-emitted');
 });

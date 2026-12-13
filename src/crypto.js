@@ -3,15 +3,51 @@ import {
   createPublicKey, createPrivateKey, randomBytes,
 } from 'node:crypto';
 
-/** Stable JSON: keys sorted recursively, undefined values dropped. */
-export function canonical(v) {
+export const CANONICAL_MAX_DEPTH = 64;
+
+export class CanonicalError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'CanonicalError';
+    this.code = code;
+  }
+}
+
+function canonicalize(v, depth, seen) {
+  if (depth > CANONICAL_MAX_DEPTH) {
+    throw new CanonicalError('max-depth', `canonical nesting exceeds max depth (${CANONICAL_MAX_DEPTH})`);
+  }
+  if (v !== null && typeof v === 'object' && typeof v.toJSON === 'function') v = v.toJSON();
+  if (v instanceof BigInt || v instanceof Number || v instanceof String || v instanceof Boolean) v = v.valueOf();
+  if (v === undefined || typeof v === 'function' || typeof v === 'symbol') return undefined;
+  if (typeof v === 'bigint') throw new CanonicalError('unsupported-type', 'cannot canonicalize bigint');
   if (v === null || typeof v !== 'object') return JSON.stringify(v);
-  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
-  return '{' + Object.keys(v)
-    .filter((k) => v[k] !== undefined)
-    .sort()
-    .map((k) => JSON.stringify(k) + ':' + canonical(v[k]))
-    .join(',') + '}';
+  if (seen.has(v)) throw new CanonicalError('circular', 'cannot canonicalize circular reference');
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) {
+      const items = [];
+      for (let i = 0; i < v.length; i++) {
+        const item = canonicalize(v[i], depth + 1, seen);
+        items.push(item === undefined ? 'null' : item);
+      }
+      return '[' + items.join(',') + ']';
+    }
+    const entries = [];
+    for (const k of Object.keys(v).sort()) {
+      const val = canonicalize(v[k], depth + 1, seen);
+      if (val !== undefined) entries.push(JSON.stringify(k) + ':' + val);
+    }
+    return '{' + entries.join(',') + '}';
+  } finally {
+    seen.delete(v);
+  }
+}
+
+/** Stable JSON: keys sorted recursively, undefined/non-JSON values normalized or guarded. */
+export function canonical(v) {
+  const out = canonicalize(v, 0, new Set());
+  return out === undefined ? 'null' : out;
 }
 
 export function generateKeypair() {
@@ -39,12 +75,46 @@ export function signEvent(event, privatePem) {
 // cache is cleared wholesale if something feeds it many distinct keys.
 const KEY_CACHE_MAX = 256;
 const KEY_PEM_MAX = 4096;
+const PRIVATE_PEM_RE = /-----BEGIN\b[^-]*PRIVATE KEY-----/;
+const PRIVATE_DER_TYPES = new Set(['pkcs1', 'pkcs8', 'sec1']);
 const keyCache = new Map();
+
+function rejectPrivateKeyInput(input, unwrapped = false) {
+  if (typeof input === 'string') {
+    if (PRIVATE_PEM_RE.test(input)) throw new TypeError('verifyEvent rejects PRIVATE KEY input');
+    return;
+  }
+  if (ArrayBuffer.isView(input)) {
+    const text = Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString('latin1');
+    if (PRIVATE_PEM_RE.test(text)) throw new TypeError('verifyEvent rejects PRIVATE KEY input');
+    return;
+  }
+  if (input && typeof input === 'object') {
+    if (input.type === 'private') throw new TypeError('verifyEvent rejects private KeyObject input');
+    if (typeof input.type === 'string' && PRIVATE_DER_TYPES.has(input.type.toLowerCase())) {
+      throw new TypeError(`verifyEvent rejects private key type: ${input.type}`);
+    }
+    if (input.format === 'jwk' && input.key && typeof input.key === 'object' && 'd' in input.key) {
+      throw new TypeError('verifyEvent rejects private JWK input');
+    }
+    if (!unwrapped && 'key' in input) rejectPrivateKeyInput(input.key, true);
+  }
+}
+
+function parsePublicKey(publicPem) {
+  rejectPrivateKeyInput(publicPem);
+  const key = createPublicKey(publicPem);
+  if (key.asymmetricKeyType !== 'ed25519') {
+    throw new TypeError(`verifyEvent requires an ed25519 public key (got ${key.asymmetricKeyType})`);
+  }
+  return key;
+}
+
 function publicKeyFor(publicPem) {
-  if (typeof publicPem !== 'string' || publicPem.length > KEY_PEM_MAX) return createPublicKey(publicPem);
+  if (typeof publicPem !== 'string' || publicPem.length > KEY_PEM_MAX) return parsePublicKey(publicPem);
   let key = keyCache.get(publicPem);
   if (!key) {
-    key = createPublicKey(publicPem);
+    key = parsePublicKey(publicPem);
     if (keyCache.size >= KEY_CACHE_MAX) keyCache.clear();
     keyCache.set(publicPem, key);
   }

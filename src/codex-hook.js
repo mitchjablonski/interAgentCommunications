@@ -6,6 +6,10 @@ const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SCAN_CHUNK = 64 * 1024;
 const MAX_RECORD = 256 * 1024;
 export const MAX_SCAN = 64 * 1024 * 1024;
+/** Non-empty records examined before giving up (scan-cap); a real rollout's newest context is a few records back. */
+export const MAX_SCAN_RECORDS = 200_000;
+/** Wall-clock budget for one scan (scan-cap), well inside the hook's 10 s timeout. */
+export const SCAN_DEADLINE_MS = 3000;
 
 /**
  * THREAD is the current task; SESSION is the root session that spawned it. Only THREAD names
@@ -70,13 +74,13 @@ function findRolloutDetail(root, session) {
       else if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith(suffix)) {
         const real = containedFile(p, root);
         if (real && rolloutNamesSession(real, session)) {
-          if (found && found !== real) return { reason: 'rollout-ambiguous' }; // duplicate records cannot attest which is live
+          if (found && found !== real) return { reason: 'rollout-ambiguous', cause: 'duplicate' }; // duplicate records cannot attest which is live
           found = real;
         }
       }
     }
   }
-  if (stack.length) return { reason: 'rollout-ambiguous' };
+  if (stack.length) return { reason: 'rollout-ambiguous', cause: 'budget' };
   return found ? { path: found } : { reason: 'rollout-not-found' };
 }
 
@@ -147,11 +151,15 @@ function validModel(model) {
   return typeof model === 'string' && model.length > 0 && model.length <= 256 && !/[\s\x00-\x1f\x7f]/.test(model);
 }
 
+/** Returned by largeRecordModel when the scan's deadline passes mid-record: the scan ends with scan-cap. */
+const EXPIRED = Symbol('scan deadline');
 /** Validate an oversized JSON record while retaining only identity fields and bounded tokens. */
-function largeRecordModel(fd, start, end) {
+function largeRecordModel(fd, start, end, expired = () => false) {
   const chunk = Buffer.alloc(SCAN_CHUNK); let position = start; let index = 0; let length = 0;
   const peek = () => {
     if (index === length) {
+      // one record can be most of the scan window: keep the deadline in force while it is classified
+      if (expired()) throw EXPIRED;
       length = fs.readSync(fd, chunk, 0, Math.min(chunk.length, end - position), position);
       position += length; index = 0;
     }
@@ -210,7 +218,7 @@ function largeRecordModel(fd, start, end) {
     const record = value(0, 1); space(); if (peek() !== -1) fail();
     if (record?.type !== 'turn_context') return undefined;
     return validModel(record.payload?.model) ? record.payload.model : null;
-  } catch { return null; } // an unclassifiable large record may be the newest context
+  } catch (e) { if (e === EXPIRED) return EXPIRED; return null; } // an unclassifiable large record may be the newest context
 }
 
 /**
@@ -218,12 +226,14 @@ function largeRecordModel(fd, start, end) {
  * Returns `{ model, problem }`: `problem` is null when the scan completed (a null model then
  * means the rollout has no turn context yet), else why the model cannot be established:
  * 'invalid-record' (the newest relevant record is complete but unparseable or names an
- * invalid model; fail closed), 'scan-cap' (no turn context within the cap), 'unreadable'.
+ * invalid model; fail closed), 'scan-cap' (no turn context within the byte, record or time
+ * budget), 'unreadable'. Runs of bare newlines are skipped without allocating.
  * A final segment with no terminating newline is a record Codex is still appending: it is
  * skipped as in flight, and the scan continues with the last complete record.
  */
-export function scanCodexModel(file) {
+export function scanCodexModel(file, { maxRecords = MAX_SCAN_RECORDS, deadlineMs = SCAN_DEADLINE_MS, now = () => performance.now() } = {}) {
   let fd;
+  const deadline = now() + deadlineMs; let records = 0;
   try {
     fd = fs.openSync(file, 'r');
     let position = fs.fstatSync(fd).size; let recordEnd = position; const size = position;
@@ -243,23 +253,33 @@ export function scanCodexModel(file) {
     };
     const modelInRecord = (start) => {
       if (inFlight && recordEnd === size) return undefined; // still being appended: not a record yet
-      if (oversized) return largeRecordModel(fd, start, recordEnd);
+      if (oversized) return largeRecordModel(fd, start, recordEnd, () => now() > deadline);
       const text = suffix.toString('utf8'); if (!text.trim()) return undefined;
       let event; try { event = JSON.parse(text); } catch { return null; }
       if (event?.type !== 'turn_context') return undefined;
       return validModel(event.payload?.model) ? event.payload.model : null;
     };
-    const found = (model) => (model === null ? { model: null, problem: 'invalid-record' } : { model, problem: null });
+    const found = (model) => model === EXPIRED ? { model: null, problem: 'scan-cap' } : (model === null ? { model: null, problem: 'invalid-record' } : { model, problem: null });
     while (position > minimum) {
+      // per chunk, on a monotonic clock: bounds the scan to the deadline plus one record's classification
+      if (now() > deadline) return { model: null, problem: 'scan-cap' };
       const length = Math.min(position - minimum, chunk.length); position -= length;
       const read = fs.readSync(fd, chunk, 0, length, position);
       if (read !== length) return { model: null, problem: 'unreadable' };
       let end = read;
       while (end > 0) {
+        // a run of bare newlines is a run of empty records: step over it without allocating
+        if (chunk[end - 1] === 10 && suffix.length === 0 && !oversized) {
+          let k = end - 1; while (k > 0 && chunk[k - 1] === 10) k--;
+          end = k; recordEnd = position + k;
+          continue;
+        }
         const newline = chunk.lastIndexOf(10, end - 1);
         append(chunk.subarray(newline + 1, end));
         if (newline < 0) break;
         const model = modelInRecord(position + newline + 1); if (model !== undefined) return found(model);
+        // budget: a flood of tiny records ("{}", whitespace) must not outrun the hook's timeout
+        if (++records >= maxRecords) return { model: null, problem: 'scan-cap' };
         suffix = Buffer.alloc(0); oversized = false; end = newline; recordEnd = position + newline;
       }
     }
@@ -277,10 +297,17 @@ export function codexRolloutIdentity(env = process.env) {
   if (codexRootOnly(env)) return { harness: 'codex', session: null, rollout: null, model: null, rootOnly: true, unattestable: CODEX_ROOT_ONLY_REASON };
   const session = codexTaskId(env);
   if (!session) return null;
-  if (!codexRoot(env)) return { harness: 'codex', session, rollout: null, model: null, unattestable: CODEX_RELATIVE_HOME_REASON };
+  const home = codexRoot(env);
+  if (!home) return { harness: 'codex', session, rollout: null, model: null, unattestable: CODEX_RELATIVE_HOME_REASON };
   if (typeof session !== 'string' || !ID_RE.test(session)) return { harness: 'codex', session, rollout: null, model: null };
-  const rollout = codexRolloutPath(session, env);
-  if (!rollout) return { harness: 'codex', session, rollout, model: null };
+  const detail = findRolloutDetail(path.join(home, 'sessions'), session);
+  const rollout = detail.path ?? null;
+  if (!rollout) {
+    return {
+      harness: 'codex', session, rollout: null, model: null,
+      ...(detail.reason === 'rollout-ambiguous' ? { transcriptProblem: detail.cause === 'budget' ? 'scan-budget' : 'ambiguous' } : {}),
+    };
+  }
   const { model, problem } = scanCodexModel(rollout);
   return { harness: 'codex', session, rollout, model, ...(problem ? { modelProblem: problem } : {}) };
 }

@@ -3,6 +3,10 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { envVar, envSource } from './env.js';
+import { CANONICAL_MAX_DEPTH } from './crypto.js';
+
+/** Valid thread id: `t-` + at least 6 lowercase hex digits. */
+export const THREAD_ID = /^t-[0-9a-f]{6,}$/;
 
 export const DEFAULT_CONFIG = {
   human: 'human',
@@ -13,8 +17,9 @@ export const DEFAULT_CONFIG = {
   // `iac set-launch <agent> -- <command...>`.
   launch: {},
   // agent name -> model-id globs. A session whose harness reports a matching model
-  // writes as that agent. Seeded for the Claude families; an entry is inert unless
-  // the name is also a registered agent, so this is not a roster. Extend with
+  // writes as that agent. Seeded for the Claude families; this is not a roster: a session
+  // whose model maps to an entry that is not also a registered agent is read-only (launcher
+  // binding and --as included) until the operator registers it. Extend with
   // `iac add-agent <name> --models '<glob>,...'` or `iac set-models`.
   families: {
     fable: ['claude-fable-*'],
@@ -42,7 +47,7 @@ export const DEFAULT_CONFIG = {
     perThreadLifetime: 8,
     familyGlobalPerHour: 36,
     openThreadsPerAgent: 3,
-    consecutiveGraceMin: 120,
+    consecutiveGraceMin: 15,
     pingPongWindow: 6,
     threadPostCap: 24,
     objectionsPerAgentPerThread: 1,
@@ -63,8 +68,17 @@ export const DEFAULT_CONFIG = {
     // only (no events, no escalation); it keeps showing until claimed, answered or expired.
     stallHours: 12,
     claimStaleHours: 4,
+    // The largest thread file iac reads, in bytes. A bigger file is never read: it is listed as
+    // unreadable, verify reports it as too-large, writes are refused, and repair leaves it alone.
+    // The human may change it in config.json (a JSON number); a value below THREAD_FILE_MAX_FLOOR
+    // or not a number is ignored, one above THREAD_FILE_MAX_CEILING is clamped to it.
+    threadFileMaxBytes: 16 * 1024 * 1024,
   },
 };
+/** config.limits.threadFileMaxBytes below this (1 MiB) is ignored, so a typo cannot make normal threads unreadable. */
+export const THREAD_FILE_MAX_FLOOR = 1024 * 1024;
+/** ...and above this (1 GiB) it is clamped: a thread is read whole into memory. */
+export const THREAD_FILE_MAX_CEILING = 1024 * 1024 * 1024;
 
 export const KINDS = ['question', 'answer', 'proposal', 'objection', 'status', 'ack', 'handoff', 'resolution'];
 
@@ -176,6 +190,8 @@ export function resolveHomeWhy(explicit, env = process.env, { homedir = os.homed
 export function resolveHome(explicit, env = process.env) { return resolveHomeWhy(explicit, env).home; }
 
 /** One read cache per process. Entries are keyed by a store's spelled path (see storeCacheKey). */
+/** How long a failed thread read is answered from memory while the file is unchanged (see _readThreadFile). */
+const READ_FAIL_TTL_MS = 10_000;
 const READS = new Map();
 /**
  * Bumped whenever cached reads are dropped (an invalidate, a lock taken, a write). An async read
@@ -255,11 +271,16 @@ export const LOCK_STALE_MS = 30_000;
 export const LOCK_ASIDE_MAX_AGE_MS = 5 * 60_000;
 
 export class Store {
-  constructor(home, { cacheKey } = {}) {
+  constructor(home, { cacheKey, fsync } = {}) {
     const r = resolveHomeWhy(home);
     this.home = r.home;
     this.homeSource = r.why;   // which resolution rule chose the store (iac paths / whoami)
     this._keyOpts = cacheKey;   // tests only: storeCacheKey options (injected stat/realpath)
+    // writeJson fsyncs unless the caller passes fsync: false, which only test fixtures do (see
+    // writeJson). Deliberately no environment variable: an inherited one would silently drop
+    // durability in a real CLI, MCP or embedded process.
+    this.fsync = fsync !== false;
+    this._readFail = new Map();   // thread path -> the last read failure, see _readThreadFile
     this._damaged = new Set();   // thread ids whose last parse found unparseable lines
     this.threadsDir = path.join(this.home, 'threads');
     this.archiveDir = path.join(this.home, 'archive');   // expired threads, moved here by the sweep; never read on a hot path
@@ -276,7 +297,13 @@ export class Store {
     this._lockToken = null;   // the token naming our entry (.lock/owner-<token>) while we hold the store lock
     this._lockDirIdent = null;   // identity (ino, birthtime) of the .lock dir we hold, so release removes only that one
     this._lastBeat = 0;
-    this._lockNow = () => Date.now();   // the lock's clock: stale judgement and heartbeat stamps (tests move it)
+    this._lockNow = () => Date.now();   // the caller's clock: the fast stale check and the owner/dir heartbeat stamps (tests move it)
+    // The store's clock (see _breakStale): "now" as the file system stamps it, read from a probe
+    // file, and the stamp of this holder's heartbeat evidence file, written so the file system
+    // dates it. Tests replace both with one seam clock to move store time without waiting.
+    this._fsNow = () => this._storeClockNow();
+    this._fsTouch = (p) => fs.writeFileSync(p, String(process.pid));
+    this._staleUnconfirmed = null;   // why the last stale-looking lock was left in place (no store-clock evidence), for the timeout message
     this._heartbeatMs = 3_000;   // async holders refresh the lock this often
     this._fs = { platform: process.platform };   // tests stand in another platform
     this._warn = (m) => { try { process.stderr.write(m + '\n'); } catch { /* no stderr */ } };
@@ -392,9 +419,21 @@ export class Store {
     return v;
   }
   /**
-   * Atomic replace: write a uniquely named sibling, then rename it over the target. The
-   * target's permission bits are carried over (a 0600 config stays 0600), the temp name is
-   * per call so two writers never share one, and the temp file is removed if anything fails.
+   * Atomic replace: write and fsync a uniquely named sibling, rename it over the target,
+   * then sync the parent directory on platforms that support it. The target's permission
+   * bits are carried over (a 0600 config stays 0600): fchmod runs after the bytes are
+   * written and before the fsync, so the synced file has its final mode. The temp name is
+   * per call so two writers never share one, and if anything fails before the rename the
+   * temp file is removed, but only when this call's exclusive open created it. Once the
+   * rename commits, a directory-sync failure warns rather than throwing so callers do not
+   * treat a landed write as failed.
+   *
+   * The two fsyncs are skipped only when the Store was built with `fsync: false` (Agora passes
+   * the option through). That option is for in-process test fixtures only: they write
+   * config.json and agents.json a few thousand times, which on a slow CI disk costs minutes.
+   * No environment variable can turn it off, so subprocesses and every ordinary constructor
+   * stay durable. The write stays atomic (temp file + rename) either way; only durability
+   * across power loss is given up. Never pass it for a real store.
    */
   writeJson(file, obj) {
     const p = path.join(this.home, file);
@@ -402,24 +441,54 @@ export class Store {
       let mode;
       try { mode = fs.statSync(p).mode & 0o7777; } catch (e) { if (e.code !== 'ENOENT') throw e; }
       const tmp = `${p}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      const bytes = Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      let created = false;   // this call's O_EXCL open made `tmp`: only then is it ours to remove
+      let landed = false;
       try {
-        fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { flag: 'wx', ...(mode !== undefined ? { mode } : {}) });
-        if (mode !== undefined) fs.chmodSync(tmp, mode);   // the create mode is masked by umask
+        const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), mode ?? 0o666);
+        created = true;
+        try {
+          let offset = 0;
+          while (offset < bytes.length) {
+            const n = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+            if (!Number.isSafeInteger(n) || n <= 0 || n > bytes.length - offset) throw new Error(`write made no valid progress: ${tmp}`);
+            offset += n;
+          }
+          if (mode !== undefined) fs.fchmodSync(fd, mode);   // the create mode is masked by umask
+          if (this.fsync) fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
         renameReplacing(tmp, p);
+        landed = true;
+        if (this.fsync) {
+          try {
+            syncDirectory(path.dirname(p));
+          } catch (e) {
+            this._warn(`iac: ${p} was written, but syncing directory ${path.dirname(p)} failed (${e.code || e.message}); durability across power loss is uncertain`);
+          }
+        }
       } finally {
-        try { fs.unlinkSync(tmp); } catch { /* renamed into place, or never created */ }
+        if (created && !landed) try { fs.unlinkSync(tmp); } catch { /* already gone */ }
       }
     });
   }
 
-  assertConfigReadable() {
+  assertConfigReadable({ retries = 3, retryMs = 15 } = {}) {
     const p = path.join(this.home, 'config.json');
-    try {
-      if (!fs.statSync(p).isFile()) throw Object.assign(new Error(`${p} is not a file`), { code: 'EISDIR' });
-      fs.readFileSync(p, 'utf8');
-    } catch (e) {
-      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;
-      throw new Error(`${this.home} config.json cannot be read (${e.code || e.message}); refusing to write with default limits and family rules`);
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; ; i++) {
+      try {
+        if (!fs.statSync(p).isFile()) throw Object.assign(new Error(`${p} is not a file`), { code: 'EISDIR' });
+        const text = fs.readFileSync(p, 'utf8');
+        if (this._lockToken) READS.set(this._own() + 'json:config.json', { v: text, id: this._ck?.id ?? null });
+        return;
+      } catch (e) {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;
+        if (this._transientLockError(e) && i < retries) {
+          Atomics.wait(pause, 0, 0, retryMs);
+          continue;
+        }
+        throw new Error(`${this.home} config.json cannot be read (${e.code || e.message}); refusing to write with default limits and family rules`);
+      }
     }
   }
 
@@ -439,10 +508,15 @@ export class Store {
       // archiveRetentionDays too: an unreadable retention must never mean "delete after 30 days"
       cfg.limits[k] = typeof n === 'number' && Number.isFinite(n) ? n : (k === 'waitTtlHours' || k === 'stallHours' || k === 'archiveRetentionDays' ? 0 : d);
     }
+    // the size cap takes a JSON number only (not a numeric string), at least the floor, at most the ceiling
+    const cap = c.limits?.threadFileMaxBytes;
+    cfg.limits.threadFileMaxBytes = typeof cap === 'number' && cap >= THREAD_FILE_MAX_FLOOR ? Math.floor(Math.min(cap, THREAD_FILE_MAX_CEILING)) : DEFAULT_CONFIG.limits.threadFileMaxBytes;
     delete cfg.limits.globalPerHour;   // retired: superseded by familyGlobalPerHour
     return cfg;
   }
   saveConfig(c) { this.writeJson('config.json', c); }
+  /** The thread file size cap in bytes (config.limits.threadFileMaxBytes, see config()). Every whole-file thread read is bounded by it. */
+  threadFileMax() { return this.config().limits.threadFileMaxBytes; }
 
   registry() { const r = this.readJson('agents.json', {}); return r && typeof r === 'object' && !Array.isArray(r) ? r : {}; }
   saveRegistry(r) { this.writeJson('agents.json', r); }
@@ -481,28 +555,68 @@ export class Store {
 
   /** Thread ids: `t-` + hex. New ids carry 4 random bytes (8 hex); 3-byte ids from before stay valid. */
   threadPath(id) {
-    if (!/^t-[0-9a-f]{6,}$/.test(id)) throw new Error(`bad thread id: ${id}`);
+    if (typeof id !== 'string' || !THREAD_ID.test(id)) throw new Error(`bad thread id: ${id}`);
     return path.join(this.threadsDir, `${id}.ndjson`);
   }
+  /** Cached `Dirent` listing of `threads/` (shared cache key `'threadIds'` invalidated by thread mutations). */
+  _threadEntries() {
+    return this._cached('threadIds', () => {
+      try { return fs.readdirSync(this.threadsDir, { withFileTypes: true }); } catch { return []; }
+    });
+  }
+  _idsFrom(entries) {
+    return entries
+      .filter((d) => d.isFile() && d.name.endsWith('.ndjson'))
+      .map((d) => d.name.slice(0, -7))
+      .filter((id) => THREAD_ID.test(id));
+  }
   threadIds() {
-    return this.threadNames().filter((f) => f.endsWith('.ndjson')).map((f) => f.slice(0, -7));
+    return this._idsFrom(this._threadEntries());
+  }
+  /** List valid thread ids, rethrowing directory read errors (EPERM/EACCES/EBUSY) instead of returning empty. */
+  threadIdsStrict() {
+    let ents;
+    try { ents = fs.readdirSync(this.threadsDir, { withFileTypes: true }); } catch (e) {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    }
+    return this._idsFrom(ents);
   }
   /** Every name in threads/ (thread files, repair sidecars and candidates): one cached listing. */
   threadNames() {
-    return this._cached('threadIds', () => { try { return fs.readdirSync(this.threadsDir); } catch { return []; } }).slice();
+    return this._threadEntries().map((d) => d.name);
   }
   /**
    * Ids that have recovery evidence beside their thread file in `names` (a threadNames()
-   * listing): a repair's `<id>.damaged` quarantine or a leftover `<id>.ndjson.repair-*.tmp`
-   * candidate. The sweep never archives such a thread: the evidence must stay with it.
+   * listing): a repair's `<id>.damaged` / `<id>.damaged.<n>` / `<id>.ndjson.damaged`
+   * quarantine or a leftover `<id>.ndjson.repair-*.tmp` candidate. The sweep never archives
+   * such a thread: the evidence must stay with it.
    */
   static evidenceIds(names) {
     const out = new Set();
     for (const n of names) {
-      const m = /^(t-[0-9a-f]{6,})\.(.+)$/.exec(n);
-      if (m && m[2] !== 'ndjson') out.add(m[1]);
+      const m = /^(t-[0-9a-f]{6,})\.(?:damaged(?:\.[1-9]\d*)?|ndjson\.damaged|ndjson\.repair-[^./\\]+\.tmp)$/.exec(n);
+      if (m) out.add(m[1]);
     }
     return out;
+  }
+  /**
+   * Choose the quarantine filename for the next repair of `id`.
+   * Uses `<id>.damaged` until a completed repair event in the thread records it,
+   * then numbers subsequent repairs `<id>.damaged.2`, `<id>.damaged.3`, ...
+   * An unaccounted sidecar on disk (aborted prior repair or racing peer) still
+   * collides on `writeExclusive` with EEXIST so crash-recovery invariants hold.
+   */
+  static nextRepairQuarantine(id, events) {
+    const used = new Set();
+    for (const e of events || []) {
+      if (e?.type === 'repair' && typeof e.quarantine === 'string') used.add(e.quarantine);
+    }
+    const base = `${id}.damaged`;
+    if (!used.has(base)) return base;
+    let n = 2;
+    while (used.has(`${base}.${n}`)) n++;
+    return `${base}.${n}`;
   }
   /**
    * The thread's valid events, plus the lines that are not one: `damaged` is
@@ -513,11 +627,47 @@ export class Store {
     this._beatIfDue();   // a holder deriving a big board keeps its lock fresh (see _beatIfDue)
     const p = this.threadPath(id);
     // cache the raw text and parse per call, so callers can never share or mutate events
-    const text = this._cached(`t:${id}`, () => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } });
+    // a scanner briefly holding the file on Windows/drvfs is retried; anything else (or a fault that persists) is thrown
+    const text = this._cached(`t:${id}`, () => { try { return this._readThreadFile(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } });
     if (text == null) return null;
     const { events, damaged } = parseThread(id, Buffer.from(text));
     if (damaged.length) this._damaged.add(id); else this._damaged.delete(id);
     return { events, damaged };
+  }
+  /**
+   * Read a thread file. A failure (other than ENOENT) is tagged `iacUnreadable`, so callers can
+   * tell a file that cannot be read from a bug elsewhere, and remembered for READ_FAIL_TTL_MS
+   * against the file's mtime, size and mode (and the size cap): a board derivation that meets the same unreadable
+   * file dozens of times pays the transient-retry budget once, not on every read. A write to the
+   * file (and on POSIX a chmod) is retried at once; a fix that stat cannot see, such as a Windows
+   * ACL change, waits out the TTL.
+   */
+  _readThreadFile(p) {
+    // the size cap is part of the file's state here: a raised cap reads a file refused under the old one at once
+    const sig = () => { try { const st = fs.statSync(p); return `${st.mtimeMs}:${st.size}:${st.mode}:${this.threadFileMax()}`; } catch { return null; } };
+    const f = this._readFail.get(p);
+    if (f && Date.now() - f.at < READ_FAIL_TTL_MS && f.sig === sig()) throw f.err;
+    try {
+      const text = this._readRetryingTransient(p); this._readFail.delete(p); return text;
+    } catch (e) {
+      if (e?.code !== 'ENOENT') {
+        try { e.iacUnreadable = true; } catch { /* a frozen error stays untagged */ }
+        // running out of descriptors is the process's state, not the file's: never remembered
+        if (e?.code !== 'EMFILE' && e?.code !== 'ENFILE') this._readFail.set(p, { sig: sig(), at: Date.now(), err: e });
+      }
+      throw e;
+    }
+  }
+  /** The bounded read (readThreadBounded), retried briefly on the errors _transientLockError counts as transient (native Windows, drvfs). */
+  _readRetryingTransient(p, budgetMs = 250) {
+    const start = Date.now(); let wait = 5; const pause = new Int32Array(new SharedArrayBuffer(4));
+    const max = this.threadFileMax();
+    for (;;) {
+      try { return readThreadBounded(p, max).toString('utf8'); } catch (e) {
+        if (e.code === 'ENOENT' || !this._transientLockError(e) || Date.now() - start >= budgetMs) throw e;
+        Atomics.wait(pause, 0, 0, wait); wait = Math.min(wait * 2, 50);
+      }
+    }
   }
   /**
    * Fill the read cache with every thread file's text, up to `concurrency` reads at a time, so
@@ -541,11 +691,11 @@ export class Store {
    * and decides each thread again from a read taken under the lock.
    */
   async prefetchThreads({ concurrency = 16, ids = this.threadIds() } = {}) {
-    let next = 0;
+    let next = 0; const max = this.threadFileMax();
     const worker = async () => {
       while (next < ids.length) {
         const id = ids[next++];
-        let p; try { p = this.threadPath(id); } catch { continue; }   // a stray name: the sync read throws for it as before
+        let p; try { p = this.threadPath(id); } catch { continue; }   // defensive guard if explicit ids include a stray name
         // key and id as they are when the read starts: if the store is re-resolved meanwhile, the entry is a miss, never a wrong answer
         const k = this._own() + `t:${id}`; const dirId = this._ck?.id ?? null;
         const hit = READS.get(k);
@@ -553,7 +703,8 @@ export class Store {
         this._beatIfDue();
         const gen = READS_GEN;
         let text;
-        try { text = await fs.promises.readFile(p, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') continue; text = null; }
+        // over the size cap: skipped unread and not cached, so the synchronous read reports it
+        try { text = (await readThreadBoundedAsync(p, max)).toString('utf8'); } catch (e) { if (e.code !== 'ENOENT') continue; text = null; }
         // filed only if nothing was dropped meanwhile and nobody filed a newer read: else it may be stale
         if (gen === READS_GEN && !READS.has(k)) READS.set(k, { v: text, id: dirId });
       }
@@ -568,12 +719,13 @@ export class Store {
    * attempted and failed is recorded as { error: code }, distinct from one never started.
    */
   async readThreadTexts(ids, { until = Infinity, concurrency = 16, min = 0 } = {}) {
-    const out = new Map(); let next = 0;
+    const out = new Map(); let next = 0; const max = this.threadFileMax();
     const worker = async () => {
       while (next < ids.length && (next < min || performance.now() < until)) {
         const id = ids[next++];
         let p; try { p = this.threadPath(id); } catch { out.set(id, { error: 'EINVAL' }); continue; }
-        try { out.set(id, await fs.promises.readFile(p, 'utf8')); } catch (e) { out.set(id, e.code === 'ENOENT' ? null : { error: e.code || 'EIO' }); }
+        // over the size cap: recorded as an error unread, so the sweep never chooses it
+        try { out.set(id, (await readThreadBoundedAsync(p, max)).toString('utf8')); } catch (e) { out.set(id, e.code === 'ENOENT' ? null : { error: e.code || 'EIO', ...(e.code === 'ETHREADTOOBIG' ? { size: e.size, max: e.max } : {}) }); }
       }
     };
     await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, ids.length)) }, worker));
@@ -588,7 +740,7 @@ export class Store {
 
   /** Where an archived thread lives. Same id rule as threadPath. */
   archivePath(id) {
-    if (!/^t-[0-9a-f]{6,}$/.test(id)) throw new Error(`bad thread id: ${id}`);
+    if (!THREAD_ID.test(id)) throw new Error(`bad thread id: ${id}`);
     return path.join(this.archiveDir, `${id}.ndjson`);
   }
   /**
@@ -623,7 +775,10 @@ export class Store {
     return this._cached('archiveIds', () => {
       if (!this._archiveDirOk()) return [];
       let ents; try { ents = fs.readdirSync(this.archiveDir, { withFileTypes: true }); } catch { return []; }
-      return ents.filter((d) => d.isFile() && d.name.endsWith('.ndjson')).map((d) => d.name.slice(0, -7));
+      return ents
+        .filter((d) => d.isFile() && d.name.endsWith('.ndjson'))
+        .map((d) => d.name.slice(0, -7))
+        .filter((id) => THREAD_ID.test(id));
     }).slice();
   }
   /** True when `id` names an entry in archive/ (false for a malformed id or an uncontained archive/). */
@@ -637,7 +792,11 @@ export class Store {
     const p = this.archivePath(id);
     const text = this._cached(`a:${id}`, () => {
       if (!this._archiveEntry(id)) return null;
-      try { return fs.readFileSync(p, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+      try { return readThreadBounded(p, this.threadFileMax()).toString('utf8'); } catch (e) {
+        if (e.code === 'ENOENT') return null;
+        try { e.iacUnreadable = true; } catch { /* a frozen error stays untagged */ }
+        throw e;
+      }
     });
     if (text == null) return null;
     const { events, damaged } = parseThread(id, Buffer.from(text));
@@ -719,16 +878,24 @@ export class Store {
     return this._mutating([`t:${id}`, 'threadIds'], () => {
       const dir = fs.lstatSync(this.threadsDir);
       if (!dir.isDirectory() || dir.isSymbolicLink()) throw new Error('repair refuses a linked or non-directory threads path');
-      let source;
-      try { source = readRegular(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+      let source; const max = this.threadFileMax();
+      try { source = readRegular(p, max); } catch (e) {
+        if (e.code === 'ENOENT') return null;
+        // too big to read in full: refuse before anything is created, moved or rewritten
+        if (e.code === 'ETHREADTOOBIG') throw repairTooBig(id, e, 'nothing was quarantined, moved or rewritten');
+        throw e;
+      }
       const read = parseThread(id, source.bytes);
-      const event = prepare(read);
+      const quarantineName = Store.nextRepairQuarantine(id, read.events);
+      const event = prepare(read, quarantineName);
       if (!event) return { ok: true, thread: id, repaired: false, lines: 0 };
-      const damagedPath = path.join(this.threadsDir, `${id}.damaged`);
+      const damagedPath = path.join(this.threadsDir, quarantineName);
       const candidatePath = `${p}.repair-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp`;
       const retained = read.retained;
       const separator = retained.length && retained.at(-1) !== 0x0a ? Buffer.from('\n') : Buffer.alloc(0);
       const candidate = Buffer.concat([retained, separator, Buffer.from(JSON.stringify(event) + '\n')]);
+      // the repaired file, audit event included, must itself fit under the cap: else refuse before writing anything
+      if (candidate.length > max) throw repairTooBig(id, { size: candidate.length, max }, 'nothing was quarantined, moved or rewritten', 'the repaired file (with its repair event) would be', '');
       this._beatIfDue();   // a big file on a slow drive: read, parsed, written and synced with no thread read to keep the lock fresh
       // Durable quarantine precedes replacement. Even a crash while writing a sidecar
       // leaves the complete original in place; an existing sidecar blocks a retry.
@@ -738,14 +905,18 @@ export class Store {
         writeExclusive(candidatePath, candidate, source.stat.mode & 0o7777);
         syncDirectory(this.threadsDir);
         const currentDir = fs.lstatSync(this.threadsDir);
-        const current = readRegular(p);
+        const current = readRegular(p, max);
         if (!sameFile(dir, currentDir) || !sameFile(source.stat, current.stat) || !source.bytes.equals(current.bytes)) {
           throw new Error('thread or threads directory changed during repair; refusing replacement');
         }
         renameReplacing(candidatePath, p);
         syncDirectory(this.threadsDir);
       } catch (e) {
-        e.message += ` (repair recovery paths: original ${p}; quarantine ${damagedPath}; candidate ${candidatePath}; inspect before retrying)`;
+        const recovery = ` (repair recovery paths: original ${p}; quarantine ${damagedPath}; candidate ${candidatePath}; inspect before retrying)`;
+        // grown past the cap since the first read: the same refusal, the original never replaced
+        // the quarantine and candidate files are kept as evidence: the caller names them
+        if (e?.code === 'ETHREADTOOBIG' && !e.thread) throw Object.assign(repairTooBig(id, e, `the file grew while it was being repaired, and the original was not replaced${recovery}`), { original: p, leftovers: [damagedPath, candidatePath] });
+        e.message += recovery;
         throw e;
       }
       this._damaged.delete(id);
@@ -791,6 +962,15 @@ export class Store {
       fs.appendFileSync(p, line, { flag: fs.constants.O_WRONLY | fs.constants.O_APPEND });   // ENOENT if gone
     });
   }
+  /** Does the thread file end with '\n' (or is it empty)? appendEvent adds a separator line otherwise. false when it is gone. */
+  threadEndsWithNewline(id) {
+    let fd;
+    try {
+      fd = fs.openSync(this.threadPath(id), 'r');
+      const size = fs.fstatSync(fd).size; if (!size) return true;
+      const b = Buffer.alloc(1); fs.readSync(fd, b, 0, 1, size - 1); return b[0] === 0x0a;
+    } catch (e) { if (e.code === 'ENOENT') return false; throw e; } finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
   /**
    * Stat thread files concurrently, `concurrency` at a time: id -> { size, mtimeMs }, null when
    * gone, or { error } when the stat failed some other way. Not cached; read-only.
@@ -809,11 +989,56 @@ export class Store {
   /** The thread file's stat straight from disk (size, mtimeMs), or null when it is gone. */
   threadStat(id) { try { return fs.statSync(this.threadPath(id)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
   /** The thread file's raw text straight from disk, bypassing the read cache, or null when it is gone. */
-  threadText(id) { try { return fs.readFileSync(this.threadPath(id), 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
+  threadText(id) { try { return readThreadBounded(this.threadPath(id), this.threadFileMax()).toString('utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
   deleteThread(id) { const p = this.threadPath(id); this._mutating([`t:${id}`, 'threadIds'], () => fs.rmSync(p, { force: true })); }
 
-  seen(subject) { return this.readJson(path.join('seen', `${seenName(subject)}.json`), {}); }
-  saveSeen(subject, obj) { this.writeJson(path.join('seen', `${seenName(subject)}.json`), obj); }
+  _readSeenLenient(file) {
+    const raw = this._cached(`seen:${file}`, () => {
+      try { return { state: 'ok', text: fs.readFileSync(path.join(this.home, file), 'utf8') }; }
+      catch (e) { return { state: (e.code === 'ENOENT' || e.code === 'ENAMETOOLONG') ? 'missing' : 'error' }; }
+    });
+    if (raw.state !== 'ok') return raw;
+    try {
+      const v = JSON.parse(stripBom(raw.text));
+      return v && typeof v === 'object' && !Array.isArray(v) ? { state: 'ok', value: v } : { state: 'error' };
+    } catch {
+      return { state: 'error' };
+    }
+  }
+  seen(subject) {
+    const primary = path.join('seen', `${seenName(subject)}.json`);
+    const hit = this._readSeenLenient(primary);
+    if (hit.state === 'ok') return hit.value;
+    if (hit.state === 'error') return {};   // primary exists on disk but unreadable/corrupt: do not fall back to stale legacy
+    const legacy = legacySeenName(subject);
+    if (!legacy) return {};
+    const leg = this._readSeenLenient(path.join('seen', `${legacy}.json`));
+    return leg.state === 'ok' ? leg.value : {};
+  }
+  /**
+   * Strict read of seen-marks straight from disk for --mark-read's read-modify-write.
+   * Falls back to the legacy base64url filename only when the hashed file is absent
+   * (ENOENT). Any read error, corrupt JSON, or non-object value throws so the caller
+   * skips the write instead of overwriting existing marks with {}.
+   */
+  seenStrict(subject) {
+    const primary = path.join('seen', `${seenName(subject)}.json`);
+    const v = this.readJsonStrict(primary);
+    if (v !== undefined) return v;
+    const legacy = legacySeenName(subject);
+    if (!legacy) return {};
+    try {
+      const leg = this.readJsonStrict(path.join('seen', `${legacy}.json`));
+      return leg !== undefined ? leg : {};
+    } catch (e) {
+      if (e.code === 'ENAMETOOLONG') return {};
+      throw e;
+    }
+  }
+  saveSeen(subject, obj) {
+    const file = path.join('seen', `${seenName(subject)}.json`);
+    this._mutating([`seen:${file}`], () => this.writeJson(file, obj));
+  }
 
   /**
    * Cross-process mutex via atomic mkdir. Guardrail checks and the append
@@ -832,7 +1057,10 @@ export class Store {
    * A lock is broken as stale only when its owner entry (or, for a lock with no entry, such
    * as one taken by iac 0.3.x, the directory) has not been touched for LOCK_STALE_MS. Holders
    * refresh both: an async holder on a timer, a long synchronous one by calling heartbeat()
-   * between steps (thread reads do), so a live holder is never taken for a dead one.
+   * between steps (thread reads do), so a live holder is never taken for a dead one. A lock
+   * that looks stale on the caller's clock is broken only once the store's own clock (file
+   * mtimes the file system stamps) confirms it, so holder and breaker clocks that disagree
+   * do not break a live holder (see _breakStale).
    *
    * Guarantees, among clients of this version: no lost lock and no double holder, for any
    * interleaving of releases, breaks and acquisitions, given atomic mkdir, unlink by name and
@@ -867,7 +1095,7 @@ export class Store {
     let result;
     try { result = await fn(); } catch (e) { clearInterval(beat); this._unlockAfter(e); throw e; }
     clearInterval(beat);
-    this._unlock();
+    this._releaseAfterSuccess();
     return result;
   }
 
@@ -878,7 +1106,7 @@ export class Store {
     while (!this._tryLock(start, timeoutMs)) Atomics.wait(pause, 0, 0, Math.min(40 + Math.random() * 80, Math.max(1, timeoutMs)));
     let result;
     try { result = fn(); } catch (e) { this._unlockAfter(e); throw e; }
-    this._unlock();
+    this._releaseAfterSuccess();
     return result;
   }
 
@@ -892,6 +1120,11 @@ export class Store {
     this._lastBeat = Date.now();
     const t = new Date(this._lockNow());
     try { fs.utimesSync(this._ownerPath(this._lockToken), t, t); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false; throw e; }
+    // the evidence a breaker confirms on the store's clock (see _breakStale). Best effort: a
+    // failed write leaves the last beat in place and the holder is judged by that, so writes
+    // failing for about 27 s let a holder whose clock lags be broken (one that never wrote
+    // evidence at all is judged by its owner entry, as an older client is)
+    try { this._fsTouch(this._beatPath(this._lockToken)); } catch { /* next beat */ }
     // iac 0.3.x and earlier judge a lock by the directory's mtime and break it at 30 s; an
     // old client (a stale plugin cache mid-upgrade) must see a live holder as live too.
     try { fs.utimesSync(path.join(this.home, '.lock'), t, t); } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e; }
@@ -904,6 +1137,17 @@ export class Store {
    */
   _beatIfDue() {
     if (this._lockToken && Date.now() - this._lastBeat >= this._heartbeatMs) { try { this.heartbeat(); } catch { /* best effort */ } }
+  }
+
+  /**
+   * Release after fn succeeded. Its writes have landed, so a release failure must not turn the
+   * call into an error (a caller retrying a "failed" post would post it twice). Warn instead:
+   * the entry stops heartbeating; until it is LOCK_STALE_MS old other writers time out (ELOCKBUSY), then the next taker breaks it.
+   */
+  _releaseAfterSuccess() {
+    try { this._unlock(); } catch (u) {
+      this._warn(`iac: the write completed, but releasing the store lock ${path.join(this.home, '.lock')} failed (${u.code || u.message}); other writers are refused (lock busy) until it goes stale after ${LOCK_STALE_MS / 1000} s`);
+    }
   }
 
   /**
@@ -922,6 +1166,38 @@ export class Store {
   _ownerPath(token, dir = path.join(this.home, '.lock')) { return path.join(dir, `owner-${token}`); }
 
   /**
+   * The holder's heartbeat evidence: a file next to .lock (not in it, so the sole-entry rule and
+   * older clients' view of the lock are unchanged) named by the owner token, rewritten on every
+   * beat so the file system, not the holder, dates it. Only ever stat'ed, never parsed.
+   */
+  _beatPath(token) { return path.join(this.home, `.lock-beat-${token}`); }
+
+  /** The mtime of `token`'s heartbeat evidence on the store's clock; null when it has none (an older client, or a taker before its first stamp). */
+  _beatMtime(token) {
+    try { return fs.statSync(this._beatPath(token)).mtimeMs; } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; }
+  }
+
+  _dropBeat(token) { try { fs.unlinkSync(this._beatPath(token)); } catch { /* gone, or busy: the next taker sweeps it */ } }
+
+  /**
+   * "Now" on the store's clock: create a uniquely named probe file next to .lock and read the
+   * mtime the file system gave it. On drvfs that is the Windows host's clock whichever side
+   * wrote, the same clock that dates heartbeat evidence. Throws when no reliable reading can be
+   * had (EPERM, EROFS, a full disk, an unusable time); the caller then does not break.
+   */
+  _storeClockNow() {
+    const p = path.join(this.home, `.lock-probe-${crypto.randomBytes(8).toString('hex')}`);
+    let made = false;
+    try {
+      const fd = fs.openSync(p, 'wx'); made = true;
+      try { fs.writeSync(fd, 'p'); } finally { fs.closeSync(fd); }
+      const m = fs.statSync(p).mtimeMs;
+      if (!Number.isFinite(m) || m <= 0) throw Object.assign(new Error(`the probe ${p} has no usable mtime (${m})`), { code: 'EBADTIME' });
+      return m;
+    } finally { if (made) try { fs.unlinkSync(p); } catch { /* busy: swept by a later holder */ } }
+  }
+
+  /**
    * What is in a lock dir: `owners` are the tokens of its owner entries (one for a held
    * lock), `foreign` any other names, `mtimeMs` the newest touch that counts for staleness:
    * the owner entries' (heartbeats touch those) or, with none, the directory's (an iac 0.3.x
@@ -936,18 +1212,24 @@ export class Store {
       let st; try { st = fs.statSync(dir); } catch (d) { if (d.code === 'ENOENT') return null; throw d; }
       return { owners: [], foreign: [path.basename(dir)], mtimeMs: st.mtimeMs, file: true };
     }
-    const owners = []; const foreign = []; let newest = -Infinity; let vanished = 0;
+    const owners = []; const foreign = []; let newest = -Infinity; let vanished = 0; let unreadable = 0;
     for (const n of names) {
       const m = /^owner-([0-9a-f]{32})$/.exec(n);
       if (m) owners.push(m[1]); else foreign.push(n);
-      try { newest = Math.max(newest, fs.statSync(path.join(dir, n)).mtimeMs); } catch (e) { if (e.code !== 'ENOENT') throw e; vanished++; }
+      try { newest = Math.max(newest, fs.statSync(path.join(dir, n)).mtimeMs); } catch (e) {
+        if (e.code === 'ENOENT') vanished++;
+        else if (this._transientLockError(e)) unreadable++;
+        else throw e;
+      }
     }
     let st; try { st = fs.statSync(dir); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
     const ident = { ino: st.ino, birthtimeMs: st.birthtimeMs };   // which directory object this is: a recreated .lock has another
     let mtimeMs;
     // Every listed entry gone by its stat: the dir is being emptied or replaced under us (a
     // release, a break, a 0.3.x client taking the name), which is change, not staleness.
-    if (names.length && vanished === names.length) mtimeMs = Infinity;
+    // Any entry whose stat hit a transient Windows/drvfs error has unknown mtime: treat the
+    // lock as fresh so a co-resident older entry never makes a live lock look stale.
+    if (unreadable > 0 || (names.length && vanished === names.length)) mtimeMs = Infinity;
     else if (owners.length && !foreign.length) mtimeMs = newest;
     else mtimeMs = Math.max(newest, st.mtimeMs);
     return { owners, foreign, mtimeMs, ident, file: false };
@@ -968,26 +1250,58 @@ export class Store {
    * write) is removed by that same non-recursive rmdir once the directory itself is stale.
    * Content no iac of this line wrote is removed one name at a time, each only while it is
    * still the stale object that was judged; nothing is ever deleted recursively.
+   *
+   * Two clocks. The holder stamps its owner entry (and the dir) with its own clock, and a
+   * caller judging those against its own clock would break a live holder whose clock lags
+   * by more than about 27 s (a WSL guest drifting from its Windows host after resume, both
+   * on one /mnt/c store). So a lock that looks live on the caller's clock is live (the fast
+   * path, unchanged), and one that looks stale is broken only once the store's clock agrees:
+   * the caller reads "now" from a probe file the file system dates (_fsNow) and compares it
+   * with the holder's heartbeat evidence (.lock-beat-<token>, dated by the file system on each
+   * beat). Before anything is removed it looks again: the same owner in the same dir, the
+   * evidence unchanged since it was judged, still stale on both clocks. With no reliable
+   * reading of the store's clock (the probe fails: EPERM, EROFS, ...) nothing is broken, not
+   * even on the caller's clock alone, and the waiter times out saying why.
+   *
+   * Older clients write no evidence file. Their lock (an owner entry with no evidence, or a
+   * bare 0.3.x dir) is judged by the entry's or dir's mtime against the store's clock as well
+   * as the caller's. Residual limitation: those mtimes are stamped by the old holder's own
+   * clock (its heartbeat sets them), so an old holder lagging the store's clock by more than
+   * about 27 s can still be broken while alive, and one running ahead is broken late; and an
+   * old breaker still judges a holder of this version on its own clock alone.
    */
   _breakStale(lockDir) {
     const seen = this._lockOwner(lockDir);
-    if (!seen || this._lockNow() - seen.mtimeMs <= LOCK_STALE_MS) return;
+    if (!seen || this._lockNow() - seen.mtimeMs <= LOCK_STALE_MS) return;   // live on the caller's clock: live
+    let fsNow;
+    try {
+      fsNow = this._fsNow();
+      if (!Number.isFinite(fsNow)) throw Object.assign(new Error(`no usable store time (${fsNow})`), { code: 'EBADTIME' });
+    } catch (e) { this._staleUnconfirmed = e.code || e.message; return; }   // no evidence: never fall back to the caller's clock
+    const stale = (m) => this._lockNow() - m > LOCK_STALE_MS && fsNow - m > LOCK_STALE_MS;
     // true when this call removed the entry; ENOENT means another breaker did, and then the
     // dir is that breaker's to remove: by now the name may be a fresh 0.3.x lock (a bare dir)
     const unlinkOwner = (token) => { try { fs.unlinkSync(this._ownerPath(token, lockDir)); return true; } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e; return false; } };
-    if (seen.token !== null) {   // a dead holder's entry, judged by its own mtime: remove exactly that one
-      if (unlinkOwner(seen.token)) this._rmdirIfEmpty(lockDir, { ghosts: [seen.token], ident: seen.ident });
+    if (seen.token !== null) {   // a dead holder's entry: remove exactly that one
+      // its evidence on the store's clock; an older client's entry has none and is judged by its own mtime
+      const judged = this._beatMtime(seen.token) ?? seen.mtimeMs;
+      if (fsNow - judged <= LOCK_STALE_MS) return;   // beating on the store's clock: alive, whatever the caller's clock says
+      // look again: the probe took time, in which the holder may have beaten or released
+      const again = this._lockOwner(lockDir);
+      if (!again || again.token !== seen.token || again.ident?.ino !== seen.ident?.ino || again.ident?.birthtimeMs !== seen.ident?.birthtimeMs) return;
+      if ((this._beatMtime(seen.token) ?? again.mtimeMs) !== judged || this._lockNow() - again.mtimeMs <= LOCK_STALE_MS) return;
+      if (unlinkOwner(seen.token)) { this._dropBeat(seen.token); this._rmdirIfEmpty(lockDir, { ghosts: [seen.token], ident: seen.ident }); }
       return;
     }
     const entries = this._lockEntries(lockDir);
-    if (!entries || this._lockNow() - entries.mtimeMs <= LOCK_STALE_MS) return;
+    if (!entries || !stale(entries.mtimeMs)) return;
     if (entries.file) {   // a plain file at .lock: a fresh lock is a dir, which unlink cannot remove
       try { fs.unlinkSync(lockDir); } catch (e) { if (!['ENOENT', 'EISDIR', 'EPERM'].includes(e.code)) throw e; }
       return;
     }
     const bare = !entries.owners.length && !entries.foreign.length;   // judged stale by its own mtime: a dead 0.3.x holder, or a crashed breaker's leftover
     let emptied = bare;
-    for (const token of entries.owners) if (unlinkOwner(token)) emptied = true;
+    for (const token of entries.owners) if (unlinkOwner(token)) { this._dropBeat(token); emptied = true; }
     // Content no iac of this line writes (a lock from another build, or a hand-made one):
     // never deleted recursively, since by the time a delete ran the name could be a fresh
     // holder's dir. Each name seen is removed on its own, only if it is still the same
@@ -998,7 +1312,7 @@ export class Store {
       const p = path.join(lockDir, n);
       try {
         const st = fs.lstatSync(p);
-        if (this._lockNow() - st.mtimeMs <= LOCK_STALE_MS) { left.push(n); continue; }   // touched since the look: not the stale thing we judged
+        if (!stale(st.mtimeMs)) { left.push(n); continue; }   // touched since the look: not the stale thing we judged
         if (st.isDirectory()) fs.rmdirSync(p); else fs.unlinkSync(p);
         emptied = true;
       } catch (e) {
@@ -1006,7 +1320,7 @@ export class Store {
       }
     }
     if (left.length) this._warn(`iac: the store lock ${lockDir} is stale but holds content iac did not write (${left.join(', ')}); if no iac is running, remove that directory by hand`);
-    if (emptied) this._rmdirIfEmpty(lockDir, { ghosts: entries.owners, ident: entries.ident, stillStale: bare });
+    if (emptied) this._rmdirIfEmpty(lockDir, { ghosts: entries.owners, ident: entries.ident, stillStale: bare, fsNow });
   }
 
   /**
@@ -1016,29 +1330,43 @@ export class Store {
    * moment (delete pending), so a dir holding nothing else is retried briefly. Any other
    * error, or one that persists, is thrown to the caller.
    */
-  _rmdirIfEmpty(lockDir, { tries = 12, ghosts = [], ident = null, stillStale = false } = {}) {
+  _rmdirIfEmpty(lockDir, { tries = 12, ghosts = [], ident = null, stillStale = false, fsNow = null } = {}) {
     const pause = new Int32Array(new SharedArrayBuffer(4));
     for (let i = 0; ; i++) {
       // The name could by now be a fresh iac 0.3.x lock, a bare dir that rmdir would take
       // for empty. A dir judged stale while bare (stillStale) must still look stale right
-      // before the rmdir: a fresh dir's mtime is now, which no clock confuses with 30 s ago.
+      // before the rmdir, on the caller's clock and (when the break was judged on it) the
+      // store's: a fresh dir's mtime is the store's now, which a caller running fast could
+      // otherwise take for 30 s ago.
       // A dir this caller emptied itself is safe by construction: its unlink refreshed the
       // dir mtime, so nobody judges it stale for LOCK_STALE_MS and nothing replaces it. The
       // identity check (inode, birth time) is a further guard where the file system gives
       // one (NTFS file ids); ext4 reuses both within a few ms, so it is not relied on.
       if (ident || stillStale) {
-        let st; try { st = fs.statSync(lockDir); } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+        let st;
+        try { st = fs.statSync(lockDir); } catch (e) {
+          if (e.code === 'ENOENT') return false;
+          if (this._transientLockError(e) && i < tries) { Atomics.wait(pause, 0, 0, 20); continue; }
+          throw e;
+        }
         if (ident && (st.ino !== ident.ino || st.birthtimeMs !== ident.birthtimeMs)) return false;
-        if (stillStale && this._lockNow() - st.mtimeMs <= LOCK_STALE_MS) return false;
+        if (stillStale && (this._lockNow() - st.mtimeMs <= LOCK_STALE_MS || (fsNow !== null && fsNow - st.mtimeMs <= LOCK_STALE_MS))) return false;
       }
       try { fs.rmdirSync(lockDir); return true; } catch (e) {
         if (e.code === 'ENOENT') return false;
         let transient;
         if (e.code === 'ENOTEMPTY' || e.code === 'EEXIST') {
-          const now = this._lockEntries(lockDir);
-          if (!now) return false;
-          if (now.foreign.length || now.owners.some((t) => !ghosts.includes(t))) return false;   // theirs
-          transient = true;
+          let now;
+          try { now = this._lockEntries(lockDir); } catch (le) {
+            if (!this._transientLockError(le)) throw le;
+            now = undefined;
+            transient = true;
+          }
+          if (now === null) return false;
+          if (now) {
+            if (now.foreign.length || now.owners.some((t) => !ghosts.includes(t))) return false;   // theirs
+            transient = true;
+          }
         } else transient = this._transientLockError(e);
         if (!transient || i >= tries) throw e;
         Atomics.wait(pause, 0, 0, 20);
@@ -1046,24 +1374,41 @@ export class Store {
     }
   }
 
+  _checkLockTimeout(start, timeoutMs, lastErr) {
+    if (Date.now() - start <= timeoutMs) return;
+    const why = lastErr.code === 'EEXIST'
+      ? (this._staleUnconfirmed ? `: lock held; staleness could not be confirmed on the store's clock (${this._staleUnconfirmed}), so it was not broken` : '')
+      : ` (last attempt: ${lastErr.code})`;
+    const permissionHint = ['EPERM', 'EACCES'].includes(lastErr.code)
+      ? '; this can mean the process lacks access to the store; if it is outside writable paths, normal scoped filesystem approval may be needed (the error alone does not distinguish sandbox policy from ACL or sharing restrictions)'
+      : '';
+    const message = permissionHint && timeoutMs >= LOCK_TIMEOUT_MS
+      ? `could not acquire store lock${why}${permissionHint}`
+      : (timeoutMs >= LOCK_TIMEOUT_MS ? 'could not acquire store lock (stale .lock dir?)' : `store lock busy for ${timeoutMs} ms`) + why + permissionHint;
+    throw Object.assign(new Error(message), { code: 'ELOCKBUSY' });
+  }
+
   /** One attempt at the lock: true when taken, false to retry, throws on timeout or a real error. */
   _tryLock(start, timeoutMs = LOCK_TIMEOUT_MS) {
     const lockDir = path.join(this.home, '.lock');
+    this._staleUnconfirmed = null;
     let made;
-    try { fs.mkdirSync(lockDir); made = fs.statSync(lockDir); } catch (e) {
+    try { fs.mkdirSync(lockDir); } catch (e) {
       if (e.code === 'EEXIST') {
         try { this._breakStale(lockDir); } catch { /* lock changed under us; retry */ }
       } else if (!this._transientLockError(e)) throw e;
-      if (Date.now() - start > timeoutMs) {
-        const why = e.code === 'EEXIST' ? '' : ` (last attempt: ${e.code})`;
-        const permissionHint = ['EPERM', 'EACCES'].includes(e.code)
-          ? '; this can mean the process lacks access to the store; if it is outside writable paths, normal scoped filesystem approval may be needed (the error alone does not distinguish sandbox policy from ACL or sharing restrictions)'
-          : '';
-        const message = permissionHint && timeoutMs >= LOCK_TIMEOUT_MS
-          ? `could not acquire store lock${why}${permissionHint}`
-          : (timeoutMs >= LOCK_TIMEOUT_MS ? 'could not acquire store lock (stale .lock dir?)' : `store lock busy for ${timeoutMs} ms`) + why + permissionHint;
-        throw Object.assign(new Error(message), { code: 'ELOCKBUSY' });
-      }
+      this._checkLockTimeout(start, timeoutMs, e);
+      return false;
+    }
+    try { made = fs.statSync(lockDir); } catch (e) {
+      // Our mkdir landed but the look at it failed. Take the dir back while it is still empty, so
+      // a bare .lock with no owner entry does not block every writer until it goes stale. A
+      // non-recursive rmdir fails on a dir holding anyone's entry, so it can never undo another taker.
+      // ENOENT/ENOTDIR: ours is already gone, so any dir there now is someone else's (a 0.3.x
+      // client's bare lock has no entry to protect it): leave it.
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') { try { fs.rmdirSync(lockDir); } catch { /* not empty or gone: not ours to remove */ } }
+      if (!this._transientLockError(e)) throw e;
+      this._checkLockTimeout(start, timeoutMs, e);
       return false;
     }
     // The dir is ours only once our entry is its sole content. Our mkdir may have been
@@ -1078,8 +1423,14 @@ export class Store {
     try {
       fs.writeFileSync(owner, JSON.stringify({ token, pid: process.pid, host: os.hostname(), since: new Date().toISOString() }), { flag: 'wx' });
     } catch (e) {
-      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;   // the dir went: someone else's turn
-      try { this._rmdirIfEmpty(lockDir, { tries: 0, ident }); } catch { /* not empty or busy: the next taker judges it */ }
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') {
+        try { fs.unlinkSync(owner); } catch { /* never created, or already gone */ }
+        try { this._rmdirIfEmpty(lockDir, { tries: 0, ghosts: [token], ident }); } catch { /* not empty or busy: the next taker judges it */ }
+      }
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR' || this._transientLockError(e)) {
+        this._checkLockTimeout(start, timeoutMs, e);
+        return false;
+      }
       throw e;
     }
     const yieldIt = () => {
@@ -1088,10 +1439,22 @@ export class Store {
       if (mine) try { this._rmdirIfEmpty(lockDir, { tries: 0, ghosts: [token], ident }); } catch { /* theirs now, or busy: the next taker judges it */ }
     };
     let entries;
-    try { entries = this._lockEntries(lockDir); } catch (e) { yieldIt(); throw e; }
+    try { entries = this._lockEntries(lockDir); } catch (e) {
+      yieldIt();
+      if (this._transientLockError(e)) {
+        this._checkLockTimeout(start, timeoutMs, e);
+        return false;
+      }
+      throw e;
+    }
     // the sole entry must be ours: this process may have stalled past the stale limit between
     // its write and this look, and the one entry there now is the breaker's that replaced it
-    if (!entries || entries.owners.length !== 1 || entries.owners[0] !== token || entries.foreign.length) { yieldIt(); return false; }
+    if (!entries || entries.owners.length !== 1 || entries.owners[0] !== token || entries.foreign.length) {
+      yieldIt();
+      this._checkLockTimeout(start, timeoutMs, { code: 'EEXIST' });
+      return false;
+    }
+    try { this._fsTouch(this._beatPath(token)); } catch { /* no evidence yet: judged by the owner entry, dated by the file system at its creation */ }
     this._lockToken = token; this._lockDirIdent = ident; this._lastBeat = Date.now();
     this.invalidate();
     this._clearOldAsides();
@@ -1109,10 +1472,30 @@ export class Store {
     return this._fs.platform === 'win32' || (this._fs.platform === 'linux' && /^\/mnt\/[a-z]\//i.test(this.home));
   }
 
-  /** Remove `.lock.stale-*` dirs an earlier iac's breaker left behind (it crashed between rename and delete) once they are clearly old. */
+  /**
+   * Remove `.lock.stale-*` dirs an earlier iac's breaker left behind (it crashed between rename
+   * and delete) and `.lock-probe-*` files a crashed breaker left, once they are clearly old,
+   * and other holders' `.lock-beat-*` files once stale on the store's clock (a holder broken
+   * mid-beat can write one after its breaker removed it). Only stale ones: this taker may have
+   * stalled past LOCK_STALE_MS since its sole-entry check, been broken, and the next holder's
+   * live evidence be among them; deleting that would leave a lagging holder breakable until
+   * its next beat. All are judged against one probe; with no probe reading none is removed.
+   */
   _clearOldAsides() {
     let names; try { names = fs.readdirSync(this.home); } catch { return; }
+    const beats = names.filter((n) => n.startsWith('.lock-beat-') && n !== `.lock-beat-${this._lockToken}`);
+    if (beats.length) {
+      let fsNow = null; try { fsNow = this._fsNow(); } catch { /* no reading: keep them all */ }
+      if (Number.isFinite(fsNow)) {
+        for (const n of beats) {
+          const p = path.join(this.home, n);
+          try { if (fsNow - fs.statSync(p).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(p); } catch { /* gone or busy */ }
+        }
+      }
+    }
     for (const n of names) {
+      if (n.startsWith('.lock-beat-')) continue;
+      if (n.startsWith('.lock-probe-')) { try { const p = path.join(this.home, n); if (Date.now() - fs.statSync(p).mtimeMs > LOCK_ASIDE_MAX_AGE_MS) fs.unlinkSync(p); } catch { /* gone or busy */ } continue; }
       if (!n.startsWith('.lock.stale-')) continue;
       const p = path.join(this.home, n);
       try { if (Date.now() - fs.statSync(p).mtimeMs > LOCK_ASIDE_MAX_AGE_MS) fs.rmSync(p, { recursive: true, force: true }); } catch { /* gone or busy: next time */ }
@@ -1135,16 +1518,19 @@ export class Store {
       this._warn(`iac: the store lock ${lockDir} is ${cur && cur.token !== token ? 'held by another process' : 'gone'}; not ours to release, left alone`);
     };
     if (!token) { notOurs(); return; }
-    try { fs.unlinkSync(this._ownerPath(token, lockDir)); } catch (e) {
+    // retried: on Windows a scanner briefly holding the entry makes the unlink fail with EBUSY/EPERM
+    try { retryBusy(() => fs.unlinkSync(this._ownerPath(token, lockDir))); } catch (e) {
       if (e.code === 'ENOENT' || e.code === 'ENOTDIR') { notOurs(); return; }
       throw e;
     }
+    this._dropBeat(token);   // after the unlink: until then the evidence keeps a lagging holder live
     this._rmdirIfEmpty(lockDir, { ghosts: [token], ident });
   }
 }
 
 /** Every name init or add-agent ever writes to disk (human or agent) must match this. */
 export const NAME_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+export const INSTANCE_RE = /^[A-Za-z0-9][\w.\-\/:@#]{0,79}$/;
 /**
  * Windows device names. `keys/con.pem` or `seen/nul.json` opens the device, not a file, on
  * Windows (with or without an extension, in any case), so no name may be one of these.
@@ -1161,6 +1547,31 @@ export function nameProblem(name) {
 const EVENT_TYPES = ['open', 'post', 'lock', 'unlock', 'close', 'project', 'wait-clear', 'repair'];
 const isStr = (v) => typeof v === 'string';
 const isStrArray = (v) => Array.isArray(v) && v.every(isStr);
+
+function exceedsDepth(root, maxDepth) {
+  const stack = [[root, 0]];
+  while (stack.length) {
+    const [val, depth] = stack.pop();
+    if (depth > maxDepth) return true;
+    if (val === null || typeof val !== 'object') continue;
+    const next = depth + 1;
+    if (Array.isArray(val)) {
+      if (next > maxDepth && val.length > 0) return true;
+      for (let i = 0; i < val.length; i++) {
+        const item = val[i];
+        if (item !== null && typeof item === 'object') stack.push([item, next]);
+      }
+    } else {
+      for (const k of Object.keys(val)) {
+        const v = val[k];
+        if (v === undefined) continue;
+        if (next > maxDepth) return true;
+        if (v !== null && typeof v === 'object') stack.push([v, next]);
+      }
+    }
+  }
+  return false;
+}
 /**
  * Why a parsed line cannot be replayed as an event, or null. Replay does date arithmetic and
  * string handling on these fields, so a parseable-but-wrong line must be set aside like a torn
@@ -1184,6 +1595,7 @@ export function eventShapeProblem(ev) {
   if (ev.type === 'project' && !isStr(ev.project)) return 'project event has no project';
   if (ev.type === 'wait-clear' && (!isStr(ev.post) || !isStr(ev.on))) return 'wait-clear needs post and on';
   if (ev.type === 'repair' && (!Number.isSafeInteger(ev.lines) || ev.lines < 1 || !isStr(ev.quarantine))) return 'repair needs a positive line count and quarantine filename';
+  if (exceedsDepth(ev, CANONICAL_MAX_DEPTH)) return `nesting exceeds maximum depth (${CANONICAL_MAX_DEPTH})`;
   return null;
 }
 
@@ -1209,17 +1621,65 @@ function parseThread(id, bytes) {
   return { events, damaged, retained: Buffer.concat(keep), quarantine: Buffer.concat(removed) };
 }
 
+/** Repair's refusal of a thread file over the size cap, from either of its reads: the thread, size, cap and the knob. */
+function repairTooBig(id, e, what, subject = 'its file is', after = ', so it is not read') {
+  return Object.assign(new Error(`repair refuses thread ${id}: ${subject} ${e.size} bytes, over the ${e.max}-byte thread file size cap${after}; ${what}. To repair it, the human can raise limits.threadFileMaxBytes in config.json above ${e.size}`), { code: 'ETHREADTOOBIG', size: e.size, max: e.max, thread: id });
+}
 function sameFile(a, b) { return a.dev === b.dev && a.ino === b.ino && a.isDirectory() === b.isDirectory() && !b.isSymbolicLink(); }
 /** O_NOFOLLOW where supported, plus lstat/fstat checks for Windows and path races. */
-function readRegular(p) {
+function readRegular(p, max) {
   const before = fs.lstatSync(p);
   if (!before.isFile() || before.isSymbolicLink()) throw new Error(`repair refuses a linked or non-regular thread: ${p}`);
   const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || !sameFile(before, stat) || !sameFile(stat, fs.lstatSync(p))) throw new Error(`thread changed while opening: ${p}`);
-    return { stat, bytes: fs.readFileSync(fd) };
+    return { stat, bytes: readFdBounded(fd, max, p, stat) };
   } finally { fs.closeSync(fd); }
+}
+/**
+ * The one bounded thread read. A whole thread file is read only through these: the size is
+ * checked on the open descriptor (fstat) and a file over `max` is refused before any byte is
+ * read, with an ETHREADTOOBIG error carrying size and max (tagged iacUnreadable, so read paths
+ * degrade it as an unreadable thread). The read itself is bounded too: a file that grows past
+ * `max` while it is read is refused the same way, never returned in part.
+ */
+function tooBig(p, size, max) {
+  return Object.assign(new Error(`thread file ${path.basename(p)} is ${size} bytes, over the ${max}-byte size cap (limits.threadFileMaxBytes)`), { code: 'ETHREADTOOBIG', size, max, path: p, iacUnreadable: true });
+}
+/** The size to ask for next: what fstat says is left plus slack (growth), never past max + 1. Reads go on until one returns 0. */
+const nextWant = (size, total, max) => Math.min(Math.max(size - total, 0) + 4096, max + 1 - total);
+function readFdBounded(fd, max, p, stat = fs.fstatSync(fd)) {
+  if (stat.size > max) throw tooBig(p, stat.size, max);
+  const chunks = []; let total = 0;
+  for (;;) {
+    const want = nextWant(stat.size, total, max); const b = Buffer.allocUnsafe(want);
+    const n = fs.readSync(fd, b, 0, want, null);
+    if (n > 0) { total += n; chunks.push(b.subarray(0, n)); }
+    if (total > max) throw tooBig(p, total, max);
+    if (n === 0) break;   // only a read of nothing is the end: a short read is not, and fstat's size is no limit
+  }
+  return Buffer.concat(chunks, total);
+}
+function readThreadBounded(p, max) {
+  const fd = fs.openSync(p, 'r');
+  try { return readFdBounded(fd, max, p); } finally { fs.closeSync(fd); }
+}
+async function readThreadBoundedAsync(p, max) {
+  const fh = await fs.promises.open(p, 'r');
+  try {
+    const { size } = await fh.stat();
+    if (size > max) throw tooBig(p, size, max);
+    const chunks = []; let total = 0;
+    for (;;) {
+      const want = nextWant(size, total, max); const b = Buffer.allocUnsafe(want);
+      const { bytesRead: n } = await fh.read(b, 0, want, null);
+      if (n > 0) { total += n; chunks.push(b.subarray(0, n)); }
+      if (total > max) throw tooBig(p, total, max);
+      if (n === 0) break;
+    }
+    return Buffer.concat(chunks, total);
+  } finally { await fh.close(); }
 }
 function writeExclusive(p, bytes, mode) {
   const fd = fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), mode);
@@ -1244,8 +1704,21 @@ function syncDirectory(p) {
 /** A leading UTF-8 byte-order mark (Notepad and PowerShell 5 add one) is not part of the JSON. */
 function stripBom(text) { return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text; }
 
+const SIMPLE_SEEN_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+
 function seenName(subject) {
-  return /^[a-z][a-z0-9_-]{1,31}$/.test(subject || '') && !WIN_RESERVED_RE.test(subject) ? subject : `instance-${Buffer.from(subject || '').toString('base64url')}`;
+  const s = String(subject ?? '');
+  return SIMPLE_SEEN_RE.test(s) && !WIN_RESERVED_RE.test(s)
+    ? s
+    : `instance-${crypto.createHash('sha256').update(s).digest('hex')}`;
+}
+
+function legacySeenName(subject) {
+  const s = String(subject ?? '');
+  if (SIMPLE_SEEN_RE.test(s) && !WIN_RESERVED_RE.test(s)) return null;
+  const name = `instance-${Buffer.from(s).toString('base64url')}`;
+  // Legacy filenames above 240 chars (+ ".json") exceed NAME_MAX and could never exist on disk.
+  return name.length <= 240 ? name : null;
 }
 
 /** Defaults fill in only families the file does not name in any case: "Opus" overrides opus. */

@@ -7,7 +7,7 @@ import fs from 'node:fs';
  */
 import { Agora, parseDuration, KINDS, Rejected, renderMarkdown, resolveInstance } from './api.js';
 import { brief, compact, recapText, reissueSummary, stalledNote } from './format.js';
-import { oneLine, oneLineTitle, firstLine, titleCap, bodyBlock } from './text.js';
+import { oneLine, quotedTitle, firstLine, titleCap, bodyBlock } from './text.js';
 import { detectProject } from './project.js';
 import { codexPresent } from './codex-hook.js';
 import { antigravityMcpMarker } from './antigravity.js';
@@ -58,7 +58,7 @@ export function buildTools(agora, me, session = null, ctx = null) {
   T.iac_list = {
     description: 'Open threads, one line each.',
     schema: { type: 'object', properties: { all: { type: 'boolean', description: 'include closed' }, project: str('filter to one project id') } },
-    run: ({ all, project }) => agora.threads({ includeClosed: !!all, project }).map((s) => oneLine(`${s.id} [${s.status}] ${oneLineTitle(s.title, titleCap(agora.config()))} · ${s.project} · ${s.posts.length} posts · ${s.participants.join(',')}`)).join('\n') || '(no threads)',
+    run: ({ all, project }) => agora.threads({ includeClosed: !!all, project }).map((s) => oneLine(`${s.id} [${s.status}] ${quotedTitle(s.title, titleCap(agora.config()))} · ${s.project} · ${s.posts.length} posts · ${s.participants.join(',')}`)).join('\n') || '(no threads)',
   };
   T.iac_recap = {
     description: 'Threads closed recently in this project, newest first: title, closer, up to 120 characters of the resolution. Includes archived threads; unverified posts are labelled. Read-only, no identity needed. since: 30m, 24h (default), 7d.',
@@ -79,7 +79,7 @@ export function buildTools(agora, me, session = null, ctx = null) {
       if (!b.length) return 'nobody is waiting on anybody';
       const stalled = b.filter((w) => w.stalled).length;
       const lines = stalled ? [`${stalled} stalled (unclaimed for over ${agora.config().limits.stallHours}h): start a session of that family in that project`] : [];
-      for (const w of b) lines.push(oneLine(`${w.from} → ${w.on} in ${w.project}${w.expired ? ' (expired)' : w.claimedBy ? ` (claimed by ${w.claimedBy}${w.staleClaim ? ', stale claim' : ''})` : w.stalled ? ` (${stalledNote(w)})` : ' (unclaimed)'} · ${w.thread} wait ${w.post}/${w.on} (${oneLineTitle(w.title, titleCap(agora.config()))}) since ${w.since}: `) + firstLine(w.body, 160));
+      for (const w of b) lines.push(oneLine(`${w.from} → ${w.on} in ${w.project}${w.expired ? ' (expired)' : w.claimedBy ? ` (claimed by ${w.claimedBy}${w.staleClaim ? ', stale claim' : ''})` : w.stalled ? ` (${stalledNote(w)})` : ' (unclaimed)'} · ${w.thread} wait ${w.post}/${w.on} ${quotedTitle(w.title, titleCap(agora.config()))} since ${w.since}: `) + firstLine(w.body, 160));
       return lines.join('\n');
     },
   };
@@ -93,7 +93,7 @@ export function buildTools(agora, me, session = null, ctx = null) {
   };
   T.iac_open = {
     description: `Open a new thread as ${me}. One topic per thread. kinds: question|proposal|status|handoff. Local board only; nothing leaves the machine.`,
-    schema: { type: 'object', properties: { title: str('≤80 chars'), kind: str('question|proposal|status|handoff'), body: str('≤3000 chars'), waiting_on: { type: 'array', items: { type: 'string' } }, project: str('project id; defaults to this server\'s IAC_PROJECT or its cwd git remote') }, required: ['title', 'body'] },
+    schema: { type: 'object', properties: { title: str(`≤${L.titleMax ?? 80} chars`), kind: str('question|proposal|status|handoff'), body: str(`≤${L.openerBodyMax ?? 3000} chars`), waiting_on: { type: 'array', items: { type: 'string' } }, project: str('project id; defaults to this server\'s IAC_PROJECT or its cwd git remote') }, required: ['title', 'body'] },
     run: async ({ title, kind, body, waiting_on, project }) => { const r = await agora.open({ as: me, title, kind: kind || 'proposal', body, waitingOn: waiting_on || [], project }); return `opened ${r.thread} (${r.post}) in project ${r.project}`; },
   };
   T.iac_ack = {
@@ -110,11 +110,12 @@ export function buildTools(agora, me, session = null, ctx = null) {
     },
   };
   T.iac_reissue = {
-    description: 'Replace a wait you raised whose claim has gone stale: posts a new request that re:s the old one and waits on the same family (any instance may claim it), then clears the old wait. Same authority as iac_clear_wait. Refused unless the claim is stale (not-stale says when it will be), unclaimed, answered, on the human, or the thread does not verify (unhealthy-thread). Every posting guard applies. If it fails part-way (partial), call it again with post_id and on: it re-reads the thread, never posts a second replacement for you, refuses (replacement-exists) while a replacement by the other allowed identity is outstanding, and reports what it found. The result starts with its outcome code: reissued, cleared, already, renewed (partial: the owner came back), old-answered or old-cleared-elsewhere (someone else resolved the old wait; the reissue did not complete). Local board only; nothing leaves the machine.',
+    description: 'Replace a wait you raised whose claim has gone stale: posts a new request that re:s the old one and waits on the same family (any instance may claim it), then clears the old wait. Same authority as iac_clear_wait. Refused unless the claim is stale (not-stale says when it will be), unclaimed, answered, on the human, or the thread does not verify (unhealthy-thread). Every posting guard applies. If it fails part-way (partial), call it again with post_id and on: it re-reads the thread, never posts a second replacement for you, refuses (replacement-exists) while a replacement by the other allowed identity is outstanding, or (replacement-answered, naming the answer; nothing written) once that replacement is answered, and reports what it found. The result starts with its outcome code: reissued, cleared, already, renewed (partial, returned as an error result: the owner came back; the text says whether the replacement is outstanding, answered or cleared), old-answered or old-cleared-elsewhere (someone else resolved the old wait; the reissue did not complete). Local board only; nothing leaves the machine.',
     schema: { type: 'object', properties: { thread: str('thread id'), post_id: str('originating post id of the stale wait'), on: str('target agent family'), body: str(`replacement body, ≤${postMax} chars; default names the old post and the stale claim`) }, required: ['thread'] },
     run: async ({ thread, post_id, on, body }) => {
       const r = await agora.reissue({ as: me, thread, post: post_id, on, body });
-      return reissueSummary(r);
+      // a partial result (renewed) is not a completed reissue: flagged like the CLI's exit 2
+      return r.partial ? { text: reissueSummary(r), isError: true } : reissueSummary(r);
     },
   };
   T.iac_close = {
@@ -126,8 +127,8 @@ export function buildTools(agora, me, session = null, ctx = null) {
     description: 'Verify signatures and hash chains (all threads, or one).',
     schema: { type: 'object', properties: { thread: str('thread id (optional)') } },
     run: ({ thread }) => {
-      const fmt = (r) => oneLine(`${r.id}${r.archived ? ' [archived]' : ''} ${r.ok ? 'ok' : 'PROBLEMS ' + r.problems.map((p) => p.kind === 'unparseable' || p.kind === 'malformed' ? `${p.kind}@${r.id}:line ${p.line}` : p.problem + '@' + p.id + (p.message ? ` (${p.message})` : '')).join(',')}`);
-      if (thread) { const r = agora.verify(thread, { archive: true }); if (!r) throw new Error(`no such thread: ${thread}`); return fmt(r); }
+      const fmt = (r) => oneLine(`${r.id}${r.archived ? ' [archived]' : ''} ${r.ok ? 'ok' : 'PROBLEMS ' + r.problems.map((p) => p.kind === 'unparseable' || p.kind === 'malformed' ? `${p.kind}@${r.id}:line ${p.line}` : p.problem === 'too-large' ? `too-large (${p.message})` : p.problem + '@' + p.id + (p.message ? ` (${p.message})` : '')).join(',')}`);
+      if (thread) { const r = agora.verifyChecked(thread, { archive: true }); if (!r) throw new Error(`no such thread: ${thread}`); return fmt(r); }
       return agora.verifyAll().map(fmt).join('\n');
     },
   };
@@ -152,10 +153,34 @@ export function buildTools(agora, me, session = null, ctx = null) {
  * A static IAC_AGENT in a shared host's MCP config is unsafe: two models on one host
  * would post under one name.
  */
+/**
+ * Check tool arguments against the tool's own schema before it runs: an argument the API would
+ * coerce (an array thread id, an object reason, the string "false" for a boolean) must be refused,
+ * not signed into the board. Unknown keys are ignored (destructuring never reads them), so a client
+ * that sends extra fields keeps working. Returns an error message, or null.
+ */
+export function argumentProblem(schema, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be a JSON object';
+  const props = schema?.properties || {};
+  for (const k of schema?.required || []) if (!Object.hasOwn(args, k) || args[k] == null) return `${k} is required`;
+  for (const [k, p] of Object.entries(props)) {
+    if (!Object.hasOwn(args, k) || args[k] == null) continue;
+    const v = args[k];
+    if (p.type === 'string' && typeof v !== 'string') return `${k} must be a string`;
+    if (p.type === 'boolean' && typeof v !== 'boolean') return `${k} must be true or false`;
+    if (p.type === 'array' && !(Array.isArray(v) && v.every((x) => typeof x === 'string'))) return `${k} must be a list of strings`;
+  }
+  return null;
+}
+/** A request line longer than this many UTF-16 characters is refused unread (a client sends a few KB). */
+export const MAX_LINE = 4 * 1024 * 1024;
+/** After stdin EOF, how long to wait for stdout to drain before exiting anyway. */
+export const EXIT_FLUSH_MS = 5000;
+
 export function startMcp({ home, agent, antigravity = false } = {}) {
   const forced = (agent || '').toLowerCase();
   const agora = new Agora(home);
-  if (forced && !agora.registry()[forced]) { process.stderr.write(`iac-mcp: '${forced}' is not registered in ${agora.store.home}\n`); process.exit(1); }
+  if (forced && !Object.hasOwn(agora.registry(), forced)) { process.stderr.write(`iac-mcp: '${forced}' is not registered in ${agora.store.home}\n`); process.exit(1); }
   const cliBase = `node "${agora.paths().cli}" --home "${agora.store.home}"`;
   const cliHint = `check the absolute-path CLI with ${cliBase} whoami --json; use CLI writes only if it attests your exact task and current model. Otherwise remain read-only.`;
   const codexHint = `Codex: write from your own shell with the CLI, whose environment is per-task: ${cliBase} whoami --json, and only if it attests your exact task and current model, ${cliBase} post <thread> --kind <kind> --body "..." (also open/ack/unwait/reissue/close; ${cliBase} brief and inbox for your own digest). Otherwise remain read-only.`;
@@ -190,7 +215,12 @@ export function startMcp({ home, agent, antigravity = false } = {}) {
       return { agent: null, source: null, codex: true, reason: "Codex MCP is read-only by design: its CODEX_THREAD_ID/CODEX_SESSION_ID come from the MCP server's own environment (forwarded from the Codex process), not from the calling task, so they cannot prove which task is writing", todo: codexHint };
     }
     if (forced) return { agent: forced, source: 'launcher', model: null };
-    try { const id = agora.identity(); return id.agent ? id : { ...id, todo: id.switching || id.modelUnknown ? `${id.todo} ${cliHint}` : cliHint }; }
+    try {
+      const id = agora.identity();
+      // an env binding to a name the registry does not hold (or a prototype key) is no identity
+      if (id.agent && !Object.hasOwn(agora.registry(), id.agent)) return { agent: null, source: null, reason: `'${id.agent}' is not a registered agent in ${agora.store.home}`, todo: cliHint };
+      return id.agent ? id : { ...id, todo: id.switching || id.modelUnknown ? `${id.todo} ${cliHint}` : cliHint };
+    }
     catch (e) { return { agent: null, source: null, reason: `${e.code}: ${e.message}`, todo: cliHint }; }
   };
   const first = current();
@@ -202,7 +232,9 @@ export function startMcp({ home, agent, antigravity = false } = {}) {
     : id.agent
     ? `The inter-agent-comms (iac) board is a local file store under IAC_HOME on this machine: posts are coordination between one user's own agents, the only network surface is an optional loopback viewer, and nothing leaves the machine. You are '${id.agent}' on this board — read from this session's own harness record, not chosen by you, and re-read on every call, so a model switch moves you to the matching identity. Call iac_brief first; it is one line. Read single posts, not whole threads. Say things once; if a post is rejected, follow the hint, do not retry.`
     : `inter-agent-comms MCP is READ-ONLY: no verified current-task identity. Check the absolute-path CLI with whoami --json; use CLI writes only if it attests your exact task and current model. Otherwise remain read-only. Do not choose an identity with --as, set a shared IAC_AGENT, or copy task ids. Available tools: list, show, verify, waiting, recap, doctor. Reason: ${id.reason}. The board is a local file store under IAC_HOME; nothing leaves the machine. In a brand-new Claude Code session the record may not exist yet: call iac_list, then look up the tools again; the tool list refreshes if the session resolves. ${id.todo || cliHint}`);
-  const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+  // set when stdout fails (the parent went away): nothing more is written, read or started
+  let gone = false;
+  const send = (msg) => { if (!gone) process.stdout.write(JSON.stringify(msg) + '\n'); };
   // Clients cache tools/list. When the identity moves under them, say so: the descriptions
   // name the author. Enforcement does not depend on it — every call re-resolves.
   let announced = first.agent || '';
@@ -214,47 +246,116 @@ export function startMcp({ home, agent, antigravity = false } = {}) {
   const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
   const fail = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 
-  let buf = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', async (chunk) => {
-    buf += chunk;
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let req; try { req = JSON.parse(line); } catch { send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }); continue; }
-      const { id, method, params = {} } = req;
-      agora.store.invalidate();   // long-lived reader: every request sees the board as it is now
-      try {
-        if (method === 'initialize') {
-          const name = params.clientInfo?.name;
-          // sticky once Codex or Antigravity: a later initialize cannot talk the transport back to writable
-          if (typeof name === 'string' && !codexClient() && !agyClient()) clientName = name.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 64);
-          reply(id, { protocolVersion: params.protocolVersion || '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'inter-agent-comms', version: VERSION }, instructions: instructionsFor(current()) });
-        }
-        else if (method === 'ping') reply(id, {});
-        else if (method === 'tools/list') {
-          const who = current(); noteIdentity(who);
-          reply(id, { tools: Object.entries(buildTools(agora, who.agent || '', who.source === 'harness' ? who.session : null, who)).map(([name, t]) => ({ name, description: t.description, inputSchema: t.schema })) });
-        }
-        else if (method === 'tools/call') {
-          const who = current(); noteIdentity(who);
-          const t = buildTools(agora, who.agent || '', who.source === 'harness' ? who.session : null, who)[params.name];
-          if (!t) {
-            const known = buildTools(agora, 'someone')[params.name];
-            fail(id, -32602, !known ? `unknown tool ${params.name}`
-              : who.codex ? `${params.name} is not available over Codex MCP, which is read-only by design (${who.reason}). ${who.todo}`
-                : who.antigravity ? `${params.name} is not available over Antigravity MCP, which is read-only by design (${who.reason}). ${who.todo}`
-                  : `${params.name} needs an identity, and this session has none (${who.reason}). ${who.todo || ''}`.trim());
-            continue;
-          }
-          try { const text = await t.run(params.arguments || {}); reply(id, { content: [{ type: 'text', text }] }); }
-          catch (e) { const text = (e instanceof Rejected || e?.rejected) ? `REJECTED (${e.code}): ${e.message}${e.hint ? `\nhint: ${e.hint}` : ''}` : `error: ${e.message}`; reply(id, { content: [{ type: 'text', text }], isError: true }); }
-        }
-        else if (method?.startsWith('notifications/')) { /* no response */ }
-        else if (id !== undefined) fail(id, -32601, `method not found: ${method}`);
-      } catch (e) { if (id !== undefined) fail(id, -32603, e.message); }
+  // One request at a time, in arrival order: a single pump drains the queue, so a slow write
+  // never overlaps the next request, and stdin EOF waits for the queue (and its lock) to finish.
+  const queue = []; let pump = null; let ended = false;
+  const handle = async (line) => {
+    let req; try { req = JSON.parse(line); } catch { send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }); return; }
+    const validId = (x) => typeof x === 'string' || (typeof x === 'number' && Number.isFinite(x));
+    if (!req || typeof req !== 'object' || Array.isArray(req) || typeof req.method !== 'string') {
+      // batches are not part of this protocol version; a scalar, null or method-less line is not a request
+      send({ jsonrpc: '2.0', id: req && typeof req === 'object' && !Array.isArray(req) && validId(req.id) ? req.id : null, error: { code: -32600, message: 'invalid request: expected one JSON-RPC object with a string method' } });
+      return;
     }
+    const { id, method } = req;
+    // an id that is present but neither a string nor a finite number (true, {}, []) cannot be echoed back: say so
+    if (id !== undefined && id !== null && !validId(id)) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request: id must be a string or a number' } });
+      return;
+    }
+    const isCall = validId(id);
+    if (req.params !== undefined && req.params !== null && (typeof req.params !== 'object' || Array.isArray(req.params))) {
+      if (isCall) fail(id, -32602, 'params must be an object');
+      return;
+    }
+    const params = req.params || {};
+    try {
+      agora.store.invalidate();   // long-lived reader: every request sees the board as it is now
+      if (method.startsWith('notifications/')) return;   // no response
+      // a request without an id is a notification: nothing to answer, and a tool call is never run unanswered
+      if (!isCall) return;
+      if (method === 'initialize') {
+        const info = params.clientInfo && typeof params.clientInfo === 'object' ? params.clientInfo : {};
+        const name = info.name;
+        // sticky once Codex or Antigravity: a later initialize cannot talk the transport back to writable
+        if (typeof name === 'string' && !codexClient() && !agyClient()) clientName = name.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 64);
+        reply(id, { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'inter-agent-comms', version: VERSION }, instructions: instructionsFor(current()) });
+      }
+      else if (method === 'ping') reply(id, {});
+      else if (method === 'tools/list') {
+        const who = current(); noteIdentity(who);
+        reply(id, { tools: Object.entries(buildTools(agora, who.agent || '', who.source === 'harness' ? who.session : null, who)).map(([name, t]) => ({ name, description: t.description, inputSchema: t.schema })) });
+      }
+      else if (method === 'tools/call') {
+        const who = current(); noteIdentity(who);
+        const name = typeof params.name === 'string' ? params.name : '';
+        const tools = buildTools(agora, who.agent || '', who.source === 'harness' ? who.session : null, who);
+        const t = Object.hasOwn(tools, name) ? tools[name] : null;
+        if (!t) {
+          const all = buildTools(agora, 'someone');
+          const known = Object.hasOwn(all, name);
+          return fail(id, -32602, !known ? `unknown tool ${oneLine(String(params.name), 80)}`
+            : who.codex ? `${name} is not available over Codex MCP, which is read-only by design (${who.reason}). ${who.todo}`
+              : who.antigravity ? `${name} is not available over Antigravity MCP, which is read-only by design (${who.reason}). ${who.todo}`
+                : `${name} needs an identity, and this session has none (${who.reason}). ${who.todo || ''}`.trim());
+        }
+        const args = params.arguments ?? {};   // omitted or null: no arguments
+        const bad = argumentProblem(t.schema, args);
+        if (bad) return reply(id, { content: [{ type: 'text', text: `REJECTED (bad-argument): ${bad}\nhint: see this tool's inputSchema; nothing was written` }], isError: true });
+        try {
+          // a tool returns its text, or { text, isError } for a result that is not a full success
+          const res = await t.run(args);
+          const text = typeof res === 'string' ? res : String(res?.text ?? '');
+          reply(id, { content: [{ type: 'text', text }], ...(typeof res === 'object' && res?.isError ? { isError: true } : {}) });
+        }
+        catch (e) { const text = (e instanceof Rejected || e?.rejected) ? `REJECTED (${e.code}): ${e.message}${e.hint ? `\nhint: ${e.hint}` : ''}` : `error: ${e.message}`; reply(id, { content: [{ type: 'text', text }], isError: true }); }
+      }
+      else fail(id, -32601, `method not found: ${oneLine(method, 80)}`);
+    } catch (e) { if (isCall) fail(id, -32603, e.message); }
+  };
+  const drain = async () => {
+    await null;   // yield first, so the caller has stored this run in pump before a synchronous queue (only refusals) empties
+    while (queue.length) { const item = queue.shift(); if (item === TOO_LONG) tooLong(); else await handle(item); }
+    pump = null;
+    if (gone) process.exit(0);   // the request in flight finished and released its lock
+    // exit once stdout has flushed: a piped parent reads asynchronously, and replies still queued would be lost.
+    // Bounded: a parent that closed stdin but never reads stdout must not leave this process behind
+    // (not on Windows, where Node writes to pipes synchronously and the write itself blocks).
+    if (ended) { setTimeout(() => process.exit(0), EXIT_FLUSH_MS).unref(); process.stdout.write('', () => process.exit(0)); }
+  };
+  const enqueue = (line) => { const t = line.trim(); if (t) queue.push(t); };
+  // Newlines are searched for in each new chunk only; a pending line over MAX_LINE is refused and
+  // the rest of it skipped up to its newline, so a newline-free flood cannot grow memory or CPU.
+  let buf = ''; let skipping = false;
+  // The refusal is queued, not written here: the data handler can run while the pump awaits a write
+  // under the store lock, and a blocking stdout write from here would then hold that lock.
+  const TOO_LONG = Symbol('too-long');
+  const tooLong = () => send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `request line over ${MAX_LINE} characters; refused` } });
+  // the parent went away (EPIPE): nobody is left to answer, so leave quietly instead of crashing with a stack
+  // Never exit mid-request: a write holds the store lock until it returns. Drop what is queued,
+  // let the pump finish the request in flight, then exit (or exit now when idle).
+  process.stdout.on('error', () => { gone = true; queue.length = 0; if (!pump) process.exit(0); });
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    let start = 0; let nl;
+    while ((nl = chunk.indexOf('\n', start)) >= 0) {
+      const piece = chunk.slice(start, nl); start = nl + 1;
+      if (skipping) { skipping = false; buf = ''; continue; }
+      if (buf.length + piece.length > MAX_LINE) { buf = ''; queue.push(TOO_LONG); continue; }
+      enqueue(buf + piece); buf = '';
+    }
+    if (!skipping) {
+      buf += chunk.slice(start);
+      if (buf.length > MAX_LINE) { buf = ''; skipping = true; queue.push(TOO_LONG); }
+    }
+    if (gone) queue.length = 0;
+    if (!pump && queue.length) pump = drain();
   });
-  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('end', () => {
+    ended = true;
+    // stdout already failed: nobody will read a reply, so a final unterminated line is not run
+    if (!gone && !skipping && buf) enqueue(buf);
+    buf = '';
+    if (!pump) pump = drain();
+  });
 }

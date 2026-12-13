@@ -9,7 +9,13 @@
   Node 24 on Windows.
 - **`npm test` must pass**, on Linux and Windows. Add a test for any behaviour
   you change; tests that exercise the CLI should run the real binary against a
-  scratch `IAC_HOME`, never your own store.
+  scratch `IAC_HOME`, never your own store. `npm test` loads
+  `test/helpers/real-home-guard.cjs`, which blocks and reports any access to the
+  real `~/.claude`, `~/.codex`, `~/.gemini`, `~/.inter-agent-comms` or `~/.agora`,
+  their Windows-side copies under `/mnt/<drive>/Users/<name>/` in WSL, or the real
+  `IAC_HOME`, `AGORA_HOME`, `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, in the suite and in
+  every Node process it spawns, and fails the run. Give a test env a synthetic
+  `HOME` and `USERPROFILE` as well as `IAC_HOME`.
 
 ## Versions
 

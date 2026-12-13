@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { writeHookReceipt, HOOK_RECEIPT_FILE } from '../src/hook-receipt.js';
+import { writeHookReceipt, writeAntigravityHookReceipt, HOOK_RECEIPT_FILE, AGY_HOOK_RECEIPT_FILE, RECEIPT_TMP_STALE_MS } from '../src/hook-receipt.js';
 import { Agora } from '../src/api.js';
 
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
@@ -73,7 +73,8 @@ test('receipt: symlink or junction component and symlink destination are refused
 
 test('receipt: real hook invalid/empty/unattested payload stays silent and never persists payload', t => {
   const { root, file } = fixture(t);
-  const env = { ...process.env, PLUGIN_DATA: root, IAC_HOME: path.join(root, 'absent-store'), CODEX_THREAD_ID: 'SECRET', CODEX_SESSION_ID: 'SECRET' };
+  // HOME and USERPROFILE are the fixture root: an unattested session id must not send the hook looking in the real ~/.codex/sessions
+  const env = { ...process.env, HOME: root, USERPROFILE: root, PLUGIN_DATA: root, IAC_HOME: path.join(root, 'absent-store'), CODEX_THREAD_ID: 'SECRET', CODEX_SESSION_ID: 'SECRET' };
   for (const [input, status] of [['', 'no-payload'], ['{SECRET', 'no-payload'], [JSON.stringify({ hook_event_name: 'SECRET', prompt: 'SECRET' }), 'ignored-event'], [JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'SECRET', transcript_path: 'SECRET', prompt: 'SECRET' }), 'unattested-session']]) {
     const result = spawnSync(process.execPath, [bin, 'codex-hook'], { env, input, encoding: 'utf8', timeout: 10000 });
     assert.deepEqual([result.status, result.stdout, result.stderr], [0, '', '']);
@@ -508,4 +509,100 @@ test('receipt: pinned old module mixed-version forward and rollback controls', a
     writer.writeHookReceipt('brief-empty', { PLUGIN_DATA: root }); assert.deepEqual(receiptProposalBytes(file), before);
     writer.writeHookReceipt('subagent-skipped', { PLUGIN_DATA: root }); assert.deepEqual(receiptProposalBytes(file), before);
   }
+});
+
+test('receipt: stale abandoned .tmp receipt is reclaimed cleanly while fresh or unsafe .tmp is left alone', t => {
+  const { root, directory, file } = fixture(t);
+  fs.mkdirSync(directory, { recursive: true });
+  const tmp = `${file}.tmp`;
+  const agyFile = path.join(directory, AGY_HOOK_RECEIPT_FILE);
+  const agyTmp = `${agyFile}.tmp`;
+  const staleAt = new Date(Date.now() - RECEIPT_TMP_STALE_MS - 5000);
+
+  // 1. Stale empty .tmp (crashed immediately after exclusive open) is reclaimed for Codex and Antigravity.
+  fs.writeFileSync(tmp, '');
+  fs.utimesSync(tmp, staleAt, staleAt);
+  writeHookReceipt('brief-empty', { PLUGIN_DATA: root });
+  check(file, 'brief-empty');
+  assert.equal(fs.existsSync(tmp), false);
+
+  fs.writeFileSync(agyTmp, '{"schema":1,"event":"antigravity-hook-invocation"');
+  fs.utimesSync(agyTmp, staleAt, staleAt);
+  writeAntigravityHookReceipt('failure', { PLUGIN_DATA: root });
+  const agyParsed = JSON.parse(fs.readFileSync(agyFile, 'utf8'));
+  assert.equal(agyParsed.event, 'antigravity-hook-invocation');
+  assert.equal(agyParsed.status, 'failure');
+  assert.equal(fs.existsSync(agyTmp), false);
+
+  // 2. Stale partial-JSON or complete-JSON .tmp is reclaimed and replaced with the new status.
+  for (const leftover of [
+    '{"schema":1,',
+    JSON.stringify({ schema: 1, event: 'codex-hook-invocation', status: 'failure', timestamp: staleAt.toISOString() }) + '\n',
+  ]) {
+    fs.rmSync(file, { force: true });
+    fs.writeFileSync(tmp, leftover);
+    fs.utimesSync(tmp, staleAt, staleAt);
+    writeHookReceipt('ignored-event', { PLUGIN_DATA: root });
+    check(file, 'ignored-event');
+    assert.equal(fs.existsSync(tmp), false);
+  }
+
+  // 3. Fresh .tmp (even valid partial receipt JSON) is NOT reclaimed (protects concurrent invocations).
+  fs.rmSync(file, { force: true });
+  fs.writeFileSync(tmp, '{"schema":1,"event":"codex-hook-invocation","status":"failure"}\n');
+  writeHookReceipt('brief-emitted', { PLUGIN_DATA: root });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(tmp), true);
+  fs.rmSync(tmp, { force: true });
+
+  // 4. Stale .tmp with unrelated content, oversized payload, hardlink, readonly mode, directory, or symlink is never unlinked.
+  fs.writeFileSync(tmp, 'untouched');
+  fs.utimesSync(tmp, staleAt, staleAt);
+  writeHookReceipt('failure', { PLUGIN_DATA: root });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.readFileSync(tmp, 'utf8'), 'untouched');
+  fs.rmSync(tmp, { force: true });
+
+  fs.writeFileSync(tmp, `{"schema":1,"event":"codex-hook-invocation","status":"failure","pad":"${'x'.repeat(200)}"}\n`);
+  fs.utimesSync(tmp, staleAt, staleAt);
+  writeHookReceipt('failure', { PLUGIN_DATA: root });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(tmp), true);
+  fs.rmSync(tmp, { force: true });
+
+  const other = path.join(root, 'linked-other');
+  fs.writeFileSync(other, '');
+  fs.linkSync(other, tmp);
+  fs.utimesSync(tmp, staleAt, staleAt);
+  writeHookReceipt('failure', { PLUGIN_DATA: root });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(tmp), true);
+  fs.rmSync(tmp, { force: true });
+  fs.rmSync(other, { force: true });
+
+  fs.writeFileSync(tmp, '');
+  fs.utimesSync(tmp, staleAt, staleAt);
+  fs.chmodSync(tmp, 0o444);
+  try {
+    writeHookReceipt('failure', { PLUGIN_DATA: root });
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.existsSync(tmp), true);
+  } finally {
+    fs.chmodSync(tmp, 0o600);
+    fs.rmSync(tmp, { force: true });
+  }
+
+  fs.mkdirSync(tmp);
+  fs.utimesSync(tmp, staleAt, staleAt);
+  writeHookReceipt('failure', { PLUGIN_DATA: root });
+  assert.equal(fs.existsSync(file), false);
+  assert.ok(fs.statSync(tmp).isDirectory());
+  fs.rmdirSync(tmp);
+
+  const actualDir = path.join(root, 'symlink-target');
+  fs.mkdirSync(actualDir);
+  fs.symlinkSync(actualDir, tmp, process.platform === 'win32' ? 'junction' : 'dir');
+  writeHookReceipt('failure', { PLUGIN_DATA: root });
+  assert.equal(fs.existsSync(file), false);
+  assert.ok(fs.lstatSync(tmp).isSymbolicLink());
 });

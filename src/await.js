@@ -1,4 +1,5 @@
 import { waitingOnMeForTask } from './format.js';
+import { THREAD_ID } from './store.js';
 import { oneLine as sanitise } from './text.js';
 
 /**
@@ -19,7 +20,6 @@ export const AWAIT_MIN_INTERVAL_MS = 1_000;
 export const AWAIT_TIMEOUT_MS = 10 * 60_000;
 export const AWAIT_MAX_TIMEOUT_MS = 60 * 60_000;
 export const AWAIT_LINE_MAX = 200;
-const THREAD_RE = /^t-[0-9a-f]{6,}$/;
 
 /** "3s", "500ms", "10m", "1h" or a bare number of seconds, in ms; NaN when it is none of those. */
 export function parseDuration(v) {
@@ -108,7 +108,7 @@ export async function awaitWait(agora, opts, { clock = () => performance.now(), 
   // exit 0 and 3 are the one-line answers an agent reads; the rest are kept whole (a usage
   // listing must not lose its hint to the cap), only stripped of control characters
   const result = (code, state, line, extra = {}) => ({ code, state, thread, ...extra, line: oneLine(line, code === 0 || code === 3 ? AWAIT_LINE_MAX : Infinity) });
-  if (!THREAD_RE.test(String(thread || ''))) return result(2, 'usage', `bad thread id: ${thread}`);
+  if (!THREAD_ID.test(String(thread || ''))) return result(2, 'usage', `bad thread id: ${thread}`);
   const store = agora.store;
   const gone = () => (store.isArchived(thread)
     ? result(4, 'archived', `${thread} was archived (expired); it takes no more activity: iac show ${thread} reads it`)
@@ -205,7 +205,7 @@ const waitKey = (w) => `${w.thread} ${w.post} ${w.on}`;
  * first poll are baselined without any clock comparison. A thread unreadable on two polls in a
  * row gets one `note`, and the timeout line counts the threads the last poll could not read.
  *
- * Returns { code, state, line, ...fields }: 0 found · 3 timeout · 130/143 interrupted.
+ * Returns { code, state, line, ...fields }: 0 found · 1 error (threads/ unreadable; do not loop) · 3 timeout · 130/143 interrupted.
  */
 export async function awaitOnMe(agora, opts, { clock = () => performance.now(), sleep = abortableSleep, signal, concurrency = 16, note = () => {} } = {}) {
   const { me, project, instance, newOnly = false } = opts;
@@ -221,10 +221,19 @@ export async function awaitOnMe(agora, opts, { clock = () => performance.now(), 
   const noted = new Set();
   const start = clock();
   const startedAt = agora.now();   // wall time: tells a wait that predates the await from one posted during it
-  for (let first = true; ; first = false) {
+  let listErrors = 0;
+  for (let first = true; ; ) {
     if (signal?.aborted) return result(signal.reason === 'SIGTERM' ? 143 : 130, 'interrupted', `await --on-me interrupted`);
     store.invalidate();   // a fresh listing; unchanged threads are answered from `memo`, not the cache
-    const ids = store.threadIds();
+    let ids;
+    try { ids = store.threadIdsStrict(); listErrors = 0; } catch (e) {
+      const code = e?.code || 'error';
+      if (code === 'EPERM' || code === 'EACCES' || ++listErrors >= 2 || timeoutMs - (clock() - start) <= 0) {
+        return result(1, 'error', `${store.threadsDir}: cannot list threads (${code}: ${e?.message || e})`);
+      }
+      await sleep(Math.min(intervalMs, timeoutMs - (clock() - start)), signal);
+      continue;
+    }
     if (first) for (const id of ids) atStart.add(id);
     const stats = await store.threadStats(ids, { concurrency });
     const changed = []; const failed = new Map();   // id -> error code, this poll
@@ -263,6 +272,7 @@ export async function awaitOnMe(agora, opts, { clock = () => performance.now(), 
       return result(0, 'waiting', `${hit.thread} ${hit.post} waiting on ${me} from ${hit.from}${damaged}: ${firstLine(hit.body)}`,
         { thread: hit.thread, post: hit.post, from: hit.from, threadProject: hit.project, since: hit.since, claimedBy: hit.claimedBy || null, existing: initial.has(hit.thread) && (first || Date.parse(hit.since) < startedAt) });
     }
+    first = false;
     const left = timeoutMs - (clock() - start);
     if (left <= 0) {
       const unreadable = failed.size;

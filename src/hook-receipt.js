@@ -43,9 +43,22 @@ function safeTarget(file, eventName = 'codex-hook-invocation', reasons = REASONS
   } catch (e) { return e.code === 'ENOENT'; }
 }
 
+export const RECEIPT_TMP_STALE_MS = 60_000;
+
 function sameFile(file, expected) {
   try { const stat = fs.lstatSync(file); return stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && stat.dev === expected.dev && stat.ino === expected.ino; }
   catch { return false; }
+}
+
+function staleTmpStat(file, eventName, now = Date.now()) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || !(stat.mode & 0o222) || stat.size > 200) return null;
+    if (!Number.isFinite(stat.mtimeMs) || now - stat.mtimeMs < RECEIPT_TMP_STALE_MS) return null;
+    const raw = fs.readFileSync(file, 'utf8');
+    const header = `{"schema":1,"event":${JSON.stringify(eventName)},"status":"`;
+    return (raw === '' || header.startsWith(raw) || raw.startsWith(header)) ? stat : null;
+  } catch { return null; }
 }
 
 function writePluginHookReceipt(status, env, reason, { fileName, eventName, reasons }) {
@@ -61,8 +74,18 @@ function writePluginHookReceipt(status, env, reason, { fileName, eventName, reas
     temporary = `${target}.tmp`;
     if (!safeTarget(target, eventName, reasons)) return;
     // One fixed exclusive staging slot bounds retention and makes concurrent invocations skip.
-    // An abandoned slot is left alone; never remove a file owned by another invocation.
-    fd = fs.openSync(temporary, 'wx', 0o600); owned = true;
+    // Reclaim an abandoned slot only once stale and verified as an interrupted receipt temp file.
+    try {
+      fd = fs.openSync(temporary, 'wx', 0o600);
+    } catch (e) {
+      if (e.code !== 'EEXIST') return;
+      const stale = staleTmpStat(temporary, eventName);
+      if (!stale || safeDirectory(child) !== directory || !sameFile(temporary, stale)) return;
+      // Two racing reclaimers can at most unlink twice and drop one receipt; line 93 rechecks identity before rename.
+      try { fs.unlinkSync(temporary); } catch { return; }
+      fd = fs.openSync(temporary, 'wx', 0o600);
+    }
+    owned = true;
     const stat = fs.fstatSync(fd); staged = stat;
     if (!stat.isFile() || stat.nlink !== 1) return;
     const receipt = { schema: 1, event: eventName, status, ...(reason ? { reason } : {}), timestamp: new Date().toISOString() };

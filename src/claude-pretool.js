@@ -11,11 +11,12 @@
 import { CLAUDE_AGENT_ID_RE } from './api.js';
 
 /**
- * Does the command run iac? `iac`/`agora` as a word on its own (also as a path's last part),
- * or a path ending in bin/iac.js / bin/agora.js. Matching an unrelated word only adds an
+ * Does the command run iac? Case-insensitive `iac`/`agora`/`inter-agent-comms` as a word on its
+ * own (also as a path's last part, with optional `.js`/`.cmd`/`.exe`/`.ps1` suffix or npm `@version`
+ * on `inter-agent-comms`, and up to redirection `<`/`>`). Matching an unrelated word only adds an
  * unused variable; missing a real call would leave the subagent writing as its lead.
  */
-const IAC_RE = /(?:^|[\s;&|()`'"\/\\])(?:iac|agora)(?=$|[\s;&|()`'"])|bin[\/\\](?:iac|agora)\.js(?=$|[\s;&|()`'"])/;
+const IAC_RE = /(?:^|[\s;&|()`'"\/\\])(?:(?:iac|agora)(?:\.(?:js|cmd|exe|ps1))?|inter-agent-comms(?:@[\w.^~-]+|\.(?:js|cmd|exe|ps1))?)(?=$|[\s;&|()`'"<>])/i;
 
 /**
  * The hook's stdout for one PreToolUse input, or null to pass through. `export ...;` before the

@@ -80,7 +80,7 @@ test('await: an unchanged poll costs one threadStat; re-derives only on size/mti
   const view = r.awaitView.bind(r); r.awaitView = (id) => { counts.view++; return view(id); };
   const file = path.join(r.store.threadsDir, `${thread}.ndjson`);
   let writing = false;   // the writer here shares this process: its own reads are not the reader's
-  const readFileSync = fs.readFileSync; fs.readFileSync = (p, ...rest) => { if (p === file && !writing) counts.read++; return readFileSync(p, ...rest); };
+  const openSync = fs.openSync; fs.openSync = (p, ...rest) => { if (p === file && !writing) counts.read++; return openSync(p, ...rest); };
   const watch = fs.watch; const watchFile = fs.watchFile;
   fs.watch = fs.watchFile = () => { throw new Error('fs.watch used'); };
   try {
@@ -93,7 +93,7 @@ test('await: an unchanged poll costs one threadStat; re-derives only on size/mti
     assert.equal(counts.stat, 8, 'one stat per poll');
     assert.equal(counts.view, 3, 'derived at start, after the ack changed the file, and once (from memory) for the timeout status');
     assert.equal(counts.read, 2, 'the file is read only when it changed: never on an unchanged poll or for the timeout status');
-  } finally { fs.watch = watch; fs.watchFile = watchFile; fs.readFileSync = readFileSync; }
+  } finally { fs.watch = watch; fs.watchFile = watchFile; fs.openSync = openSync; }
   const fresh = (await waitFrom(a, clock)).thread;
   assert.match((await awaitWait(r, { thread: fresh, timeoutMs: 0 }, { clock: clock.now })).line, /still waiting \(unclaimed\) after 0s$/);
 });
@@ -484,4 +484,96 @@ test('await: stale ownership appears in timeout only; until claimed still succee
   assert.equal(claimed.state, 'claimed');
   assert.equal(claimed.by, 'original-owner');
   assert.deepEqual(tree(home), before);
+});
+
+test('await --on-me fails fast with exit 1 on threads/ EPERM or EACCES instead of hanging until timeout', async (t) => {
+  const { r, clock } = fixture(t);
+  const realReaddir = fs.readdirSync;
+  for (const code of ['EPERM', 'EACCES']) {
+    const polled = script(clock);
+    fs.readdirSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(r.store.threadsDir)) {
+        throw Object.assign(new Error(`${code}: sandbox denied`), { code });
+      }
+      return realReaddir.call(this, p, ...rest);
+    };
+    try {
+      const res = await awaitOnMe(r, { ...ME, timeoutMs: 30_000, intervalMs: 3_000 }, { clock: clock.now, sleep: polled.sleep });
+      assert.equal(res.code, 1, `${code} must exit 1`);
+      assert.equal(res.state, 'error');
+      assert.deepEqual(polled.asked, [], `${code} fails immediately with zero sleeps`);
+      assert.match(res.line, new RegExp(`cannot list threads.*${code}`));
+    } finally {
+      fs.readdirSync = realReaddir;
+    }
+  }
+
+  // A single transient EBUSY listing error recovers on the next poll; two consecutive fail cleanly with exit 1.
+  let busy = 1;
+  fs.readdirSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(r.store.threadsDir) && busy-- > 0) {
+      throw Object.assign(new Error('EBUSY: transient'), { code: 'EBUSY' });
+    }
+    return realReaddir.call(this, p, ...rest);
+  };
+  try {
+    const recovered = await awaitOnMe(r, { ...ME, timeoutMs: 6_000, intervalMs: 3_000 }, { clock: clock.now, sleep: script(clock).sleep });
+    assert.equal(recovered.code, 3);
+  } finally {
+    fs.readdirSync = realReaddir;
+  }
+
+  const stuckPolled = script(clock);
+  fs.readdirSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(r.store.threadsDir)) {
+      throw Object.assign(new Error('EBUSY: stuck'), { code: 'EBUSY' });
+    }
+    return realReaddir.call(this, p, ...rest);
+  };
+  try {
+    const stuck = await awaitOnMe(r, { ...ME, timeoutMs: 30_000, intervalMs: 3_000 }, { clock: clock.now, sleep: stuckPolled.sleep });
+    assert.equal(stuck.code, 1);
+    assert.equal(stuck.state, 'error');
+    assert.equal(stuckPolled.asked.length, 1, 'exits after 1 sleep on 2nd consecutive EBUSY');
+    assert.match(stuck.line, /cannot list threads.*EBUSY/);
+  } finally {
+    fs.readdirSync = realReaddir;
+  }
+
+  // EBUSY, ok, EBUSY resets the streak on ok and does not exit 1 on the second non-consecutive EBUSY.
+  let calls = 0;
+  fs.readdirSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(r.store.threadsDir)) {
+      calls++;
+      if (calls === 1 || calls === 3) throw Object.assign(new Error('EBUSY: intermittent'), { code: 'EBUSY' });
+    }
+    return realReaddir.call(this, p, ...rest);
+  };
+  try {
+    const intermittent = await awaitOnMe(r, { ...ME, timeoutMs: 9_000, intervalMs: 3_000 }, { clock: clock.now, sleep: script(clock).sleep });
+    assert.equal(intermittent.code, 3);
+    assert.ok(calls >= 3);
+  } finally {
+    fs.readdirSync = realReaddir;
+  }
+});
+
+test('await --on-me --new still baselines pre-existing waits when the first threads/ listing hits transient EBUSY', async (t) => {
+  const { a, r, clock } = fixture(t);
+  await waitOn(a, clock);
+  const realReaddir = fs.readdirSync;
+  let busy = 1;
+  fs.readdirSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(r.store.threadsDir) && busy-- > 0) {
+      throw Object.assign(new Error('EBUSY: transient first poll'), { code: 'EBUSY' });
+    }
+    return realReaddir.call(this, p, ...rest);
+  };
+  try {
+    const res = await awaitOnMe(r, { ...ME, newOnly: true, timeoutMs: 6_000, intervalMs: 3_000 }, { clock: clock.now, sleep: script(clock).sleep });
+    assert.equal(res.code, 3, 'pre-existing wait must be baselined on poll 2 instead of false-waking');
+    assert.equal(res.baseline, 1);
+  } finally {
+    fs.readdirSync = realReaddir;
+  }
 });

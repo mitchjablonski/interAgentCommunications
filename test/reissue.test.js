@@ -23,7 +23,7 @@ function fresh(t, start = Date.parse('2026-09-05T12:00:00Z')) {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   let now = start;
   const clock = { now: () => now, tick: (ms) => { now += ms; } };
-  const a = new Agora(home, { now: clock.now, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false });
+  const a = new Agora(home, { now: clock.now, env: { IAC_PROJECT: 'test/suite' }, autoSweep: false, fsync: false });
   a.init({ agents: ['fable', 'opus', 'sol', 'astra'], human: 'ada' });
   const file = (thread) => fs.readFileSync(a.store.threadPath(thread), 'utf8');
   return { a, clock, home, file };
@@ -134,7 +134,7 @@ test('reissue refusals: unclaimed, not-stale (says when), answered, human target
     const { a, w, file } = await staleWait(t, { stale: false });
     const before = file(w.thread);
     const e = await rejects(a.reissue({ as: 'fable', instance: 'requester', thread: w.thread }), 'not-stale');
-    assert.match(e.message, /claim by opus-owner is not stale: its last post was at 2026-09-05T12:01:00.000Z; it becomes stale at 2026-09-05T16:01:00.000Z/);
+    assert.match(e.message, /claim by opus-owner is not stale: its last activity counts from 2026-09-05T12:01:00.000Z; it becomes stale at 2026-09-05T16:01:00.000Z/);
     assert.equal(file(w.thread), before);
   }
   {
@@ -395,7 +395,9 @@ test('reissue retry: renewal is checked first; staleness off or no later claiman
     const r = await retry();
     assert.deepEqual([r.outcome, r.partial, r.renewed, r.renewedBy], ['renewed', true, 'opus-owner', renew.post]);
     assert.deepEqual(r.answeredBy, { post: ans.post, author: 'opus', instance: 'opus-sibling' });
-    assert.match(reissueSummary(r), /^renewed: partial, nothing written: .*also claims replacement/);
+    assert.deepEqual(r.replacementState, { state: 'answered', answerPost: ans.post, by: 'opus-sibling' });
+    assert.match(reissueSummary(r), new RegExp(`^renewed: partial, nothing written: opus-owner renewed its claim on ${w.post}/opus with ${renew.post}; the old wait stays with opus-owner; replacement ${e.replacement} was answered by ${ans.post}$`));
+    assert.doesNotMatch(reissueSummary(r), /also claims|iac unwait/);
     assert.equal(file(w.thread), before);
   }
   {
@@ -672,4 +674,295 @@ test('reissue: CLI command, its refusal exit code and JSON result', async (t) =>
   assert.equal(again.status, 0, again.stderr);
   assert.match(again.stdout, new RegExp(`wait ${w.post}/opus was already reissued as ${r.replacement}`));
   assert.match(run('--help').stdout, /reissue <thread> \[--post ID\] \[--on NAME\] \[--body TEXT\]/);
+});
+
+test('reissue: a human retrying under another instance label finds its own replacement by author', async (t) => {
+  const { a, w, e, file, clock } = await partialReissue(t, { as: 'ada', instance: 'laptop' });
+  const repl = a.thread(w.thread).posts.find((p) => p.id === e.replacement);
+  assert.deepEqual([repl.author, repl.instance], ['ada', 'laptop']);
+  // a different terminal label: no replacement-exists against its own replacement, no second replacement
+  const r = await a.reissue({ as: 'ada', instance: 'desk', thread: w.thread, post: w.post, on: 'opus' });
+  assert.deepEqual([r.outcome, r.replacement], ['cleared', e.replacement]);
+  assert.equal(replacementsOf(a, w.thread, w.post).length, 1);
+  clock.tick(MIN);
+  // and its completing clear is found by author too, under a third label or none
+  const before = file(w.thread);
+  for (const instance of ['phone', undefined]) {
+    const again = await a.reissue({ as: 'ada', instance, thread: w.thread, post: w.post, on: 'opus' });
+    assert.deepEqual([again.outcome, again.replacement], ['already', e.replacement], String(instance));
+  }
+  assert.equal(file(w.thread), before);
+});
+
+test('reissue: agents keep exact author+instance matching; no agent matches by author alone', async (t) => {
+  {
+    // a sibling instance of the requester can neither finish nor adopt the requester's replacement
+    const { a, w, file } = await partialReissue(t);
+    const before = file(w.thread);
+    await rejects(a.reissue({ as: 'fable', instance: 'other-task', thread: w.thread, post: w.post, on: 'opus' }), 'not-wait-owner');
+    assert.equal(file(w.thread), before);
+  }
+  {
+    // a marked replacement by another fable instance is not the requester's: never adopted, never blocking
+    const { a, w, clock } = await staleWait(t);
+    const sib = await a.store.withLock(() => a._postLocked({ as: 'fable', instance: 'other-task', thread: w.thread, kind: 'question', body: 'look-alike', re: w.post, waitingOn: ['opus'] }, { reissues: { post: w.post, on: 'opus' } }));
+    clock.tick(a.config().limits.consecutiveGraceMin * MIN);
+    assert.equal(a._reissueReplacement(a.thread(w.thread), a.thread(w.thread).posts.find((p) => p.id === w.post), 'opus',
+      { author: 'fable', instance: 'requester', bad: new Set() }), null, 'an agent never matches by author alone');
+    const r = await a.reissue({ as: 'fable', instance: 'requester', thread: w.thread, post: w.post, on: 'opus' });
+    assert.equal(r.outcome, 'reissued');
+    assert.notEqual(r.replacement, sib.post);
+  }
+  {
+    // the human's author-only match never extends to an agent's replacement
+    const { a, w, e } = await partialReissue(t);
+    const s = a.thread(w.thread); const old = s.posts.find((p) => p.id === w.post);
+    assert.equal(a._reissueReplacement(s, old, 'opus', { author: 'ada', instance: 'ada@test/suite', bad: new Set(), human: true }), null);
+    assert.equal(a._reissueReplacement(s, old, 'opus', { author: 'fable', instance: 'requester', bad: new Set() }).id, e.replacement);
+  }
+});
+
+test('reissue: replacement-exists names iac unwait (and iac_clear_wait) as the way to withdraw the other replacement', async (t) => {
+  const { a, w, e, file, clock } = await partialReissue(t);
+  const before = file(w.thread);
+  const err = await rejects(a.reissue({ as: 'ada', instance: 'desk', thread: w.thread, post: w.post, on: 'opus' }), 'replacement-exists');
+  assert.match(err.hint, new RegExp(`iac unwait ${w.thread} --post ${e.replacement} --on opus`));
+  assert.match(err.hint, new RegExp(`MCP iac_clear_wait with post_id ${e.replacement} and on opus`));
+  assert.equal(file(w.thread), before);
+  // following the hint works
+  await a.clearWait({ as: 'ada', thread: w.thread, post: e.replacement, on: 'opus', reason: 'superseding it' });
+  clock.tick(MIN);
+  assert.equal((await a.reissue({ as: 'ada', instance: 'desk', thread: w.thread, post: w.post, on: 'opus' })).outcome, 'reissued');
+});
+
+test('reissue: renewed follows the replacement state (outstanding, cleared); MCP flags it like the CLI exit 2', async (t) => {
+  {
+    // outstanding: the renewing post also claims the replacement, and the line says so from the state
+    const { a, w, e, clock, retry } = await partialReissue(t);
+    await a.post({ as: 'opus', instance: 'opus-owner', thread: w.thread, kind: 'ack', body: 'back' });
+    clock.tick(MIN);
+    const r = await retry();
+    assert.deepEqual(r.replacementState, { state: 'claimed', claimedBy: 'opus-owner' });
+    assert.match(reissueSummary(r), new RegExp(`the old wait stays with opus-owner; replacement ${e.replacement} is still outstanding \\(claimed by opus-owner\\); iac unwait ${w.thread} --post ${e.replacement} --on opus if it is no longer needed$`));
+    a.env.IAC_INSTANCE = 'requester';
+    const out = await buildTools(a, 'fable').iac_reissue.run({ thread: w.thread, post_id: w.post, on: 'opus' });
+    assert.equal(out.isError, true, 'partial over MCP is an error result');
+    assert.equal(out.text, reissueSummary(r), 'MCP and CLI print the same line');
+  }
+  {
+    // cleared: the withdrawn replacement is reported, not masked as claimed
+    const { a, w, e, file, clock, retry } = await partialReissue(t);
+    await a.clearWait({ as: 'fable', instance: 'requester', thread: w.thread, post: e.replacement, on: 'opus', reason: 'not needed' });
+    await a.post({ as: 'opus', instance: 'opus-owner', thread: w.thread, kind: 'ack', body: 'back' });
+    clock.tick(MIN);
+    const before = file(w.thread);
+    const r = await retry();
+    assert.deepEqual([r.outcome, r.partial, r.replacementState.state, r.replacementState.by], ['renewed', true, 'cleared', 'fable']);
+    assert.match(reissueSummary(r), new RegExp(`; replacement ${e.replacement} was cleared by fable$`));
+    assert.doesNotMatch(reissueSummary(r), /claims|outstanding/);
+    assert.equal(file(w.thread), before);
+  }
+});
+
+test('reissue: a human runs reissue after a replacement was already answered', async (t) => {
+  {
+    // the human's own replacement was answered: a retry, even under another label, clears the old wait naming the answer
+    const { a, w, e, clock } = await partialReissue(t, { as: 'ada', instance: 'laptop' });
+    const ans = await a.post({ as: 'opus', instance: 'opus-sibling', thread: w.thread, kind: 'answer', re: e.replacement, body: 'answered the reissue' });
+    clock.tick(MIN);
+    const r = await a.reissue({ as: 'ada', instance: 'desk', thread: w.thread, post: w.post, on: 'opus' });
+    assert.deepEqual([r.outcome, r.replacement], ['cleared', e.replacement]);
+    assert.deepEqual(r.answeredBy, { post: ans.post, author: 'opus', instance: 'opus-sibling' });
+    const c = a.thread(w.thread).waitClears[0];
+    assert.equal(c.author, 'ada');
+    assert.match(c.reason, new RegExp(`^reissued as ${e.replacement}, answered by ${ans.post}: claim by opus-owner`));
+    assert.equal(replacementsOf(a, w.thread, w.post).length, 1);
+  }
+  {
+    // the requester's replacement was answered: the human's run, which has no replacement of its own,
+    // refuses (replacement-answered) naming the replacement and the answer, and writes nothing
+    const { a, w, e, file, clock } = await partialReissue(t);
+    const ans = await a.post({ as: 'opus', instance: 'opus-sibling', thread: w.thread, kind: 'answer', re: e.replacement, body: 'answered the reissue' });
+    clock.tick(MIN);
+    const before = file(w.thread);
+    const err = await rejects(a.reissue({ as: 'ada', thread: w.thread, post: w.post, on: 'opus' }), 'replacement-answered');
+    assert.match(err.message, new RegExp(`fable \\[requester\\] already reissued ${w.post}/opus as ${e.replacement}, and that request was answered by ${ans.post}`));
+    assert.deepEqual([err.replacement, err.answer], [e.replacement, ans.post]);
+    assert.match(err.hint, new RegExp(`iac unwait ${w.thread} --post ${w.post} --on opus`));
+    assert.equal(file(w.thread), before);
+    assert.equal(replacementsOf(a, w.thread, w.post).length, 1);
+    assert.equal(a.thread(w.thread).waitClears.length, 0);
+    // the requester's own retry is unchanged: it clears the old wait naming the answer
+    const r = await a.reissue({ as: 'fable', instance: 'requester', thread: w.thread, post: w.post, on: 'opus' });
+    assert.deepEqual([r.outcome, r.replacement, r.answeredBy.post], ['cleared', e.replacement, ans.post]);
+  }
+});
+
+test('reissue: the requester runs reissue after the human\'s replacement was already answered (replacement-answered)', async (t) => {
+  const { a, w, e, file, clock } = await partialReissue(t, { as: 'ada', instance: null });
+  const ans = await a.post({ as: 'opus', instance: 'opus-sibling', thread: w.thread, kind: 'answer', re: e.replacement, body: 'answered the reissue' });
+  clock.tick(MIN);
+  const before = file(w.thread);
+  const err = await rejects(a.reissue({ as: 'fable', instance: 'requester', thread: w.thread, post: w.post, on: 'opus' }), 'replacement-answered');
+  assert.match(err.message, new RegExp(`^ada \\[ada@test/suite\\] already reissued ${w.post}/opus as ${e.replacement}, and that request was answered by ${ans.post}$`));
+  assert.match(err.hint, new RegExp(`iac unwait ${w.thread} --post ${w.post} --on opus \\(MCP iac_clear_wait with post_id ${w.post} and on opus\\)`));
+  assert.equal(file(w.thread), before);
+  // the answer keeps its attribution: the human's replacement is still answered by the sibling
+  const hist = a._waitHistory(a.thread(w.thread)).find((q) => q.post === e.replacement);
+  assert.deepEqual([hist.state, hist.answerPost], ['answered', ans.post]);
+  // following the hint: the requester clears its own old wait
+  await a.clearWait({ as: 'fable', instance: 'requester', thread: w.thread, post: w.post, on: 'opus', reason: 'answered via the reissue' });
+  assert.deepEqual(a.waitingBoard({ on: 'opus' }).map((q) => q.post), []);
+});
+
+test('reissue: a withdrawn replacement from the other identity still allows a retry, in either direction', async (t) => {
+  {
+    // the human withdraws its own replacement; the requester's run then reissues afresh
+    const { a, w, e, clock } = await partialReissue(t, { as: 'ada', instance: null });
+    await a.clearWait({ as: 'ada', thread: w.thread, post: e.replacement, on: 'opus', reason: 'dropping that one' });
+    clock.tick(MIN);
+    const r = await a.reissue({ as: 'fable', instance: 'requester', thread: w.thread, post: w.post, on: 'opus' });
+    assert.equal(r.outcome, 'reissued');
+    assert.notEqual(r.replacement, e.replacement);
+    assert.equal(a.thread(w.thread).posts.find((p) => p.id === r.replacement).author, 'fable');
+  }
+  {
+    // the requester withdraws its own replacement; the human's run then reissues afresh
+    const { a, w, e, clock } = await partialReissue(t);
+    await a.clearWait({ as: 'fable', instance: 'requester', thread: w.thread, post: e.replacement, on: 'opus', reason: 'dropping that one' });
+    clock.tick(MIN);
+    const r = await a.reissue({ as: 'ada', thread: w.thread, post: w.post, on: 'opus' });
+    assert.equal(r.outcome, 'reissued');
+    assert.notEqual(r.replacement, e.replacement);
+    assert.equal(a.thread(w.thread).posts.find((p) => p.id === r.replacement).author, 'ada');
+  }
+});
+
+test('reissue: replacement-answered over the CLI (exit 2, JSON names both posts) and MCP', async (t) => {
+  // the CLI runs on the real clock, so the claim is made to be five hours old now
+  const { a, w, e, home, file } = await partialReissue(t, { as: 'ada', instance: null, start: Date.now() - 5 * HOUR });
+  const ans = await a.post({ as: 'opus', instance: 'opus-sibling', thread: w.thread, kind: 'answer', re: e.replacement, body: 'answered the reissue' });
+  const before = file(w.thread);
+  const run = (...args) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8',
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: os.tmpdir(), ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'test/suite' } });
+  const j = run('reissue', w.thread, '--post', w.post, '--on', 'opus', '--instance', 'requester', '--json');
+  assert.equal(j.status, 2, j.stderr);
+  const out = JSON.parse(j.stdout);
+  assert.deepEqual([out.code, out.replacement, out.answer, out.partial], ['replacement-answered', e.replacement, ans.post, undefined]);
+  const plain = run('reissue', w.thread, '--post', w.post, '--on', 'opus', '--instance', 'requester');
+  assert.equal(plain.status, 2);
+  assert.match(plain.stderr, new RegExp(`^REJECTED \\(replacement-answered\\): .*as ${e.replacement}, and that request was answered by ${ans.post}\n  hint: .*iac unwait ${w.thread} --post ${w.post} --on opus`, 'm'));
+  a.store.invalidate();
+  assert.equal(file(w.thread), before);
+  a.env.IAC_INSTANCE = 'requester';
+  const mcpErr = await rejects(buildTools(a, 'fable').iac_reissue.run({ thread: w.thread, post_id: w.post, on: 'opus' }), 'replacement-answered');
+  assert.match(mcpErr.message, new RegExp(`as ${e.replacement}, and that request was answered by ${ans.post}`));
+  assert.match(mcpErr.hint, /if the answer does not settle the request, ask again in a new post/);
+  assert.equal(file(w.thread), before);
+});
+
+test('reissue: a completion link with extra keys is malformed, not a completed reissue', async (t) => {
+  const signClear = (a, w, link) => a.store.withLock(() => a._finalize(w.thread, { type: 'wait-clear', id: `e-${Math.random().toString(16).slice(2, 10).padEnd(8, '0')}`, thread: w.thread,
+    author: 'fable', instance: 'requester', idSource: 'self', ts: a.ts(), post: w.post, on: 'opus',
+    reason: 'hand-signed', reissuedAs: link }, 'fable'));
+  for (const extra of [{ note: 'x' }, { post2: 'p-00000000' }, { on: 'opus' }]) {
+    const { a, w, e, file, retry } = await partialReissue(t);
+    signClear(a, w, { post: e.replacement, ...extra });
+    a.store.invalidate();
+    assert.equal(a.verify(w.thread).ok, true);
+    const before = file(w.thread);
+    const r = await retry();
+    assert.equal(r.outcome, 'old-cleared-elsewhere', JSON.stringify(extra));
+    assert.equal(file(w.thread), before);
+  }
+  // control: the exact shape, signed the same way, is a completed reissue
+  const { a, w, e, retry } = await partialReissue(t);
+  signClear(a, w, { post: e.replacement });
+  a.store.invalidate();
+  assert.equal((await retry()).outcome, 'already');
+});
+
+test('reissue: a human with two marked replacements under two labels: its own completing clear disambiguates', async (t) => {
+  const build = async ({ clear }) => {
+    const f = await staleWait(t);
+    const { a, w, clock } = f;
+    const grace = () => clock.tick(a.config().limits.consecutiveGraceMin * MIN);
+    const mark = (instance) => a.store.withLock(() => a._postLocked({ as: 'ada', instance, thread: w.thread, kind: 'question', body: `reissue from ${instance}`, re: w.post, waitingOn: ['opus'] }, { reissues: { post: w.post, on: 'opus' } }));
+    const r1 = await mark('laptop'); grace();
+    const r2 = await mark('desk'); grace();
+    if (clear) {
+      a.store.withLock(() => a._finalize(w.thread, { type: 'wait-clear', id: `e-${Math.random().toString(16).slice(2, 10).padEnd(8, '0')}`, thread: w.thread,
+        author: 'ada', instance: 'desk', idSource: 'self', ts: a.ts(), post: w.post, on: 'opus', reason: `reissued as ${r2.post}`, ...(clear === 'linked' ? { reissuedAs: { post: r2.post } } : {}) }, 'ada'));
+      a.store.invalidate();
+    }
+    assert.equal(a.verify(w.thread).ok, true);
+    return { ...f, r1, r2 };
+  };
+  {
+    // a completed reissue (the old wait's clear links to the desk replacement) stays already, from any label
+    const { a, w, r2, file } = await build({ clear: 'linked' });
+    const before = file(w.thread);
+    for (const instance of ['laptop', 'phone', undefined]) {
+      const r = await a.reissue({ as: 'ada', instance, thread: w.thread, post: w.post, on: 'opus' });
+      assert.deepEqual([r.outcome, r.replacement], ['already', r2.post], String(instance));
+    }
+    assert.equal(file(w.thread), before);
+  }
+  for (const clear of [null, 'unlinked']) {
+    // nothing disambiguates: refused, nothing written, and the hint does not claim the old wait is unchanged
+    const { a, w, r1, r2, file } = await build({ clear });
+    const before = file(w.thread);
+    const err = await rejects(a.reissue({ as: 'ada', thread: w.thread, post: w.post, on: 'opus' }), 'ambiguous-replacement');
+    assert.match(err.message, new RegExp(`${r1.post}, ${r2.post}`));
+    assert.doesNotMatch(err.hint, /unchanged/);
+    assert.match(err.hint, /^nothing was written; clear what is no longer needed with iac unwait\.$/);
+    assert.equal(file(w.thread), before, String(clear));
+  }
+});
+
+test('reissue: the replacement-exists hint tells a caller who may not withdraw the blocker whom to ask', async (t) => {
+  {
+    // the human may withdraw the requester's replacement itself
+    const { a, w, e } = await partialReissue(t);
+    const err = await rejects(a.reissue({ as: 'ada', thread: w.thread, post: w.post, on: 'opus' }), 'replacement-exists');
+    assert.match(err.hint, new RegExp(`To reissue it yourself instead, withdraw that replacement first: iac unwait ${w.thread} --post ${e.replacement} --on opus`));
+    assert.doesNotMatch(err.hint, /\bask\b/);
+  }
+  {
+    // the requester may not withdraw the human's replacement (unwait would be not-wait-owner): ask the human
+    const { a, w, e } = await partialReissue(t, { as: 'ada', instance: null });
+    const err = await rejects(a.reissue({ as: 'fable', instance: 'requester', thread: w.thread, post: w.post, on: 'opus' }), 'replacement-exists');
+    assert.match(err.hint, new RegExp(`To reissue it yourself instead, ask ada to withdraw that replacement first: iac unwait ${w.thread} --post ${e.replacement} --on opus \\(MCP iac_clear_wait`));
+    await rejects(a.clearWait({ as: 'fable', instance: 'requester', thread: w.thread, post: e.replacement, on: 'opus' }), 'not-wait-owner');
+  }
+});
+
+test('reissue: over stdio MCP a partial iac_reissue is a string text with isError: true', async (t) => {
+  // the server runs on the real clock: the claim is five hours old, and the owner comes back now
+  const { a, w, home } = await partialReissue(t, { start: Date.now() - 5 * HOUR });
+  await a.post({ as: 'opus', instance: 'opus-owner', thread: w.thread, kind: 'ack', body: 'back' });
+  const mcpBin = fileURLToPath(new URL('../bin/iac-mcp.js', import.meta.url));
+  const { spawn } = await import('node:child_process');
+  const msgs = await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [mcpBin], { env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: os.tmpdir(), ...HARNESS_CLEAN,
+      IAC_HOME: home, IAC_AGENT: 'fable', IAC_INSTANCE: 'requester', IAC_PROJECT: 'test/suite' } });
+    let buf = ''; const got = [];
+    const timer = setTimeout(() => { proc.kill(); reject(new Error(`mcp timed out: ${JSON.stringify(got)}`)); }, 20_000);
+    proc.stderr.resume();
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (l) got.push(JSON.parse(l)); }
+      if (got.some((m) => m.id === 2)) { clearTimeout(timer); proc.kill(); resolve(got); }
+    });
+    proc.on('error', reject);
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'iac_reissue', arguments: { thread: w.thread, post_id: w.post, on: 'opus' } } }) + '\n');
+  });
+  const res = msgs.find((m) => m.id === 2).result;
+  assert.ok(res, JSON.stringify(msgs));
+  assert.equal(typeof res.content[0].text, 'string');
+  assert.match(res.content[0].text, /^renewed: partial, nothing written: opus-owner renewed its claim/);
+  assert.equal(res.isError, true);
 });

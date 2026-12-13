@@ -1,21 +1,46 @@
 import http from 'node:http';
 import fs from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Rejected } from './api.js';
 
 const HTML = path.join(path.dirname(fileURLToPath(import.meta.url)), 'viewer.html');
 
+const NOSNIFF = { 'x-content-type-options': 'nosniff' };
 function json(res, code, obj) {
-  res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', ...NOSNIFF });
   res.end(JSON.stringify(obj));
 }
-async function body(req) {
-  const chunks = [];
-  for await (const c of req) chunks.push(c);
-  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+/** A malformed request from the client: answered with its status and message, never a 500. */
+class ClientError extends Error { constructor(status, message) { super(message); this.status = status; } }
+/** Every write the page makes is a few KB; a 1 MiB cap keeps a hostile body from being buffered whole. */
+export const MAX_BODY = 1024 * 1024;
+function body(req) {
+  return new Promise((resolve, reject) => {
+    const tooBig = () => new ClientError(413, `request body over ${MAX_BODY} bytes`);
+    // Over the cap: keep draining (so the 413 can still be written on this socket) but stop buffering.
+    if (Number(req.headers['content-length']) > MAX_BODY) { req.resume(); return reject(tooBig()); }
+    const chunks = []; let size = 0; let over = false;
+    req.on('data', (c) => { if (over) return; size += c.length; if (size > MAX_BODY) { over = true; chunks.length = 0; reject(tooBig()); } else chunks.push(c); });
+    req.on('error', reject);
+    req.on('end', () => {
+      if (over) return;
+      if (!chunks.length) return resolve({});
+      let v; try { v = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return reject(new ClientError(400, 'request body is not valid JSON')); }
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return reject(new ClientError(400, 'request body must be a JSON object'));
+      resolve(v);
+    });
+  });
 }
+/** Fields the API expects as text: anything else is the client's mistake (400), not a server error. */
+function texts(b, required, optional = []) {
+  for (const k of required) if (typeof b[k] !== 'string') throw new ClientError(400, `${k} must be a string`);
+  for (const k of optional) if (b[k] != null && typeof b[k] !== 'string') throw new ClientError(400, `${k} must be a string`);
+  for (const k of ['waitingOn']) if (b[k] != null && !(Array.isArray(b[k]) && b[k].every((x) => typeof x === 'string'))) throw new ClientError(400, `${k} must be a list of strings`);
+  return b;
+}
+const sameSecret = (a, b) => { const x = Buffer.from(String(a)); const y = Buffer.from(String(b)); return x.length === y.length && timingSafeEqual(x, y); };
 
 /** Read-mostly viewer. Writes are made as the registered human. Binds to localhost only. */
 /**
@@ -23,9 +48,11 @@ async function body(req) {
  * make a hostile origin look local. Writes here are signed with the human's
  * key, so an unguarded endpoint lets any site the human visits post as them.
  * Three checks, all cheap: the Host header must name a loopback authority (so
- * a rebound hostname is refused), any Origin/Referer must be the same origin
- * (browsers always send Origin on cross-origin writes), and writes must carry
- * a nonce minted at server start and handed only to the page we served.
+ * a rebound hostname is refused), an Origin header, when present, must also
+ * name a loopback host (browsers always send Origin on cross-origin writes;
+ * Referer is not consulted), and writes must carry a nonce minted at server
+ * start and handed only to the page we served. The page itself is sent with a
+ * CSP that runs only its own nonced script and forbids framing.
  */
 const LOOPBACK_HOST = /^(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?$/i;
 
@@ -36,44 +63,51 @@ function guard(req, nonce) {
     let h; try { h = new URL(origin).host; } catch { return 'unparseable Origin'; }
     if (!LOOPBACK_HOST.test(h)) return `cross-origin request from ${origin}`;
   }
-  if (req.method !== 'GET' && (req.headers['x-iac-nonce'] || '') !== nonce) return 'missing or stale x-iac-nonce';
+  if (req.method !== 'GET' && !sameSecret(req.headers['x-iac-nonce'] || '', nonce)) return 'missing or stale x-iac-nonce';
   return null;
 }
 
 export function serve(agora, port) {
   const nonce = randomBytes(16).toString('hex');
+  const scriptNonce = randomBytes(16).toString('base64');
+  const pageHeaders = {
+    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...NOSNIFF,
+    'content-security-policy': `default-src 'none'; script-src 'nonce-${scriptNonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+    'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+  };
   const startedAt = new Date().toISOString();
   let version = '0.1.0'; try { version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version; } catch {}
   const srv = http.createServer(async (req, res) => {
-    agora.store.invalidate();   // long-lived reader: each request sees the board as it is now
-    const human = agora.humanName();   // per request: an init --replace-human takes effect without a restart
-    const url = new URL(req.url, 'http://x');
     try {
+      agora.store.invalidate();   // long-lived reader: each request sees the board as it is now
+      const human = agora.humanName();   // per request: an init --replace-human takes effect without a restart
       const denied = guard(req, nonce);
       if (denied) {
-        res.writeHead(403, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+        res.writeHead(403, { 'content-type': 'text/plain', 'cache-control': 'no-store', ...NOSNIFF });
         return res.end(`iac viewer refused this request: ${denied}\n`);
       }
+      // Parsed inside the try: an unparseable request target (`GET //`) is a 400, not a crashed server.
+      let url; try { url = new URL(req.url, 'http://x'); } catch { throw new ClientError(400, 'unparseable request target'); }
       if (req.method === 'GET' && url.pathname === '/') {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        return res.end(fs.readFileSync(HTML, 'utf8').replace('__IAC_NONCE__', nonce));
+        res.writeHead(200, pageHeaders);
+        return res.end(fs.readFileSync(HTML, 'utf8').replace('__IAC_NONCE__', nonce).replace('__IAC_SCRIPT_NONCE__', scriptNonce));
       }
       if (req.method === 'GET' && url.pathname === '/api/state') {
-        const threads = agora.store.threadIds().map((id) => agora.threadWithVerification(id)).filter(Boolean)
+        const threads = agora.threadsWithVerification()
           .sort((a, b) => Date.parse(b.lastActivity) - Date.parse(a.lastActivity));
         return json(res, 200, { human, registry: Object.fromEntries(Object.entries(agora.registry()).map(([k, v]) => [k, { role: v.role }])),
           limits: agora.config().limits, threads, waiting: agora.waitingBoard(), now: agora.ts(), server: { version, startedAt, home: agora.store.home } });
       }
       if (req.method === 'POST' && url.pathname === '/api/open') {
-        const b = await body(req);
+        const b = texts(await body(req), ['title', 'body'], ['kind', 'project']);
         return json(res, 200, await agora.open({ as: human, title: b.title, kind: b.kind || 'question', body: b.body, waitingOn: b.waitingOn || [], project: b.project || 'global' }));
       }
       if (req.method === 'POST' && url.pathname === '/api/post') {
-        const b = await body(req);
+        const b = texts(await body(req), ['thread', 'body'], ['kind', 're']);
         return json(res, 200, await agora.post({ as: human, thread: b.thread, kind: b.kind || 'answer', body: b.body, re: b.re || undefined, waitingOn: b.waitingOn || [] }));
       }
       if (req.method === 'POST' && url.pathname === '/api/action') {
-        const b = await body(req);
+        const b = texts(await body(req), ['action'], ['thread', 'reason', 'body', 'post', 'on', 'project']);
         if (b.action === 'lock') return json(res, 200, await agora.lock({ as: human, thread: b.thread, reason: b.reason }));
         if (b.action === 'unlock') return json(res, 200, await agora.unlock({ as: human, thread: b.thread, reason: b.reason }));
         if (b.action === 'close') return json(res, 200, await agora.close({ as: human, thread: b.thread, body: b.body }));
@@ -87,8 +121,9 @@ export function serve(agora, port) {
         if (b.action === 'set-project') return json(res, 200, await agora.setProject({ as: human, thread: b.thread, project: b.project }));
         return json(res, 400, { error: 'unknown action' });
       }
-      res.writeHead(404); res.end('not found');
+      res.writeHead(404, NOSNIFF); res.end('not found');
     } catch (e) {
+      if (e instanceof ClientError) return json(res, e.status, { error: e.message });
       if (e instanceof Rejected || e?.rejected) return json(res, 422, { rejected: true, code: e.code, message: e.message, hint: e.hint });
       json(res, 500, { error: e.message });
     }

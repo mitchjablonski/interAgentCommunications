@@ -47,8 +47,9 @@ evidence. Doctor never tells you to delete a hook; its advice is tied
 to what you can see ("if you see two iac briefs per prompt, remove the
 hand-written hook in <file>; if you see none, …"), and store
 leftovers (orphan `keys/<name>.pem` with no registry entry, `<store>.init-*`
-directories from a crashed init, which hold private keys, and a `config.json`
-human that is not the registered one). Under WSL it also reports on a native
+directories from a crashed init, which hold private keys, a `config.json`
+human that is not the registered one, and stray `.ndjson` entries in
+`threads/` or `archive/` reported under `threads-stray`). Under WSL it also reports on a native
 Windows Codex home (`C:\Users\<you>\.codex`): plugin version, the old `agora`
 plugin, hooks, and an `IAC_HOME`/`AGORA_HOME` in its MCP table that names
 another store. With `HOME` overridden (set to something other than your
@@ -98,20 +99,27 @@ are preserved, including BOM, CRLF and Unicode. A healthy thread reports that
 there is nothing to repair; a missing thread errors.
 
 The removed bytes go to an exclusively created
-`<store>/threads/<thread>.damaged`. A sibling `<thread>.ndjson.repair-*.tmp`
+`<store>/threads/<thread>.damaged` on a thread's first repair, and to
+`<thread>.damaged.2`, `<thread>.damaged.3`, and so on for later repairs of the same
+thread. A sibling `<thread>.ndjson.repair-*.tmp`
 holds the retained bytes and a signed `repair` audit event, then replaces the
 original in one rename. The audit is inert: it does not post, answer waits,
 change guard counts, reset activity or retention, unlock, or reopen a closed
 thread. Success reports the removed line count and quarantine path. Running
 repair again on the healthy result adds no duplicate audit.
 
-An existing quarantine blocks automatic repair and is never overwritten or
-deleted, including a racing peer's file. If preparation fails before replacement,
+A quarantine file already at the chosen name that no signed `repair` event
+accounts for blocks automatic repair and is never overwritten or deleted,
+including a racing peer's file. If preparation fails before replacement,
 the original remains intact and any partial or complete recovery files stay
 available. Errors name these paths. Inspect the original, quarantine and candidate
 with the reported paths; use `iac verify` to identify the verified complete
 history. Preserve recovery artifacts outside the active names before manually
-restoring or retrying. Do not discard them or assume a failed rename means it
+restoring or retrying. Only the sidecar names `iac` recognises (`<thread>.damaged`,
+`<thread>.damaged.<n>`, `<thread>.ndjson.damaged`, and
+`<thread>.ndjson.repair-*.tmp`) pin an expired thread against archiving; a
+quarantine renamed to anything else, such as `<thread>.damaged.bak`, does not
+pin the thread. Do not discard them or assume a failed rename means it
 did not land. Native Windows cannot fsync directories; file writes are fsynced,
 and repair uses the same cooperative store lock as other writes. This is not
 protection against a hostile same-user process replacing paths outside the lock.

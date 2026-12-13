@@ -1,7 +1,8 @@
 # One job per OS family (Linux: Node 20 and 24, the lock stress test and archive
 # checks; Windows: native paths and argument quoting), plus the private scan.
 # Both OS jobs also run the private tooling suite at Node 24 in private repositories.
-# timeout-minutes caps a hung job; a normal run takes about a minute.
+# timeout-minutes caps a hung job. The Linux job runs the full suite on two Node versions
+# (about 6 minutes each on ubuntu-slim), so its cap is 20; the others stay at 10.
 name: ci
 on:
   # No paths filter: Markdown and every other public file are scanned too.
@@ -52,7 +53,7 @@ jobs:
   linux:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-slim
-    timeout-minutes: 10
+    timeout-minutes: 20   # runs the suite twice (Node 20 and 24), about 6 min each on ubuntu-slim
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

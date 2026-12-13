@@ -42,7 +42,7 @@ async function board(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, 'store');
   const real = Date.now(); let now = real - 30 * HOUR;
-  const a = new Agora(home, { now: () => now, env: { IAC_PROJECT: 'o/r' }, autoSweep: false });
+  const a = new Agora(home, { now: () => now, env: { IAC_PROJECT: 'o/r' }, autoSweep: false, fsync: false });
   a.init({ agents: ['fable', 'opus', 'sol'], human: 'ada' });
   a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, openThreadsPerAgent: 100, familyGlobalPerHour: 1000, closedTtlHours: 1 } });
   const ids = {};
@@ -87,7 +87,7 @@ test('recap: window, project and global scope, newest first, archived included, 
   const lines = r.stdout.trim().split('\n');
   assert.deepEqual(lines.map(idOf), [ids.Q, ids.N, ids.F, ids.K, ids.D, ids.A, ids.C],
     'default 24h, this project plus global, newest close first; E (other project), B (30h), M (closed long ago) and P (future) are out');
-  assert.match(lines[4], new RegExp(`^${ids.D}  live closed  · closed by sol \\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z: D use the cache$`));
+  assert.match(lines[4], new RegExp(`^${ids.D}  "live closed"  · closed by sol \\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z: D use the cache$`));
   assert.match(lines[6], /\[archived\]: C settled on option two$/);
   assert.deepEqual(idsOf(cli(ctx, 'recap', '--since', '7d').stdout), [ids.Q, ids.N, ids.F, ids.K, ids.D, ids.A, ids.C, ids.B, ids.M], '7d reaches B and M (closed 40h ago by its event time); P and R stay out');
   assert.deepEqual(idsOf(cli(ctx, 'recap', '--since', '25M').stdout), [ids.Q, ids.N, ids.F], 'units are case-insensitive');
@@ -118,8 +118,8 @@ test('recap: UNVERIFIED leads the line: a tampered post, and a forged close even
   const ctx = await board(t); const { ids } = ctx;
   const lines = cli(ctx, 'recap').stdout.trim().split('\n');
   const by = (id) => lines.find((l) => l.includes(id));
-  assert.match(by(ids.F), new RegExp(`^UNVERIFIED ${ids.F}  tampered .*: F forged text!!$`));
-  assert.match(by(ids.K), new RegExp(`^UNVERIFIED ${ids.K}  forged close  · closed by ada `), 'the resolution post verifies; the forged close event alone marks the thread');
+  assert.match(by(ids.F), new RegExp(`^UNVERIFIED ${ids.F}  "tampered.*: F forged text!!$`));
+  assert.match(by(ids.K), new RegExp(`^UNVERIFIED ${ids.K}  "forged close"  · closed by ada `), 'the resolution post verifies; the forged close event alone marks the thread');
   assert.equal(ctx.a.threadWithVerification(ids.K).posts.every((p) => p.verified), true);
   assert.equal(lines.filter((l) => l.startsWith('UNVERIFIED ')).length, 3, 'F, K, and the forged-title Q');
   assert.equal(lines.filter((l) => l.includes('UNVERIFIED')).length, 3);
@@ -159,11 +159,11 @@ test('recap: titles are capped at titleCap (80, or a larger configured titleMax)
   a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, titleMax: 120 } });
   const long = await close('L'.repeat(110));
   const out = cli(ctx, 'recap').stdout;
-  assert.ok(out.includes('L'.repeat(110) + '  ·'), 'a 110-character title under titleMax 120 is uncut');
+  assert.ok(out.includes('L'.repeat(110) + '"  ·'), 'a 110-character title under titleMax 120 is uncut');
   line = out.split('\n').find((l) => l.includes(short));
   assert.ok(line.includes('f'.repeat(119) + '…') && !line.includes('fQ'), line);
   const mcp = await buildTools(new Agora(home, { env: {} }), '').iac_recap.run({ project: 'o/r' });
-  assert.ok(mcp.includes('L'.repeat(110) + '  ·') && mcp.includes(long));
+  assert.ok(mcp.includes('L'.repeat(110) + '"  ·') && mcp.includes(long));
 });
 
 test('recap: a thread in both threads/ and archive/ is listed once', async (t) => {
@@ -221,7 +221,7 @@ test('iac_recap (MCP): same lines as the CLI, project default, all_projects must
   const saved = process.env.IAC_PROJECT; process.env.IAC_PROJECT = 'o/r'; t.after(() => { if (saved === undefined) delete process.env.IAC_PROJECT; else process.env.IAC_PROJECT = saved; });
   const tools = buildTools(new Agora(ctx.home, { env: { IAC_PROJECT: 'o/r' } }), 'sol');
   assert.equal(await tools.iac_recap.run({}) + '\n', cli(ctx, 'recap').stdout);
-  assert.match(await tools.iac_recap.run({ project: 'other/p' }), new RegExp(`${ids.E}  elsewhere`));
+  assert.match(await tools.iac_recap.run({ project: 'other/p' }), new RegExp(`${ids.E}  "elsewhere`));
   assert.ok((await tools.iac_recap.run({ all_projects: true })).includes(ids.E));
   assert.equal(await tools.iac_recap.run({ since: '1m' }), 'no threads closed in o/r (+global) in the last 1m');
   await assert.rejects(async () => tools.iac_recap.run({ all_projects: 'false' }), /must be true or false/);

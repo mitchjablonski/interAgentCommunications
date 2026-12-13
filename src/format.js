@@ -1,5 +1,5 @@
 /** Token-lean renderings. */
-import { oneLine, oneLineTitle, TITLE_RENDER_MAX } from './text.js';
+import { oneLine, quotedTitle, TITLE_RENDER_MAX } from './text.js';
 /** Line-level damage (`damagedLines`) or structural damage (`status: 'damaged'`). Posting stays allowed for the former. */
 export const isDamaged = (s) => !!s && (s.damagedLines?.length > 0 || s.status === 'damaged');
 const one = (s, n) => oneLine(oneLine(s).replace(/\s+/g, ' ').trim(), n);
@@ -102,10 +102,14 @@ function briefLine(agora, me, { project, instance } = {}) {
 // label them as the viewer does, from the registry role.
 const selfDeclared = (p, humans) => p.idSource === 'self' && !humans?.has(p.author);
 
+/** User-written text in a ` · `-separated header cannot carry the separator, so it cannot fake a field.
+ *  The title is also quoted, so text that imitates a field reads as part of the title. */
+const field = (text) => String(text ?? '').replace(/·/g, '•');
+
 /** Compact thread: header + one line per post. */
 export function compact(s, chars = 160, { humans, titleMax } = {}) {
-  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${oneLineTitle(s.title, titleMax)} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
-    (s.lockReason ? ` · LOCKED: ${s.lockReason}` : '') + (s.idle ? ` · idle since ${s.idleSince}; any post revives it` : '') + (s.cooldown?.active ? ` · FROZEN: ${s.cooldown.authors.join('&')}` : '') + (s.issueUrl ? ` · ${s.issueUrl}` : '') +
+  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${quotedTitle(s.title, titleMax)} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
+    (s.lockReason ? ` · LOCKED: ${field(one(s.lockReason, 240))}` : '') + (s.idle ? ` · idle since ${s.idleSince}; any post revives it` : '') + (s.cooldown?.active ? ` · FROZEN: ${s.cooldown.authors.join('&')}` : '') + (s.issueUrl ? ` · ${field(one(s.issueUrl, 240))}` : '') +
     (isDamaged(s) ? ` · DAMAGED${s.damagedLines?.some((d) => d.line) ? `: unreadable line ${s.damagedLines.filter((d) => d.line).map((d) => d.line).join(',')}` : ''}` : '');
   const posts = s.posts.map((p) => `${p.id} ${p.author}${p.instance && p.instance !== `${p.author}@${s.project}` ? `[${p.instance}]` : ''} ${p.kind}${p.re ? ` re ${p.re}` : ''}${p.waitingOn?.length ? ` ⏳${p.waitingOn.join(',')}` : ''}${selfDeclared(p, humans) ? ' self-id' : (humans?.has(p.author) ? ' human' : '')}${p.verified === false ? ' UNVERIFIED' : ''} (${p.body.length}c): ${one(p.body, chars)}`);
   const clears = (s.waitClears || []).map((c) => `${c.id} ${c.author} cleared wait ${c.post}/${c.on}: ${one(c.reason, chars)}`);
@@ -117,7 +121,7 @@ export function compact(s, chars = 160, { humans, titleMax } = {}) {
 // invisible characters into spaces, so one thread is exactly one line.
 /** One recap line: UNVERIFIED first, then id, title (capped at `titleMax`, see titleCap), closer and when, the first 120 chars of the resolution. */
 export const recapLine = (r, titleMax = TITLE_RENDER_MAX) =>
-  `${r.unverified ? 'UNVERIFIED ' : ''}${r.id}  ${one(r.title, titleMax)}  · closed by ${one(r.closedBy || '?', 40)} ${one(r.closedAt, 40)}${r.archived ? ' [archived]' : ''}: ${one(r.resolution, 120)}`;
+  `${r.unverified ? 'UNVERIFIED ' : ''}${r.id}  ${quotedTitle(r.title, titleMax)}  · closed by ${one(r.closedBy || '?', 40)} ${one(r.closedAt, 40)}${r.archived ? ' [archived]' : ''}: ${one(r.resolution, 120)}`;
 /** Where recap looked: a project plus the global threads, or everything. */
 export const recapScope = (project) => (project ? `${project} (+global)` : 'all projects');
 /** The recap as text; `since` is the window as the caller spelled it. */
@@ -126,7 +130,9 @@ export const recapText = (rs, since, project, titleMax) => rs.length ? rs.map((r
 /**
  * One line for a reissue result (CLI and MCP), led by its outcome code: what was found and what,
  * if anything, was written. `old-answered` and `old-cleared-elsewhere` mean someone else resolved
- * the old wait and this reissue did not complete; `renewed` is partial (the CLI exits 2).
+ * the old wait and this reissue did not complete; `renewed` is partial (the CLI exits 2, MCP sets
+ * isError). Where the replacement's state is known, the text follows it: outstanding (claimed or
+ * unclaimed), answered, or cleared.
  */
 export function reissueSummary(r) {
   const w = `${r.post}/${r.on}`;
@@ -139,7 +145,7 @@ export function reissueSummary(r) {
       case 'reissued': return `reissued wait ${w} in ${r.thread} as ${r.replacement}`;
       case 'cleared': return `replacement ${r.replacement} was already posted; cleared the old wait ${w}${r.answeredBy ? ` (the replacement was answered by ${r.answeredBy.post})` : ''}`;
       case 'already': return `wait ${w} was already reissued as ${r.replacement}`;
-      case 'renewed': return `partial, nothing written: ${r.renewed} renewed its claim on ${w} with ${r.renewedBy}, which by the timestamp rules also claims replacement ${r.replacement}${r.answeredBy ? ` (answered by ${r.answeredBy.post})` : ''}; the old wait stays with ${r.renewed}`;
+      case 'renewed': return `partial, nothing written: ${r.renewed} renewed its claim on ${w} with ${r.renewedBy}; the old wait stays with ${r.renewed}${replText ? `; ${replText}` : ''}`;
       case 'old-answered': return `reissue did not complete: the old wait ${w} was answered by ${r.oldAnsweredBy.post} (${r.oldAnsweredBy.instance}); nothing cleared; ${replText}`;
       case 'old-cleared-elsewhere': return `reissue did not complete: the old wait ${w} was cleared by ${r.oldClearedElsewhere.author}${r.oldClearedElsewhere.instance ? ` [${r.oldClearedElsewhere.instance}]` : ''} (${r.oldClearedElsewhere.reason}), not by this reissue; replacement ${r.replacement} stays as it is; nothing written`;
       default: return JSON.stringify(r);

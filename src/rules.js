@@ -15,14 +15,12 @@ export class Rejected extends Error {
 
 /** Pull @names out of a body. Returns lowercased, deduped, in order. */
 export function parseMentions(body) {
-  const out = [];
+  // a Set keeps this linear: a body of thousands of distinct @names is parsed inside the store lock
+  const out = new Set();
   const re = /(?:^|[^\w@])@([a-zA-Z][\w-]*)/g;
   let m;
-  while ((m = re.exec(body || ''))) {
-    const n = m[1].toLowerCase();
-    if (!out.includes(n)) out.push(n);
-  }
-  return out;
+  while ((m = re.exec(body || ''))) out.add(m[1].toLowerCase());
+  return [...out];
 }
 
 /**
@@ -39,23 +37,39 @@ export function currentHuman(registry, config) {
 export function resolveMention(name, registry, config) {
   if (name === 'human') {
     const h = currentHuman(registry, config);
-    if (h && registry[h]) return h;
+    if (h && Object.hasOwn(registry, h)) return h;
   }
-  if (registry[name]) return name;
+  if (Object.hasOwn(registry, name)) return name;
   return null;
 }
 
-/** Detect two non-human authors strictly alternating over the last N posts.
+/** Detect two non-human authors strictly alternating over the last N turns. A turn is a run of
+ *  consecutive posts by one author, so a follow-up the double-post rule lets through (or an ack
+ *  and its follow-up) does not break the alternation.
  *  The freeze has no clock: it lifts only when someone else posts (which breaks the alternation). */
 export function detectPingPong(posts, limits) {
   const w = limits.pingPongWindow;
   if (posts.length < w) return null;
-  const tail = posts.slice(-w);
-  const authors = [...new Set(tail.map((p) => p.author))];
+  const turns = [];
+  for (const p of posts) {
+    if (turns.length && turns.at(-1).author === p.author) turns.at(-1).human ||= p.authorRole === 'human';
+    else turns.push({ author: p.author, human: p.authorRole === 'human' });
+  }
+  if (turns.length < w) return null;
+  const tail = turns.slice(-w);
+  const authors = [...new Set(tail.map((t) => t.author))];
   if (authors.length !== 2) return null;
-  for (let i = 1; i < tail.length; i++) if (tail[i].author === tail[i - 1].author) return null;
-  if (tail.some((p) => p.authorRole === 'human')) return null;
-  return { authors, since: tail.at(-1).ts, active: true };
+  if (tail.some((t) => t.human)) return null;
+  return { authors, since: posts.at(-1).ts, active: true };
+}
+
+/** A signed post as the readers see it. Signed history is never rewritten, but a post that
+ *  names one target twice (older stores) is still one wait per (post, target) everywhere
+ *  waits are listed or counted, so the list is collapsed here, first-seen order kept. */
+function derivedPost(ev, projectAtPost, authorRole) {
+  const post = { ...ev, projectAtPost, authorRole };
+  if (Array.isArray(ev.waitingOn)) post.waitingOn = [...new Set(ev.waitingOn)];
+  return post;
 }
 
 /** Replay a thread's events into a state object. Pure. */
@@ -83,9 +97,9 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
           s.title = ev.title; s.opener = ev.author; s.created = ev.ts; if (ev.project) s.project = ev.project;
           s.openerInstance = ev.instance || `${ev.author}@${s.project}`;
         }
-        s.posts.push({ ...ev, projectAtPost: s.project, authorRole: role }); sinceUnlock++; break;
+        s.posts.push(derivedPost(ev, s.project, role)); sinceUnlock++; break;
       case 'post':
-        s.posts.push({ ...ev, projectAtPost: s.project, authorRole: role }); sinceUnlock++;
+        s.posts.push(derivedPost(ev, s.project, role)); sinceUnlock++;
         if (ev.issueUrl) s.issueUrl = ev.issueUrl; break;
       case 'lock': s.locked = true; s.lockReason = ev.reason || `locked by ${ev.author}`; s.autoLocked = false; break;
       case 'unlock': s.locked = false; s.lockReason = null; s.autoLocked = false; sinceUnlock = 0; break;
@@ -168,10 +182,20 @@ function countRecentInstance(posts, author, instance, project, now, windowMs) {
   return posts.filter((p) => p.author === author && eventInstance(p, project) === instance && now - Date.parse(p.ts) < windowMs).length;
 }
 
+/** The author must be registered. Throws Rejected. */
+export function checkAuthor(author, registry) {
+  if (typeof author !== 'string' || !Object.hasOwn(registry, author)) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, `registered: ${Object.keys(registry).join(', ') || 'none'}. Check the name; registering a new agent is the operator's step (iac add-agent <name>), not a way around this.`);
+}
+
+/** A thread whose replay failed takes no posts. Throws Rejected. */
+export function checkReadable(state) {
+  if (state.status === 'unreadable') throw new Rejected('unreadable', `thread ${state.id} could not be read (${state.damagedLines?.[0]?.reason || 'replay error'})`, `run: iac verify ${state.id}; posts are refused until the thread can be read.`);
+}
+
 /** Checks shared by open and post. Throws Rejected. */
 function checkCommon({ author, role, kind, body, mentions, config, registry }) {
   const L = config.limits;
-  if (!registry[author]) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, `registered: ${Object.keys(registry).join(', ') || 'none'}. Check the name; registering a new agent is the operator's step (iac add-agent <name>), not a way around this.`);
+  checkAuthor(author, registry);
   if (!KINDS.includes(kind)) throw new Rejected('bad-kind', `kind must be one of: ${KINDS.join(', ')}`);
   if (!body || !body.trim()) throw new Rejected('empty-body', 'body is empty');
   if (kind === 'ack' && body.length > L.ackBodyMax) {
@@ -180,9 +204,11 @@ function checkCommon({ author, role, kind, body, mentions, config, registry }) {
   if (mentions.length > L.mentionsMax) throw new Rejected('too-many-mentions', `${mentions.length} mentions; max ${L.mentionsMax}`, 'mention only who must act.');
   if (mentions.includes(author)) throw new Rejected('self-mention', 'you cannot mention yourself');
   for (const m of mentions) {
-    if (!registry[m]) throw new Rejected('unknown-mention', `@${m} is not a registered agent`, `known: ${Object.keys(registry).join(', ')}`);
+    if (!Object.hasOwn(registry, m)) throw new Rejected('unknown-mention', `@${m} is not a registered agent`, `known: ${Object.keys(registry).join(', ')}`);
   }
-  if (/```[\s\S]{800,}```/.test(body)) {
+  // some pair of fences 800+ apart exists exactly when the outermost pair is: linear, unlike the regex
+  const fence = body.indexOf('```');
+  if (fence >= 0 && body.lastIndexOf('```') - (fence + 3) >= 800) {
     throw new Rejected('paste-dump', 'code block over 800 chars', 'commit it, or write it to a file, and reference the path/sha instead.');
   }
 }
@@ -203,10 +229,52 @@ export function checkRevive({ state, allStates, author, instance, role, config }
   }
 }
 
-/** Guardrails for posting into an existing thread. Throws Rejected. */
-export function checkPost({ state, allStates, author, instance, role, kind, body, mentions, re, now, config, registry, bypass = false }) {
+/**
+ * The double-post rule, reached only when this task instance posted last in the thread within
+ * the grace window. A consecutive post still goes through when it adds work: a reply (--re) to
+ * a post by another family or the human (not this task's own post, nor a sibling instance's),
+ * or a wait on someone this task is not already waiting on here. Even then, a repeat of one of
+ * this task's posts in the window (same referenced post, trimmed body and wait targets,
+ * whatever the kind) is refused: posts cannot be edited, and resending is not new work.
+ */
+function checkConsecutive({ state, author, instance, body, re, waitingOn, newWaits, now, graceMs, graceMin }) {
+  const hint = `stay in this thread: wait for someone else to reply here (or ${graceMin} min). A second post in a row goes through only if it replies to another agent's post or creates a wait you actually need. Do not repost the same text in another thread; posts cannot be edited, so say it once.`;
+  const target = re ? state.posts.find((p) => p.id === re) : null;
+  const repliesToOther = !!target && target.author !== author;
+  const fresh = newWaits();
+  if (!repliesToOther && !fresh.length) throw new Rejected('double-post', 'you posted last in this thread', hint);
+  // a consecutive post must not stack a second wait on a target this task already has outstanding,
+  // even when it replies to another agent: resend with only the genuinely new targets, or none
+  const stale = [...new Set(waitingOn || [])].filter((t) => !fresh.includes(t));
+  if (stale.length) {
+    throw new Rejected('double-post', `you already have an outstanding wait here on ${stale.join(', ')}`,
+      fresh.length
+        ? `resend waiting only on ${fresh.join(', ')}; the existing wait on ${stale.join(', ')} still stands. Posts cannot be edited, so say it once.`
+        : `resend without waiting on ${stale.join(', ')}; that wait still stands. Posts cannot be edited, so say it once.`);
+  }
+  checkRepeat({ state, author, instance, body, re, waitingOn, now, graceMs, hint });
+}
+
+/** The same post (re, trimmed body, waits) by this task within the grace window is a repeat. */
+function checkRepeat({ state, author, instance, body, re, waitingOn, now, graceMs, hint }) {
+  // the kind is not part of it; the body is compared after trimming only, so case and internal
+  // spacing (which carry meaning in technical text) stay significant
+  const key = (r, b, w) => JSON.stringify([r || null, b.trim(), [...new Set(w || [])].sort()]);
+  const mine = key(re, body, waitingOn);
+  const repeat = state.posts.some((p) => p.author === author && eventInstance(p, state.project) === instance &&
+    now - Date.parse(p.ts) < graceMs && key(p.re, p.body || '', p.waitingOn) === mine);
+  if (repeat) throw new Rejected('double-post', 'you already posted this in this thread', hint);
+}
+
+/**
+ * Guardrails for posting into an existing thread. Throws Rejected.
+ * `waitingOn` is the post's validated, effective wait targets; `newWaits` returns those of them
+ * this task does not already have outstanding in the thread (the caller derives it under the
+ * store lock). Only the double-post rule reads them.
+ */
+export function checkPost({ state, allStates, author, instance, role, kind, body, mentions, re, waitingOn = [], newWaits = () => [], now, config, registry, bypass = false }) {
   const L = config.limits;
-  if (state.status === 'unreadable') throw new Rejected('unreadable', `thread ${state.id} could not be read (${state.damagedLines?.[0]?.reason || 'replay error'})`, `run: iac verify ${state.id}; posts are refused until the thread can be read.`);
+  checkReadable(state);
   checkCommon({ author, role, kind, body, mentions, config, registry });
   if (state.closed) throw new Rejected('closed', `thread ${state.id} is closed`, 'open a new thread and reference this one if you have new information.');
   if (body.length > L.postBodyMax) throw new Rejected('too-long', `body is ${body.length} chars; max ${L.postBodyMax}`, 'link to a file, commit, or issue instead of pasting.');
@@ -234,8 +302,12 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
   }
   const last = state.posts.at(-1);
   // an ack is a placeholder ("seen, working"), not a turn: one substantive follow-up is allowed after it
-  if (last && last.author === author && eventInstance(last, state.project) === instance && last.kind !== 'ack' && now - Date.parse(last.ts) < L.consecutiveGraceMin * MIN) {
-    throw new Rejected('double-post', 'you posted last in this thread', `wait for someone else to reply (or ${L.consecutiveGraceMin} min). Posts cannot be edited; say it once.`);
+  const graceMs = L.consecutiveGraceMin * MIN;
+  // only a substantive post after an ack is exempt: an ack after an ack is a consecutive post like any other
+  if (last && last.author === author && eventInstance(last, state.project) === instance && now - Date.parse(last.ts) < graceMs) {
+    if (last.kind !== 'ack' || kind === 'ack') checkConsecutive({ state, author, instance, body, re, waitingOn, newWaits, now, graceMs, graceMin: L.consecutiveGraceMin });
+    // the follow-up an ack allows is still not a repeat of something this task already said
+    else checkRepeat({ state, author, instance, body, re, waitingOn, now, graceMs, hint: `say it once: posts cannot be edited (or wait ${L.consecutiveGraceMin} min).` });
   }
   if (countRecentInstance(state.posts, author, instance, state.project, now, HOUR) >= L.perThreadPerHour) {
     throw new Rejected('thread-rate', `you have posted ${L.perThreadPerHour} times in this thread in the last hour`, 'fold your points into fewer posts, or escalate.');
@@ -253,7 +325,9 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
  * A wait-clear or lock/unlock reason renders on one line in show, the viewer and escalations:
  * no control, line-break, bidi or invisible characters. Write-side only, like titles.
  */
+export const REASON_MAX = 240;
 export function checkReason(reason, what) {
+  if (reason != null && String(reason).length > REASON_MAX) throw new Rejected('too-long', `${what} reason is ${String(reason).length} chars; max ${REASON_MAX}`);
   if (reason != null && hasControl(reason)) {
     throw new Rejected('bad-reason', `${what} reason contains a control, line-break, bidi or invisible character`,
       'write the reason as one plain line: use spaces instead of tabs or newlines.');

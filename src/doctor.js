@@ -14,8 +14,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Agora, harnessIdentity, claudeDir, declaredHarness, familyOverlaps, Rejected, toWinDir } from './api.js';
-import { resolveHomeWhy, homeOverridden, storeRedirected, WSL_USERS, STORE_DIR, LEGACY_STORE_DIR } from './store.js';
+import { Agora, harnessIdentity, AUXILIARY_TODO, claudeDir, declaredHarness, familyOverlaps, Rejected, toWinDir } from './api.js';
+import { resolveHomeWhy, homeOverridden, storeRedirected, WSL_USERS, STORE_DIR, LEGACY_STORE_DIR, THREAD_ID } from './store.js';
 import { codexRoot, CODEX_ROOT_ONLY_REASON, CODEX_RELATIVE_HOME_REASON } from './codex-hook.js';
 import { antigravityMcpPresent, geminiConfigDir } from './antigravity.js';
 import { envConflicts, envSource, envVar } from './env.js';
@@ -208,11 +208,27 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
         'iac init --force --human <you> --replace-human');
     }
     // chain + signatures, within a time budget: a sample is reported as such
-    let ids = []; let unreadable = null;
-    try { ids = fs.readdirSync(path.join(r.home, 'threads')).filter((f) => f.endsWith('.ndjson')).map((f) => f.slice(0, -7)); }
-    catch (e) { if (e.code !== 'ENOENT') unreadable = e.code || e.message; }
+    let ids = []; const strayThreads = []; const strayArchive = []; let unreadable = null; let hasStraySymlink = false;
+    try {
+      for (const d of fs.readdirSync(path.join(r.home, 'threads'), { withFileTypes: true })) {
+        if (!d.name.endsWith('.ndjson')) continue;
+        const id = d.name.slice(0, -7);
+        if (d.isFile() && THREAD_ID.test(id)) ids.push(id);
+        else { strayThreads.push(d.name); if (d.isSymbolicLink()) hasStraySymlink = true; }
+      }
+    } catch (e) { if (e.code !== 'ENOENT') unreadable = e.code || e.message; }
     if (unreadable) { add('verify', 'fail', `threads/ cannot be read (${unreadable})`, 'check the store directory permissions'); exitCode = 1; }
     else {
+      if (agora.store._archiveDirOk()) {
+        try {
+          for (const d of fs.readdirSync(agora.store.archiveDir, { withFileTypes: true })) {
+            if (d.name.endsWith('.ndjson') && (!d.isFile() || !THREAD_ID.test(d.name.slice(0, -7)))) {
+              strayArchive.push(d.name);
+              if (d.isSymbolicLink()) hasStraySymlink = true;
+            }
+          }
+        } catch {}
+      }
       const t0 = now(); let done = 0; const bad = []; const broken = [];
       for (const id of ids) {
         if (done && now() - t0 > verifyBudgetMs) break;
@@ -223,6 +239,18 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
       if (bad.length || broken.length) {
         add('verify', 'warn', `${scope}: ${[...bad.map((x) => `${x} PROBLEMS`), ...broken.map((x) => `${x} unparseable`)].join(', ')}`, `iac verify ${bad[0] || broken[0]} for details; a tampered thread shows UNVERIFIED posts`);
       } else add('verify', 'ok', `${scope}: signatures and hash chains ok`);
+      if (strayThreads.length || strayArchive.length) {
+        strayThreads.sort(); strayArchive.sort();
+        const showStray = (n) => { const s = showName(n); return s.length > 60 ? `${s.slice(0, 57)}...` : s; };
+        const preview = (list) => list.slice(0, 5).map(showStray).join(', ') + (list.length > 5 ? `, ... (+${list.length - 5} more)` : '');
+        const parts = [];
+        if (strayThreads.length) parts.push(`${strayThreads.length} in threads/ (${preview(strayThreads)})`);
+        if (strayArchive.length) parts.push(`${strayArchive.length} in archive/ (${preview(strayArchive)})`);
+        const strayFix = hasStraySymlink
+          ? 'replace any symlinked .ndjson entry with the real file if it is a thread, or move or rename stray .ndjson entries outside the store if they are not needed; valid threads are regular files named t-<6+ lowercase hex>.ndjson'
+          : 'move or rename stray .ndjson entries outside the store if they are not needed; valid threads are regular files named t-<6+ lowercase hex>.ndjson';
+        add('threads-stray', 'warn', `stray .ndjson entries not read as threads: ${parts.join('; ')}`, strayFix);
+      }
     }
   }
 
@@ -238,7 +266,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const enabledState = pluginEnabledState(layers);
   const hooksOff = layers.find((L) => L.value?.disableAllHooks === true) || null;
   const claudePlugin = { entry: null, state: 'none' };   // state: none | broken | off | unknown | disabled | enabled
-  if (!isDir(cdir)) add('plugin-claude', 'skip', `no Claude Code config dir at ${cdir}`);
+  if (!isDir(cdir)) add('plugin-claude', 'skip', `no Claude Code config dir at ${safePath(cdir)}`);
   else {
     const instFile = path.join(cdir, 'plugins', 'installed_plugins.json');
     const instRead = readJson(instFile);
@@ -285,7 +313,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const xroot = codexRoot(env);
   const inCodex = !!(env.CODEX_THREAD_ID || env.CODEX_SESSION_ID);
   if (!xroot) add('plugin-codex', inCodex ? 'fail' : 'skip', `CODEX_HOME is relative (${env.CODEX_HOME}); ${CODEX_RELATIVE_HOME_REASON}`, inCodex ? 'set CODEX_HOME to an absolute path (or unset it for ~/.codex) and restart Codex' : undefined);
-  else if (!isDir(xroot)) add('plugin-codex', inCodex ? 'warn' : 'skip', `no Codex home at ${xroot}`, inCodex ? 'set CODEX_HOME to the directory Codex uses' : undefined);
+  else if (!isDir(xroot)) add('plugin-codex', inCodex ? 'warn' : 'skip', `no Codex home at ${safePath(xroot)}`, inCodex ? 'set CODEX_HOME to the directory Codex uses' : undefined);
   else codexInstallChecks(add, { root: xroot, suffix: '', version, cliRoot, inCodex, store: r.home, env });
   // Under WSL a native Windows Codex keeps its own home under C:\Users\<name>\.codex. Report
   // only (never an identity source): stats and small reads.
@@ -298,16 +326,22 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const wsAgyPlugins = path.join(projRoot, '.agents', 'plugins');
   const wsAgyHooks = path.join(projRoot, '.agents', 'hooks.json');
   if (!isDir(groot) && !isDir(wsAgyPlugins) && !isFile(wsAgyHooks)) {
-    add('plugin-antigravity', inAgy ? 'warn' : 'skip', `no Antigravity config dir at ${groot}`,
+    add('plugin-antigravity', inAgy ? 'warn' : 'skip', `no Antigravity config dir at ${safePath(groot)}`,
       inAgy ? 'install the Antigravity plugin under ~/.gemini/config/plugins/inter-agent-comms (see iac paths)' : undefined);
   } else {
-    antigravityInstallChecks(add, { groot, projRoot, version, cliRoot, inAgy, store: r.home, env });
+    antigravityInstallChecks(add, { groot, projRoot, suffix: '', version, cliRoot, inAgy, store: r.home, env });
+  }
+  for (const [i, win] of windowsGeminiConfigs(wsl, resolve?.username).filter((d) => !groot || !samePath(d, groot)).entries()) {
+    antigravityInstallChecks(add, {
+      groot: win, projRoot: null, suffix: i ? `-win${i + 1}` : '-win',
+      version, cliRoot, inAgy: false, store: r.home, winStore: toWinDir(path.resolve(r.home), env), env, windows: true,
+    });
   }
 
   // ---- the harness this process runs under -----------------------------------
   const h = harnessIdentity(env);
   if (!h) add('harness', 'skip', 'not in a Claude Code session, a Codex task shell, or an Antigravity conversation (no CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, or ANTIGRAVITY_CONVERSATION_ID): identity comes from IAC_AGENT (iac-launch) or --as');
-  else if (h.harness === 'ambiguous') add('harness', 'fail', h.conflict, 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch');
+  else if (h.harness === 'ambiguous') add('harness', 'fail', h.conflict, h.auxiliary ? AUXILIARY_TODO : 'start the inner harness outside the parent harness, or bind it explicitly with iac-launch');
   else if (h.harness === 'claude-code') {
     if (h.subagentProblem) add('harness', 'fail', `Claude Code subagent: ${h.subagentProblem}`, 'a subagent is read-only until its own record names its model; IAC_CLAUDE_AGENT_ID comes from the plugin\'s PreToolUse hook and should not be set by hand');
     else if (!h.transcript) add('harness', 'warn', `Claude Code session ${h.session}: no transcript under ${path.join(cdir, 'projects')}`, 'a brand-new session writes it with the first prompt; if this persists, HOME or CLAUDE_CONFIG_DIR here differs from Claude Code\'s');
@@ -315,7 +349,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
       add('harness', 'ok', `Claude Code ${h.subagent ? 'subagent' : 'session'} ${h.session}: ${h.subagent ? 'subagent record' : 'transcript'} ${h.transcript}`);
       if (h.model) add('model', 'ok', `${h.model} (from the ${h.modelVia === 'attachment' ? 'model attachment' : 'latest assistant entry'})`);
       else if (h.switching) add('model', 'warn', 'a /model switch is newer than any model evidence: unknown until the next prompt announces it', 'send one more prompt; read-only until then');
-      else if (h.modelUnknown) add('model', 'warn', 'no model evidence in the transcript tail within the scan cap, or it could not be read', 'send a prompt (it re-announces the model), or bind the session with iac-launch <name>');
+      else if (h.modelUnknown) add('model', 'warn', 'no model evidence in the transcript tail within the scan cap, or it could not be read', 'send a prompt (it re-announces the model) or check file permissions on the transcript; read-only until then');
       else {
         const n = assistantEntriesWithoutModel(h.transcript);
         add('model', 'warn', n ? `${n} assistant entr${n === 1 ? 'y' : 'ies'} in the transcript but none names message.model: the Claude Code transcript format may have changed` : 'the transcript names no model yet (a new session announces it with its first prompt)',
@@ -349,7 +383,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
       add('harness', 'ok', `Codex task ${h.session}: rollout ${h.rollout}`);
       if (h.model) add('model', 'ok', `${h.model} (from the latest turn_context)`);
       else if (h.modelProblem === 'invalid-record') add('model', 'warn', 'the newest complete record is unparseable or names an invalid model (fail closed)', 'send a prompt (Codex writes a new turn_context); if it persists, the rollout format may have changed');
-      else if (h.modelProblem === 'scan-cap') add('model', 'warn', 'no turn_context within the last 64 MB of the rollout', 'send a prompt so Codex writes a new turn_context');
+      else if (h.modelProblem === 'scan-cap') add('model', 'warn', 'no turn_context within the scan budget of the rollout (last 64 MB, 200000 records, or 3 s)', 'send a prompt so Codex writes a new turn_context');
       else if (h.modelProblem === 'unreadable') add('model', 'warn', 'the rollout could not be read', 'check the file permissions under CODEX_HOME');
       else add('model', 'warn', 'the rollout has no turn_context record: a task that has not started a turn, or Codex changed its rollout format', 'send a prompt, then run iac doctor again');
     }
@@ -372,7 +406,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
     const fam = id.family;
     const overl = fam ? familyOverlaps(fam, cfg).filter((x) => x.winner !== fam) : [];
     if (!fam) add('family', 'warn', id.reason || `model '${h.model}' matches no family`, id.todo);
-    else if (!reg[fam]) add('family', 'warn', `model ${h.model} → family '${fam}', which is not a registered agent`, `iac add-agent ${fam}`);
+    else if (!Object.hasOwn(reg, fam)) add('family', 'warn', `model ${h.model} → family '${fam}', which is not a registered agent`, `iac add-agent ${fam}`);
     else if (overl.length) add('family', 'warn', `model ${h.model} → '${fam}', but its glob overlaps ${overl[0].family}'s '${overl[0].otherGlob}', which wins`, 'use a glob no other family covers');
     else add('family', id.familyHarness ? 'ok' : 'warn', `model ${h.model} → '${fam}' (registered${id.familyHarness ? `, pinned to ${id.familyHarness}` : ', no harness pin'})`,
       id.familyHarness ? undefined : `iac set-models ${fam} --harness ${h.harness}`);
@@ -381,7 +415,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const notes = []; let envStatus = 'ok';
   for (const c of envConflicts(env)) { notes.push(`IAC_${c.name}=${c.iac} and AGORA_${c.name}=${c.agora} differ (IAC_${c.name} wins)`); envStatus = 'warn'; }
   const bound = (envVar(env, 'AGENT') || '').toLowerCase();
-  if (bound && Object.keys(reg).length && !reg[bound]) { notes.push(`${envSource(env, 'AGENT')}=${bound} is not a registered agent`); envStatus = 'warn'; }
+  if (bound && Object.keys(reg).length && !Object.hasOwn(reg, bound)) { notes.push(`${envSource(env, 'AGENT')}=${bound} is not a registered agent`); envStatus = 'warn'; }
   const key = envVar(env, 'KEY');
   if (key && !isFile(key)) { notes.push(`${envSource(env, 'KEY')} points at ${key}, which does not exist`); envStatus = 'warn'; }
   add('env', envStatus, notes.length ? notes.join('; ') : 'no IAC_*/AGORA_* disagreements', notes.length ? 'unset the stale AGORA_* (or IAC_*) variable; launchers set IAC_*' : undefined);
@@ -458,13 +492,14 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
 /** Claude Code's managed (enterprise) settings file, per platform. */
 const MANAGED_SETTINGS = { linux: '/etc/claude-code/managed-settings.json', darwin: '/Library/Application Support/ClaudeCode/managed-settings.json', win32: 'C:\\Program Files\\ClaudeCode\\managed-settings.json' };
 
-/** The project a Claude session in `cwd` belongs to: the nearest dir with .git, or with a .claude that is not the user's. */
+/** The project a Claude session in `cwd` belongs to: the nearest dir with .git, or with a .claude that is not the user's. Stops at home so a non-project cwd never walks above it. */
 function projectRootOf(cwd, home) {
   const realHome = os.homedir();
   const start = path.resolve(cwd);
   for (let d = start; ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (!samePath(d, home) && !samePath(d, realHome) && isDir(path.join(d, '.claude'))) return d;
+    if (samePath(d, home) || samePath(d, realHome)) return start;
+    if (isDir(path.join(d, '.claude'))) return d;
     if (path.dirname(d) === d) return start;
   }
 }
@@ -495,15 +530,17 @@ function pluginEnabledState(layers) {
 }
 
 const WIN_SKIP = new Set(['public', 'default', 'all users', 'default user']);
-/** Windows-side Codex homes seen from WSL: <wslUsers>/<name>/.codex, else any user's. */
-function windowsCodexHomes(wsl, username) {
+/** Windows-side user subdirs seen from WSL: <wslUsers>/<name>/<sub...>, else any user's. */
+function windowsUserSubdirs(wsl, username, ...sub) {
   if (!wsl || !isDir(wsl)) return [];
   let name = username; if (!name) try { name = os.userInfo().username; } catch {}
-  const mine = name ? path.posix.join(wsl, name, '.codex') : null;
+  const mine = name ? path.join(wsl, name, ...sub) : null;
   if (mine && isDir(mine)) return [mine];
   let users = []; try { users = fs.readdirSync(wsl); } catch {}
-  return users.filter((u) => !WIN_SKIP.has(u.toLowerCase())).map((u) => path.posix.join(wsl, u, '.codex')).filter(isDir);
+  return users.filter((u) => !WIN_SKIP.has(u.toLowerCase())).map((u) => path.join(wsl, u, ...sub)).filter(isDir);
 }
+const windowsCodexHomes = (wsl, username) => windowsUserSubdirs(wsl, username, '.codex');
+const windowsGeminiConfigs = (wsl, username) => windowsUserSubdirs(wsl, username, '.gemini', 'config');
 
 /** The body of a TOML table `[header]` (up to the next table), or null. Enough for config.toml lookups. */
 function tomlTable(toml, header) {
@@ -666,7 +703,9 @@ function agyHookCommands(spec) {
 
 function findAgyPluginDirs(pluginsRoot) {
   let names = [];
-  try { names = fs.readdirSync(pluginsRoot); } catch { return []; }
+  try {
+    names = fs.readdirSync(pluginsRoot).sort((a, b) => (a === 'inter-agent-comms' ? -1 : b === 'inter-agent-comms' ? 1 : a.localeCompare(b)));
+  } catch { return []; }
   const out = [];
   for (const n of names) {
     const dir = path.join(pluginsRoot, n);
@@ -682,27 +721,63 @@ function findAgyPluginDirs(pluginsRoot) {
   return out;
 }
 
-const showPluginPath = (dir, dirName) => {
-  if (/[\x00-\x1f\x7f\u2192]|\s{2,}|fix:/i.test(dir)) return '<non-standard-path>';
-  return /^[A-Za-z0-9._-]{1,64}$/.test(dirName) ? dir : path.join(path.dirname(dir), '<non-standard-dir>');
+const SAFE_PATH_RE = /^[\p{L}\p{N}\p{M}._\-/\\: ~()@+'&,#[\]]+$/u;
+const SAFE_DIR_NAME_RE = /^[\p{L}\p{N}\p{M}._-]{1,64}$/u;
+const DISALLOWED_PATH_RE = /[\p{Default_Ignorable_Code_Point}\u02B0-\u02BA\u02BD-\u02FF\u1D2C-\u1D6A\uA700-\uA721\uA788-\uA78A\uFF70\uFF9E\uFF9F\u{10780}-\u{107BA}]|(?:^|[^\p{L}\p{N}\p{M}])\p{M}|\p{M}{5,}/u;
+const safePath = (p) => {
+  const s = String(p ?? '');
+  return s && !hasControl(s) && SAFE_PATH_RE.test(s) && !DISALLOWED_PATH_RE.test(s) && !/(?:^|[\s/\\])fix:/i.test(s.normalize('NFKC')) ? s : '<non-standard-path>';
 };
+const showPluginPath = (dir, dirName) => {
+  if (safePath(dir) !== dir) return '<non-standard-path>';
+  return SAFE_DIR_NAME_RE.test(dirName) ? dir : path.join(path.dirname(dir), '<non-standard-dir>');
+};
+const showServerName = (n) => {
+  const s = oneLine(showName(n));
+  const cps = Array.from(s);
+  return cps.length > 64 ? `${cps.slice(0, 61).join('')}...` : s;
+};
+const MAX_MCP_WARNS = 5;
 
 /** Plugin, MCP and hook checks for Antigravity (`~/.gemini/config` and workspace `.agents`). */
-function antigravityInstallChecks(add, { groot, projRoot, version, cliRoot, inAgy, store }) {
+function antigravityInstallChecks(add, { groot, projRoot, suffix = '', version, cliRoot, inAgy, store, winStore, env = {}, windows = false }) {
+  const where = windows ? ` (Windows-side ${safePath(groot)})` : '';
   const globalPlugins = isDir(path.join(groot, 'plugins')) ? findAgyPluginDirs(path.join(groot, 'plugins')) : [];
-  const wsPlugins = isDir(path.join(projRoot, '.agents', 'plugins')) ? findAgyPluginDirs(path.join(projRoot, '.agents', 'plugins')) : [];
-  const found = [...wsPlugins.map((p) => ({ ...p, scope: 'workspace' })), ...globalPlugins.map((p) => ({ ...p, scope: 'global' }))];
+  const wsPlugins = !windows && projRoot && isDir(path.join(projRoot, '.agents', 'plugins')) ? findAgyPluginDirs(path.join(projRoot, '.agents', 'plugins')) : [];
+  const rawFound = [...wsPlugins.map((p) => ({ ...p, scope: 'workspace' })), ...globalPlugins.map((p) => ({ ...p, scope: 'global' }))];
+  const seenReal = new Set();
+  const found = [];
+  for (const p of rawFound) {
+    let key; try { key = fs.realpathSync(p.dir); } catch { key = path.resolve(p.dir); }
+    if (seenReal.has(key)) continue;
+    seenReal.add(key);
+    found.push(p);
+  }
   const cfgFile = path.join(groot, 'config.json');
+  const shownCfgFile = safePath(cfgFile);
   const cfgRead = readJson(cfgFile);
+  const plugId = `plugin-antigravity${suffix}`;
   let pluginState = 'none'; // none | active | inactive | broken | unknown
   let pluginHasHook = false;
   let chosen = null;
 
   if (!found.length) {
-    add('plugin-antigravity', inAgy ? 'warn' : 'skip', `the Antigravity plugin is not installed under ${path.join(groot, 'plugins')}`,
+    add(plugId, inAgy ? 'warn' : 'skip', `the Antigravity plugin is not installed under ${safePath(path.join(groot, 'plugins'))}${where}`,
       inAgy ? 'install the Antigravity plugin under ~/.gemini/config/plugins/inter-agent-comms (see iac paths)' : undefined);
   } else {
     chosen = found[0];
+    const extras = found.slice(1);
+    const shadowed = extras.filter((p) => p.scope !== chosen.scope);
+    const duplicates = extras.filter((p) => p.scope === chosen.scope);
+    const label = shadowed.length && duplicates.length
+      ? `${extras.length} extra copies (${shadowed.length} shadowed, ${duplicates.length} duplicate)`
+      : shadowed.length
+        ? `${shadowed.length} shadowed cop${shadowed.length === 1 ? 'y' : 'ies'}`
+        : `${duplicates.length} duplicate cop${duplicates.length === 1 ? 'y' : 'ies'}`;
+    const shadowNote = extras.length
+      ? `; ${label} (${extras.slice(0, 3).map((p) => `${p.scope} at ${showPluginPath(p.dir, p.dirName)}`).join(', ')}${extras.length > 3 ? `, +${extras.length - 3} more` : ''})`
+      : '';
+    const shadowFix = 'multiple inter-agent-comms plugin copies exist; check Antigravity Customizations to avoid shadowed or duplicate installs';
     const shownDir = showPluginPath(chosen.dir, chosen.dirName);
     const rawVer = chosen.manifest?.version;
     const validVer = typeof rawVer === 'string' && SEMVER.test(rawVer);
@@ -716,68 +791,160 @@ function antigravityInstallChecks(add, { groot, projRoot, version, cliRoot, inAg
 
     if (!isFile(path.join(chosen.dir, 'bin', 'iac.js'))) {
       pluginState = 'broken';
-      add('plugin-antigravity', 'fail', `plugin ${pv} at ${shownDir} (${chosen.scope} scope) has no bin/iac.js: its hook and MCP server cannot start`,
+      add(plugId, 'fail', `plugin ${pv} at ${shownDir} (${chosen.scope} scope)${where} has no bin/iac.js: its hook and MCP server cannot start${shadowNote}`,
         'reinstall the Antigravity plugin from a clean checkout (see iac paths)');
     } else if (chosen.manifestBad || !validVer) {
       pluginState = 'unknown';
-      add('plugin-antigravity', 'warn', `plugin at ${shownDir} (${chosen.scope} scope): manifest unreadable or version missing`,
+      add(plugId, 'warn', `plugin at ${shownDir} (${chosen.scope} scope)${where}: manifest unreadable or version missing${shadowNote}`,
         'reinstall or update the Antigravity plugin from a clean checkout (see iac paths)');
     } else if (!enabledKnown && chosen.scope === 'global') {
       pluginState = 'unknown';
-      add('plugin-antigravity', 'warn', `plugin ${pv} is installed at ${shownDir}, but ${cfgFile} is ${cfgRead.unreadable ? `unreadable (${cfgRead.unreadable})` : 'invalid JSON'}: enabled state unknown`,
+      add(plugId, 'warn', `plugin ${pv} is installed at ${shownDir}${where}, but ${shownCfgFile} is ${cfgRead.unreadable ? `unreadable (${cfgRead.unreadable})` : 'invalid JSON'}: enabled state unknown${shadowNote}`,
         'check ~/.gemini/config/config.json permissions or Customizations in the Antigravity UI');
     } else if (!isEnabled) {
       pluginState = 'inactive';
-      add('plugin-antigravity', 'warn', `plugin ${pv} at ${shownDir} is disabled`,
+      add(plugId, 'warn', `plugin ${pv} at ${shownDir}${where} is disabled${shadowNote}`,
         'enable inter-agent-comms in Antigravity Customizations if you want it');
     } else if (pv === version || samePath(chosen.dir, cliRoot)) {
       pluginState = 'active';
-      add('plugin-antigravity', 'ok', `plugin ${pv} (${chosen.scope} scope)${samePath(chosen.dir, cliRoot) ? ', this CLI is that copy' : ', same as the CLI'}`);
+      add(plugId, extras.length ? 'warn' : 'ok',
+        `plugin ${pv} (${chosen.scope} scope)${samePath(chosen.dir, cliRoot) ? ', this CLI is that copy' : ', same as the CLI'}${where}${shadowNote}`,
+        extras.length ? shadowFix : undefined);
     } else {
       pluginState = 'active';
-      const fix = cmpVer(pv, version) < 0
+      const upgradeCmd = process.platform === 'win32'
+        ? (!/["%$`^&|<>!]/.test(chosen.dir)
+          ? `upgrade this CLI from PowerShell/cmd: npm install -g "${chosen.dir}"`
+          : `update your global CLI from a trusted iac checkout to match the ${chosen.scope} plugin`)
+        : `upgrade this ${windows ? 'WSL ' : ''}CLI from ${windows ? 'the Windows plugin copy' : 'the global plugin copy'}: npm install -g ${shQuote(chosen.dir)}`;
+      const baseFix = cmpVer(pv, version) < 0
         ? 'update your Antigravity plugin copy to match the CLI (see iac paths)'
         : chosen.scope === 'global' && plainPath(chosen.dir) && shownDir === chosen.dir
-          ? `upgrade the CLI from the global plugin copy: npm install -g ${shQuote(chosen.dir)}`
+          ? upgradeCmd
           : `update your global CLI from a trusted iac checkout to match the ${chosen.scope} plugin`;
-      add('plugin-antigravity', 'warn', `plugin ${pv} (${chosen.scope} scope) at ${shownDir} but CLI ${version}`, fix);
+      add(plugId, 'warn', `plugin ${pv} (${chosen.scope} scope) at ${shownDir} but CLI ${version}${where}${shadowNote}`,
+        extras.length ? `${baseFix}; ${shadowFix}` : baseFix);
     }
   }
 
-  // Check global ~/.gemini/config/mcp_config.json for a baked IAC_HOME mismatch
+  // Check global ~/.gemini/config/mcp_config.json for missing/ineffective --antigravity flags or a baked IAC_HOME mismatch
+  const shown = windows ? winStore : store;
+  const same = (v) => {
+    const n = normStore(v);
+    if (n === normStore(store) || (windows && n === normStore(winStore))) return true;
+    const share = /^\/\/wsl\.localhost\/([^/]+)(\/.*)$/.exec(n);
+    return !!(windows && share && (!env.WSL_DISTRO_NAME || share[1] === env.WSL_DISTRO_NAME.toLowerCase()) && share[2] === normStore(store));
+  };
   const mcpFile = path.join(groot, 'mcp_config.json');
+  const shownMcpFile = safePath(mcpFile);
   const mcpRead = readJson(mcpFile);
   if (isObj(mcpRead.value?.mcpServers)) {
-    for (const name of ['iac', 'agora']) {
-      const srv = mcpRead.value.mcpServers[name];
-      const envObj = isObj(srv?.env) ? srv.env : null;
+    const mcpEntry = windows ? toWinDir(path.join(cliRoot, 'bin', 'iac-mcp.js'), env) : path.join(cliRoot, 'bin', 'iac-mcp.js');
+    const iacMcpRe = /(?:^|[\\/])iac-mcp(?:\.(?:[cm]?js|cmd|exe|ps1))?$/i;
+    const agoraMcpRe = /(?:^|[\\/])agora-mcp(?:\.(?:[cm]?js|cmd|exe|ps1))?$/i;
+    const cliRe = /(?:^|[\\/])(?:iac|agora)(?:\.(?:[cm]?js|cmd|exe|ps1))?$/i;
+    const cliScriptRe = /(?:^|[\\/])(?:iac|agora)\.(?:[cm]?js|cmd|exe|ps1)$|[\\/](?:iac|agora)$/i;
+    const runnerRe = /(?:^|[\\/])(?:node(?:js|\d+)?|bun|deno|npx|tsx|env|wsl|nice)(?:\.(?:exe|cmd|ps1))?$/i;
+    const shellRe = /(?:^|[\\/])(?:sh|bash|zsh|dash|pwsh|powershell|cmd)(?:\.exe)?$/i;
+    const shellCmdRe = /(?:^|[\s"'\\/])(?:iac|agora)-mcp(?:\.(?:[cm]?js|cmd|exe|ps1))?(?=[\s"']|$)|\b(?:iac|agora)\s+mcp\b/i;
+    const shellSafeRe = /(?:^|[\s"'\\/])iac-mcp(?:\.(?:[cm]?js|cmd|exe|ps1))?["']?(?=\s)[^\r\n;|&`#$()]*\s--antigravity(?=\s|$)/i;
+    const beforeDashDash = (arr) => { const d = arr.indexOf('--'); return d >= 0 ? arr.slice(0, d) : arr; };
+    const switchFix = (safeName) => `switch mcpServers.${safeName} to command "node" with args [${JSON.stringify(mcpEntry)}, "--antigravity"] in ${shownMcpFile}`;
+    const flagWarns = []; const storeWarns = [];
+
+    for (const [name, srv] of Object.entries(mcpRead.value.mcpServers)) {
+      if (!isObj(srv) || srv.disabled === true) continue;
+      const safeName = showServerName(name);
+      const args = Array.isArray(srv.args) ? srv.args.map(String) : [];
+      const cmd = typeof srv.command === 'string' ? srv.command.trim() : '';
+      const isShell = shellRe.test(cmd);
+      const isRunner = runnerRe.test(cmd);
+
+      const directCmd = !isShell && iacMcpRe.test(cmd);
+      const directIdx = !isShell && !directCmd ? args.findIndex((a) => iacMcpRe.test(a)) : -1;
+      const isDirectIacMcp = directCmd || directIdx >= 0;
+
+      const isAgoraMcp = !isShell && (agoraMcpRe.test(cmd) || args.some((a) => agoraMcpRe.test(a)));
+
+      const cliCmd = !isShell && cliRe.test(cmd);
+      const cliIdx = !isShell && !cliCmd ? args.findIndex((a) => cliScriptRe.test(a) || (isRunner && cliRe.test(a))) : -1;
+      const cliTarget = cliCmd ? cmd : cliIdx >= 0 ? args[cliIdx] : '';
+      const cliSubArgs = cliCmd ? args : cliIdx >= 0 ? args.slice(cliIdx + 1) : [];
+      const preDashCli = beforeDashDash(cliSubArgs);
+      const mcpIdx = cliTarget ? preDashCli.indexOf('mcp') : -1;
+      const isCliMcp = mcpIdx >= 0;
+      const isAgoraCli = isCliMcp && /(?:^|[\\/])agora(?:\.|$)/i.test(cliTarget);
+
+      const shellCmdArgs = isShell ? args.filter((a) => shellCmdRe.test(a)) : [];
+      const isShellIacMcp = shellCmdArgs.length > 0;
+
+      if (isDirectIacMcp) {
+        const afterScript = directCmd ? args : args.slice(directIdx + 1);
+        const hasFlagAfter = afterScript.includes('--antigravity');
+        if (!hasFlagAfter) {
+          if (!directCmd && args.slice(0, directIdx).includes('--antigravity')) {
+            flagWarns.push([`${shownMcpFile} mcpServers.${safeName} places --antigravity before the iac-mcp script (consumed by the runtime instead of iac-mcp)`, switchFix(safeName)]);
+          } else {
+            flagWarns.push([`${shownMcpFile} mcpServers.${safeName} omits --antigravity: read-only mode relies on client name or runtime env markers`, `add "--antigravity" to mcpServers.${safeName}.args in ${shownMcpFile}`]);
+          }
+        }
+      } else if (isAgoraMcp) {
+        flagWarns.push([`${shownMcpFile} mcpServers.${safeName} runs deprecated agora-mcp: switch to iac-mcp with --antigravity`, switchFix(safeName)]);
+      } else if (isCliMcp) {
+        if (isAgoraCli) {
+          flagWarns.push([`${shownMcpFile} mcpServers.${safeName} runs deprecated 'agora mcp': switch to iac-mcp with --antigravity`, switchFix(safeName)]);
+        } else if (!preDashCli.includes('--antigravity')) {
+          flagWarns.push([`${shownMcpFile} mcpServers.${safeName} runs 'iac mcp' without --antigravity`, switchFix(safeName)]);
+        }
+      } else if (isShellIacMcp && !shellCmdArgs.every((a) => shellSafeRe.test(a))) {
+        flagWarns.push([`${shownMcpFile} mcpServers.${safeName} wraps the MCP server in a shell command without effective --antigravity wiring`, switchFix(safeName)]);
+      }
+
+      if (!(name === 'iac' || name === 'agora' || isDirectIacMcp || isAgoraMcp || isCliMcp || isShellIacMcp)) continue;
+      const envObj = isObj(srv.env) ? srv.env : null;
       if (!envObj) continue;
       for (const k of ['IAC_HOME', 'AGORA_HOME']) {
         if (envObj[k] === undefined) continue;
         const v = String(envObj[k]);
-        if (!looksLikePath(v) || normStore(v) !== normStore(store)) {
-          add('mcp-antigravity', 'warn', `${mcpFile} mcpServers.${name}.env sets ${k}${looksLikePath(v) ? `=${v}` : ' to a non-path value'}, but this store is ${store}: Antigravity MCP reads a different board`,
-            `point ${k} at ${store} in ${mcpFile}`);
+        if (!looksLikePath(v) || !same(v)) {
+          storeWarns.push([`${shownMcpFile} mcpServers.${safeName}.env sets ${k}${looksLikePath(v) ? `=${safePath(v)}` : ' to a non-path value'}, but this store is ${safePath(shown)}: Antigravity MCP reads a different board`,
+            `point ${k} at ${safePath(shown)} in ${shownMcpFile}`]);
         }
       }
+    }
+
+    for (const [msg, fix] of flagWarns.slice(0, MAX_MCP_WARNS)) add(`mcp-antigravity-flag${suffix}`, 'warn', msg, fix);
+    if (flagWarns.length > MAX_MCP_WARNS) {
+      const extra = flagWarns.length - MAX_MCP_WARNS;
+      add(`mcp-antigravity-flag${suffix}`, 'warn',
+        `${shownMcpFile} has +${extra} more mcpServers entr${extra === 1 ? 'y' : 'ies'} with missing or ineffective --antigravity wiring`,
+        `update all iac MCP entries in ${shownMcpFile} to command "node" with args [${JSON.stringify(mcpEntry)}, "--antigravity"]`);
+    }
+    for (const [msg, fix] of storeWarns.slice(0, MAX_MCP_WARNS)) add(`mcp-antigravity${suffix}`, 'warn', msg, fix);
+    if (storeWarns.length > MAX_MCP_WARNS) {
+      const extra = storeWarns.length - MAX_MCP_WARNS;
+      add(`mcp-antigravity${suffix}`, 'warn',
+        `${shownMcpFile} has +${extra} more mcpServers entr${extra === 1 ? 'y' : 'ies'} pointing IAC_HOME/AGORA_HOME at a different store`,
+        `point all iac MCP entries at ${safePath(shown)} in ${shownMcpFile}`);
     }
   }
 
   // Hook check (obeys assertNoHookDeletion: never suggest deleting hooks unconditionally)
-  const hookFiles = [path.join(groot, 'hooks.json'), path.join(projRoot, '.agents', 'hooks.json')];
+  const hookFiles = [path.join(groot, 'hooks.json'), ...(!windows && projRoot ? [path.join(projRoot, '.agents', 'hooks.json')] : [])];
   const manual = []; const blind = [];
   for (const hf of hookFiles) {
+    const shownHf = safePath(hf);
     const hr = readJson(hf);
-    if (hr.unreadable) blind.push(`${hf} is unreadable (${hr.unreadable})`);
-    else if (hr.invalid) blind.push(`${hf} is not valid JSON`);
+    if (hr.unreadable) blind.push(`${shownHf} is unreadable (${hr.unreadable})`);
+    else if (hr.invalid) blind.push(`${shownHf} is not valid JSON`);
     else if (isObj(hr.value)) {
       for (const c of agyHookCommands(hr.value)) {
-        if (/\bagy-hook\b/.test(c.command) || OURS.test(c.command)) manual.push({ ...c, file: hf });
+        if (/\bagy-hook\b/.test(c.command) || OURS.test(c.command)) manual.push({ ...c, file: shownHf });
       }
     }
   }
   if (!found.length && !manual.length && !blind.length && !inAgy) return;
-  const manualFile = manual[0]?.file || path.join(groot, 'hooks.json');
+  const manualFile = manual[0]?.file || safePath(path.join(groot, 'hooks.json'));
   const twoOrNone = `if you see two iac briefs per prompt, remove the hand-written hook in ${manualFile}; if you see none, check Customizations in Antigravity (see iac paths)`;
   const notes = [
     `plugin hook: ${!chosen ? 'not installed' : pluginState === 'inactive' ? 'plugin disabled' : pluginHasHook ? 'SessionStart/PreInvocation agy-hook declared' : 'no agy-hook in plugin hooks.json'}`,
@@ -798,7 +965,7 @@ function antigravityInstallChecks(add, { groot, projRoot, version, cliRoot, inAg
     status = 'warn'; conclusion = 'likely active: none';
     fix = 'if you see no iac brief, install or enable the Antigravity plugin (see iac paths)';
   }
-  add('hooks-antigravity', status, `${conclusion} — ${notes.join('; ')}`, fix);
+  add(`hooks-antigravity${suffix}`, status, `${conclusion}${where} — ${notes.join('; ')}`, fix);
 }
 
 /** Assistant entries (not sub-agent) in the transcript tail that carry no message.model. */
