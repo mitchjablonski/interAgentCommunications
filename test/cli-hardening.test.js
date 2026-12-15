@@ -444,6 +444,16 @@ test('cli.js: readBody clamps large IAC_STDIN_* and direct timer options to MAX_
       opts: { firstByteMs: 3_000_000_000, idleMs: 3_000_000_000, totalMs: 3_000_000_000 },
       expectDelays: [MAX_TIMER_MS, MAX_TIMER_MS, MAX_TIMER_MS],
     },
+    {
+      vars: { IAC_STDIN_TIMEOUT_MS: undefined, IAC_STDIN_IDLE_MS: undefined },
+      opts: { firstByteMs: Number.NaN, idleMs: -5, totalMs: -Infinity },
+      expectDelays: [0, 0, 0],
+    },
+    {
+      vars: { IAC_STDIN_TIMEOUT_MS: undefined, IAC_STDIN_IDLE_MS: undefined },
+      opts: { firstByteMs: Number.POSITIVE_INFINITY, idleMs: 500, totalMs: Number.POSITIVE_INFINITY },
+      expectDelays: [MAX_TIMER_MS, MAX_TIMER_MS, 500],
+    },
   ]) {
     await withEnv(vars, async () => {
       const delays = [];

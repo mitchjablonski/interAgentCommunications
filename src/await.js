@@ -135,7 +135,10 @@ export async function awaitWait(agora, opts, { clock = () => performance.now(), 
         if (!view) return gone();
       }
     } catch (e) {
-      r = trouble('error', `${thread}: cannot read the thread file (${e.code || 'error'}: ${String(e.message || e).split('\n')[0]})`);
+      const first = String(e.message || e).split('\n')[0];
+      r = trouble('error', e?.iacUnreadable && e.thread === thread
+        ? first
+        : `${thread}: cannot read the thread file (${e.code || 'error'}: ${first})`);
       if (r) return r;
     }
     if (fresh) {

@@ -43,6 +43,44 @@ function request(port, { method = 'POST', path: p = '/api/post', headers = {}, b
 }
 const nonceOf = (html) => /const NONCE = '([0-9a-f]{32})'/.exec(html)[1];
 
+test('viewer: failed directory reads cannot establish an empty notification baseline', async (t) => {
+  const { a } = fresh(t);
+  const { base } = await started(t, a);
+  const read = () => fetch(base + '/api/state');
+  const empty = await read();
+  assert.equal(empty.status, 200);
+  assert.deepEqual((await empty.json()).threads, []);
+  const wait = await a.open({ as: 'sol', title: 'Review', body: 'Please review.', kind: 'question', waitingOn: ['fable'] });
+  const original = fs.readdirSync;
+  let failure, reads = 0;
+  try {
+    fs.readdirSync = function (dir, ...args) {
+      if (dir === a.store.threadsDir) {
+        reads++;
+        if (failure) throw Object.assign(new Error('synthetic path detail'), { code: failure });
+      }
+      return original.call(this, dir, ...args);
+    };
+    for (failure of ['EACCES', 'EPERM', 'EBUSY', 'ENOENT']) {
+      const unavailable = await read();
+      assert.equal(unavailable.status, 503, failure);
+      assert.deepEqual(await unavailable.json(), { error: 'Thread list unavailable. Retry refresh.' });
+      assert.deepEqual(a.store.threadIds(), []);
+      assert.deepEqual(a.store.threadNames(), []);
+    }
+    failure = null;
+    reads = 0;
+    const recovered = await read();
+    assert.equal(recovered.status, 200);
+    const state = await recovered.json();
+    assert.equal(reads, 1, 'threads and waits share one listing');
+    assert.deepEqual(state.threads.map(t => t.id), [wait.thread]);
+    assert.deepEqual(state.waiting.map(w => w.post), [wait.post]);
+  } finally {
+    fs.readdirSync = original;
+  }
+});
+
 test('viewer: an unparseable request target is a 4xx and the server keeps serving', async (t) => {
   const { a } = fresh(t);
   const { port, base } = await started(t, a);

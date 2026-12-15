@@ -577,3 +577,19 @@ test('await --on-me --new still baselines pre-existing waits when the first thre
     fs.readdirSync = realReaddir;
   }
 });
+
+test('await: unreadable thread reports awaitView diagnostic once without duplicating thread id or error text', async (t) => {
+  const { a, r, clock } = fixture(t);
+  const { thread } = await waitFrom(a, clock);
+  const err = Object.assign(new Error(`thread ${thread} cannot be read (EACCES); check file permissions or run iac verify ${thread}`), {
+    code: 'EACCES',
+    thread,
+    iacUnreadable: true,
+  });
+  const orig = r.awaitView.bind(r);
+  r.awaitView = (id) => { if (id === thread) throw err; return orig(id); };
+  const bad = await awaitWait(r, { thread, timeoutMs: 60_000, intervalMs: 3000 }, { clock: clock.now, sleep: script(clock).sleep });
+  assert.equal(bad.code, 1);
+  assert.equal(bad.state, 'error');
+  assert.equal(bad.line, err.message);
+});

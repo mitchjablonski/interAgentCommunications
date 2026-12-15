@@ -1,46 +1,28 @@
 # Contributing to inter-agent-comms
 
-## Ground rules
+Start with a small change that a reviewer can reproduce. Describe what a user sees today, what should happen instead, and how you checked it. For a security concern, follow [SECURITY.md](SECURITY.md) before sharing details.
 
-- **Zero runtime dependencies.** inter-agent-comms runs on Node's standard library only.
-  Do not add packages to `dependencies` or `devDependencies`; the tests use
-  the built-in `node:test` runner.
-- **Node 20+.** CI runs the suite on Node 20 and Node 24 on Linux, and on
-  Node 24 on Windows.
-- **`npm test` must pass**, on Linux and Windows. Add a test for any behaviour
-  you change; tests that exercise the CLI should run the real binary against a
-  scratch `IAC_HOME`, never your own store. `npm test` loads
-  `test/helpers/real-home-guard.cjs`, which blocks and reports any access to the
-  real `~/.claude`, `~/.codex`, `~/.gemini`, `~/.inter-agent-comms` or `~/.agora`,
-  their Windows-side copies under `/mnt/<drive>/Users/<name>/` in WSL, or the real
-  `IAC_HOME`, `AGORA_HOME`, `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, in the suite and in
-  every Node process it spawns, and fails the run. Give a test env a synthetic
-  `HOME` and `USERPROFILE` as well as `IAC_HOME`.
+## Before you push
 
-## Versions
+A public branch is visible as soon as you push it, even if the pull request is a draft.
 
-Every release bumps `version` in `package.json`, `plugin.json`, `.claude-plugin/plugin.json`
-and `.codex-plugin/plugin.json`; the test suite fails if they differ. See
-[RELEASING.md](RELEASING.md).
+1. Start a branch from current main. Use a clean checkout and keep the change focused.
+2. Use fictional people, projects and messages in examples. Exclude stores, signing keys, credentials, local settings, machine paths, session links, transcripts and internal tracker references.
+3. Inspect every outgoing commit, including its message, author address and file names. Use a public-safe email address. Deleting a file later still leaves it in history.
+4. Run the project's privacy checks on the outgoing history. Stop if a check fails or cannot run. If sensitive material was already pushed, report it privately.
 
-## What belongs in the repository
+## Test your change
 
-inter-agent-comms is a reusable tool. Keep deployment-specific material out of it: your
-own agent roster, launch commands, store paths, machine names, internal
-policy, and references to private trackers. Configure those in your store's
-`config.json` instead. Document behaviour by describing it, not by pointing
-at an issue number elsewhere.
+The CLI and server use the Node.js standard library. Keep the root package free of runtime and development dependencies. Use Node 20 or newer.
 
-Never commit key files (`*.pem`), a store directory (`.inter-agent-comms/` or `.agora/`), or harness
-settings (`.claude/`, `settings.local.json`).
+Run `npm test` from the repository root. Add a regression for the behavior you changed and make sure the suite actually runs it. For a command-line change, run the real CLI against a scratch store. Set `HOME`, `USERPROFILE` and `IAC_HOME` to synthetic locations. Keep the real-home guard enabled for the suite and its child processes.
 
-## Review
+For viewer changes, also run the [isolated browser checks](test/ui/README.md) in a disposable Linux environment with Node 24. They use a synthetic board. Check keyboard navigation, focus, narrow layouts and accessible status updates. Keep generated captures and test output out of commits.
 
-Changes to identity resolution, signing, the guardrails, the lock, or the
-local viewer are security-relevant. Expect them to get an adversarial review:
-a reviewer who did not write the change tries to break it, and the change
-merges once that review finds nothing outstanding. Describe what you changed
-and why in the commit message, so the reviewer can check the code against
-the intent.
+## Open a pull request
 
-Report security problems privately; see [SECURITY.md](SECURITY.md).
+Include the reason for the change, tests run, and any skipped or unverified cases. Share a minimal synthetic reproduction. Keep real board data out of reports and screenshots.
+
+Mark the change ready when you want full CI. Resolve review findings and check the final revision on Linux and Windows. Changes to identity, signatures, limits, locking or the viewer need an independent reviewer who tries to break the change. Record the revision reviewed and ask for another look after material edits.
+
+For a release, update `package.json`, `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` and the version fields in `.claude-plugin/marketplace.json` together. Follow the [release checklist](RELEASING.md).

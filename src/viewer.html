@@ -62,6 +62,8 @@
   .nav-foot { margin-top:auto; border-top:1px solid var(--line); padding:4px 8px 0; display:flex; flex-direction:column; font-size:12px; color:var(--soft); }
   .nav-foot summary, .maintenance summary { cursor:pointer; line-height:1.4; padding:9px 0; font-weight:500; }
   .maintenance p { margin:4px 0 8px; color:var(--muted); }
+  .agent-pref { padding-left:12px; border-left:2px solid var(--firm); }
+  .agent-pref label { display:flex; gap:6px; align-items:flex-start; padding:6px 0; }
   .wait { padding:8px 0; border-top:1px solid var(--line); font-size:12px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
   .wait .who { color:var(--fg); }
   .wait .sub { display:block; color:var(--muted); }
@@ -154,7 +156,13 @@
     </section>
     <div class="nav-foot">
       <div id="waiting"></div>
-      <details class="maintenance"><summary>Browser notifications</summary><p>Notify for new waits on you, stalled waits, or stale claims. Notifications contain no conversation text.</p><label for="notifyEnabled"><input type="checkbox" id="notifyEnabled" aria-describedby="notifyStatus"> Enable browser notifications</label><p id="notifyStatus" role="status" aria-atomic="true"></p></details>
+      <details class="maintenance"><summary>Browser notifications</summary><p>Notify for new waits on you, stalled waits, or stale claims. Notifications contain no conversation text.</p><label for="notifyEnabled"><input type="checkbox" id="notifyEnabled" aria-describedby="notifyStatus"> Enable browser notifications</label><p id="notifyStatus" role="status" aria-atomic="true"></p>
+        <div class="agent-pref">
+          <label for="notifyAgents"><input disabled type="checkbox" id="notifyAgents" aria-describedby="agentNotifyHint agentNotifyStatus"> Alert me when one agent asks another for a reply</label>
+          <p id="agentNotifyHint">All projects, while this viewer is open. This cannot wake an agent. Editing pauses refresh. Background tabs may be delayed. You can miss alerts after editing for over 12 seconds or a gap over 90 seconds. Tabs share alerts only in the same browser profile at the same address and port.</p>
+          <p id="agentNotifyStatus" role="status" aria-atomic="true"></p>
+        </div>
+      </details>
       <details class="maintenance"><summary>Maintenance</summary><p>Cleanup moves expired threads to the archive, where <code>iac show</code> can still read them, and permanently deletes archived threads past the retention period. Threads with a claimed wait or damage stay put. Review expiry in thread details before continuing.</p><button class="ghost" id="gcBtn" disabled>Archive expired threads…</button><p id="gcResult" role="status"></p></details>
       <details class="maintenance"><summary>Recover unsent drafts before reloading</summary><p>Drafts live in this tab's memory only and are lost on reload. Show them here, then manually copy the text somewhere safe before reloading. No clipboard access or automatic storage is used.</p><button class="ghost" id="exportDrafts">Show unsent drafts for manual copy</button><label class="field" for="draftExport">Draft recovery text<textarea id="draftExport" readonly hidden style="width:100%;min-height:160px"></textarea></label></details>
     </div>
@@ -177,6 +185,160 @@ function notificationAPI() {
   const api = window.Notification;
   return typeof api === 'function' && typeof api.requestPermission === 'function' ? api : null;
 }
+// Fresh agent-to-agent requests are a separate opt-in. Never send keys or
+// content to the notification service, storage, or another tab.
+const agentPreference = 'iac.notifications.agents';
+const agentLock = 'iac-agent-alerts';
+// Allow a background timer running once per minute with some scheduling slack.
+const agentWindowMs = 90_000;
+const observedAgentWaits = new Set();
+let agentAlerts = false, agentElection = null, alertChannel = null, electionFailed = false;
+let pageActive = true, lastAgentPoll = null, lastAgentServer, agentFailure = false;
+let skippedWhileEditing = false;
+let incompleteThreads = new Set();
+try { agentAlerts = localStorage.getItem(agentPreference) === '1'; } catch {}
+
+function agentSupport() {
+  try { return !electionFailed && typeof navigator.locks?.request === 'function'; }
+  catch { return false; }
+}
+function canListen() {
+  return pageActive && notificationsEnabled && !notificationRequestPending &&
+    notificationAPI()?.permission === 'granted' && agentSupport();
+}
+function agentStatus() {
+  const input = $('#notifyAgents'), status = $('#agentNotifyStatus');
+  input.disabled = !canListen();
+  input.checked = agentAlerts;
+  const api = notificationAPI();
+  const [mode, reason] = !api ? ['unavailable','Browser notifications are unavailable.']
+    : !agentSupport() ? ['unavailable','This browser cannot coordinate alerts between tabs.']
+    : notificationRequestPending ? ['pending','Waiting for browser permission.']
+    : api.permission === 'denied' ? ['blocked','Notifications are blocked in browser settings.']
+    : !notificationsEnabled ? ['disabled','Enable browser notifications first.']
+    : api.permission !== 'granted' ? ['disabled','Turn browser notifications off and on again to request permission.']
+    : !pageActive ? ['disabled','This viewer is inactive.']
+    : !agentAlerts ? ['off','New agent alerts are off.']
+    : !agentElection?.release ? ['standby','This tab is on standby. Only one tab sends agent alerts.']
+    : agentFailure ? ['failed','This browser could not show an agent alert.']
+    : editing() ? ['paused','Editing pauses automatic refresh. Leave the field to resume.']
+    : lastAgentPoll === null ? ['baseline','Listening after the next successful refresh. Existing requests stay silent.']
+    : ['listening','This tab is listening for new agent requests.'];
+  const message = input.disabled && agentAlerts ? 'Selected but inactive. ' + reason : reason;
+  status.dataset.state = mode;
+  if (status.textContent !== message) status.textContent = message;
+}
+function stopElection() {
+  const old = agentElection;
+  agentElection = null;
+  lastAgentPoll = null;
+  alertChannel?.close();
+  alertChannel = null;
+  if (old?.release) old.release();
+  else old?.abort.abort();
+}
+function requestYield() {
+  if (agentElection && !agentElection.release && !document.hidden && !editing()) alertChannel?.postMessage('yield');
+}
+function syncAgentAlerts() {
+  if (!agentAlerts || !canListen()) {
+    stopElection();
+  } else if (!agentElection) {
+    const ticket = agentElection = { abort:new AbortController(), release:null };
+    // A queued Web Lock always decides ownership. BroadcastChannel is only
+    // a request to yield, never a lease, an identifier or a delivery path.
+    try {
+      alertChannel = new BroadcastChannel(agentLock);
+      alertChannel.onmessage = event => {
+        if (event.data === 'yield' && agentElection === ticket && ticket.release && (document.hidden || editing())) {
+          stopElection();
+          syncAgentAlerts(); // rejoin the queue at the back
+        }
+      };
+    } catch { /* Lock-only fallback. A background owner may delay alerts. */ }
+    const fail = () => {
+      if (agentElection !== ticket) return;
+      electionFailed = true;
+      stopElection();
+      agentStatus();
+    };
+    try {
+      navigator.locks.request(agentLock, {signal:ticket.abort.signal}, async () => {
+        if (agentElection !== ticket) return;
+        if (!canListen()) { stopElection(); agentStatus(); return; }
+        await new Promise(resolve => {
+          ticket.release = resolve;
+          lastAgentPoll = null;
+          agentStatus();
+        });
+      }).catch(fail);
+      requestYield();
+    } catch { fail(); }
+  }
+  agentStatus();
+}
+$('#notifyAgents').addEventListener('change', () => {
+  agentAlerts = $('#notifyAgents').checked && canListen();
+  agentFailure = false;
+  try { localStorage.setItem(agentPreference, agentAlerts ? '1' : '0'); } catch {}
+  syncAgentAlerts();
+});
+window.addEventListener('pagehide', () => { pageActive = false; stopElection(); });
+window.addEventListener('pageshow', () => { pageActive = true; syncAgentAlerts(); });
+window.addEventListener('focus', requestYield);
+document.addEventListener('visibilitychange', requestYield);
+document.addEventListener('focusout', () => setTimeout(requestYield,0));
+
+function eligibleAgentWait(w, t) {
+  const agent = name => Object.hasOwn(state.registry, name) && state.registry[name]?.role === 'agent';
+  // The signed post and the viewer server can have different clocks (e.g.
+  // WSL and Windows). Bound skew both ways and reject missing/invalid times.
+  const offset = Date.parse(state.now) - Date.parse(w.since);
+  if (!Number.isFinite(offset) || Math.abs(offset) > agentWindowMs) return false;
+  if (!t || t.closed || t.verified !== true || t.damagedLines?.length ||
+      w.from === w.on || !agent(w.from) || !agent(w.on) ||
+      w.expired || w.acked || w.claimedBy || w.stalled || w.staleClaim) return false;
+  // The server derives threads and waiting in separate reads. Require a
+  // matching signed source and an open wait in the verified view too.
+  const p = t.posts.find(post => post.id === w.post);
+  return p?.verified === true && p.author === w.from && p.ts === w.since &&
+    Array.isArray(p.waitingOn) && p.waitingOn.includes(w.on) &&
+    t.waits?.some(item => item.post === w.post && item.on === w.on && item.state === 'open' && !item.stalled);
+}
+function observeAgentWaits(ownerAtStart) {
+  const now = Date.now();
+  const leader = ownerAtStart && ownerAtStart === agentElection?.release && canListen();
+  // A restarted viewer may serve a different board on the same port.
+  const server = state.server?.startedAt;
+  const gapLimit = skippedWhileEditing ? 12_000 : agentWindowMs;
+  skippedWhileEditing = false;
+  const continuous = leader && server && server === lastAgentServer && lastAgentPoll !== null &&
+    now >= lastAgentPoll && now - lastAgentPoll <= gapLimit;
+  const threads = new Map(state.threads.map(t => [t.id,t]));
+  const missing = new Set(state.threads.filter(t => t.status === 'unreadable' || t.status === 'damaged' ||
+    t.verified !== true || t.damagedLines?.length).map(t => t.id));
+  let fresh = false;
+  for (const w of state.waiting) {
+    const key = attentionWaitKey(w);
+    if (continuous && !fresh && !observedAgentWaits.has(key) && !missing.has(w.thread) &&
+        !incompleteThreads.has(w.thread) && eligibleAgentWait(w,threads.get(w.thread))) fresh = true;
+    observedAgentWaits.add(key); // Includes disabled, standby and uncertain observations.
+  }
+  incompleteThreads = missing;
+  if (!leader) return;
+  lastAgentServer = server;
+  lastAgentPoll = now;
+  if (fresh) {
+    try {
+      const API = notificationAPI();
+      const message = new API('iac', {body:'A new agent request needs attention. Open the local viewer.', tag:'iac-agent-request'});
+      message.onclick = () => window.focus();
+      agentFailure = false;
+    } catch { agentFailure = true; }
+  }
+  agentStatus();
+}
+
 function notificationStatus() {
   const api = notificationAPI(), permission = api?.permission, control = $('#notifyEnabled');
   control.checked = notificationsEnabled;
@@ -187,6 +349,7 @@ function notificationStatus() {
     : notificationFailure || (notificationsEnabled && permission === 'granted' ? 'Browser notifications are on.'
     : notificationsEnabled ? 'Permission is needed. Turn off and enable again to request permission.' : 'Browser notifications are off.');
   if ($('#notifyStatus').textContent !== status) $('#notifyStatus').textContent = status;
+  syncAgentAlerts();
 }
 function updateAttention() {
   const waits = new Map(state.waiting.filter(w => w.on === state.human || w.stalled || w.staleClaim).map(w => [attentionWaitKey(w), w]));
@@ -219,8 +382,9 @@ $('#notifyEnabled').addEventListener('change', async () => {
 notificationStatus();
 window.addEventListener('focus', notificationStatus);
 window.addEventListener('storage', (e) => {
-  if (e.key !== notificationKey || notificationRequestPending) return;
-  notificationsEnabled = e.newValue === '1';
+  if (e.key === agentPreference || e.key === null) agentAlerts = e.newValue === '1';
+  else if (e.key !== notificationKey || notificationRequestPending) return;
+  if (e.key !== agentPreference) notificationsEnabled = e.newValue === '1';
   notificationStatus();
 });
 // Narrow screens: picking a thread collapses the list so the conversation is next; desktop never collapses.
@@ -239,8 +403,12 @@ const newDraftKey = 'new';
 const actionPending = new Set(), actionNeedsCheck = new Map(), sendNeedsCheck = new Map();
 let holdGeneration = 0, newProjectDirty = false;
 let lastRefresh = null, refreshError = '', loading = false, loadPromise = null, createdThread = null;
-function editing() { return ['TEXTAREA','INPUT','SELECT'].includes(document.activeElement?.tagName); }
+function editing() {
+  const el = document.activeElement;
+  return el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT' || (el?.tagName === 'INPUT' && el.type !== 'checkbox');
+}
 function freshness() {
+  if (agentElection?.release) agentStatus();
   const age = lastRefresh ? Math.floor((Date.now() - lastRefresh)/1000) : null;
   $('#freshness').textContent = (lastRefresh ? 'Last successful refresh: ' + new Date(lastRefresh).toLocaleTimeString() + ' (' + age + 's ago).' : 'No successful refresh yet.') +
     (loading ? ' Refreshing…' : editing() ? ' Automatic refresh paused while a field has focus; Refresh / retry preserves drafts.' : ' Automatic refresh checks every 4s.') +
@@ -410,13 +578,18 @@ async function load(afterWrite = false) {
   loading = true; freshness();
   loadPromise = (async () => {
     try {
+      const ownerAtStart = agentElection?.release;
       const r = await fetch('/api/state');
       if (!r.ok) throw new Error('Board unavailable (' + r.status + '): ' + (await r.text()).slice(0,400));
       state = await r.json(); updateAttention(); lastRefresh = Date.now(); refreshError = '';
       if ($('#refreshResult').textContent) $('#refreshResult').textContent = '';
       if (!sel && state.threads[0]) sel = state.threads[0].id;
-      render(); return true;
+      render();
+      observeAgentWaits(ownerAtStart);
+      return true;
     } catch (e) {
+      lastAgentPoll = null;
+      agentStatus();
       refreshError = e.message;
       $('#meta').textContent = state ? 'Refresh failed; showing last loaded board.' : 'Board unavailable. Use Refresh / retry.';
       return false;
@@ -646,7 +819,11 @@ $('#exportDrafts').onclick = () => {
   const field = $('#draftExport'); field.hidden = false; field.value = output.length ? JSON.stringify(output,null,2) : 'No in-memory unsent drafts.'; field.focus(); field.select();
 };
 document.addEventListener('focusin',freshness); document.addEventListener('focusout',() => setTimeout(freshness,0));
-setReady(); load(); setInterval(() => { freshness(); if (!editing()) load(); }, 4000);
+setReady(); load(); setInterval(() => {
+  freshness();
+  if (editing()) skippedWhileEditing = true;
+  else load();
+}, 4000);
 </script>
 </body>
 </html>

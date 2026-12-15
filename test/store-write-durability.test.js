@@ -33,7 +33,15 @@ test('writeJson S1: fsyncs temp file after fchmod and before rename, syncs paren
   const regPath = path.join(home, 'agents.json');
   const seenPath = path.join(a.store.seenDir, 'opus.json');
 
-  if (process.platform !== 'win32') fs.chmodSync(cfgPath, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600, 'existing-dir init creates config.json as 0600');
+    const freshRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-fresh-init-mode-'));
+    t.after(() => fs.rmSync(freshRoot, { recursive: true, force: true }));
+    const brandNew = path.join(freshRoot, 'store');
+    new Agora(brandNew, { env: { IAC_PROJECT: 'o/r' }, autoSweep: false }).init({ agents: ['opus'], human: 'ada' });
+    assert.equal(fs.statSync(path.join(brandNew, 'config.json')).mode & 0o777, 0o600, 'fresh init creates config.json as 0600');
+    fs.chmodSync(cfgPath, 0o640);
+  }
 
   const ops = [];
   const fds = new Map();
@@ -87,7 +95,7 @@ test('writeJson S1: fsyncs temp file after fchmod and before rename, syncs paren
       },
     },
     () => {
-      // Overwrite existing config.json (mode 0600 on POSIX)
+      // Overwrite existing config.json (custom 0640 mode preserved)
       ops.length = 0;
       const updatedCfg = { ...a.config(), repo: 'o/updated' };
       a.store.saveConfig(updatedCfg);
@@ -99,15 +107,16 @@ test('writeJson S1: fsyncs temp file after fchmod and before rename, syncs paren
       a.store.saveRegistry(updatedReg);
       assertOrdering(ops, regPath, home, { expectModeChange: true });
 
-      // Create new seen/opus.json inside seen/ parent dir
+      // Create new seen/opus.json inside seen/ parent dir (defaults to 0600)
       ops.length = 0;
       a.store.saveSeen('opus', { 't-111111': '2026-01-01T00:00:00.000Z' });
-      assertOrdering(ops, seenPath, a.store.seenDir, { expectModeChange: false });
+      assertOrdering(ops, seenPath, a.store.seenDir, { expectModeChange: true });
     },
   );
 
   if (process.platform !== 'win32') {
-    assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600, '0600 permissions preserved on config.json');
+    assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o640, 'existing 0640 permissions preserved on config.json');
+    assert.equal(fs.statSync(seenPath).mode & 0o777, 0o600, 'new seen/opus.json created as 0600');
   } else {
     assert.equal(dirOpens, 0, 'Windows does not open directories for fsync');
     assert.equal(dirSyncs, 0, 'Windows does not fsync directories');
@@ -175,14 +184,24 @@ function assertOrdering(ops, targetPath, parentDir, { expectModeChange }) {
   }
 }
 
-test('writeJson S1: pre-rename fsyncSync failure leaves target untouched, skips rename, and removes temp file', (t) => {
+test('writeJson S1: pre-rename fsyncSync failure leaves target untouched, closes fd, skips rename, and removes temp file', (t) => {
   const { home, a } = freshBoard(t);
   const regPath = path.join(home, 'agents.json');
   const beforeBytes = fs.readFileSync(regPath);
   let renames = 0;
+  const openTmpFds = new Set();
 
   patchFs(
     {
+      openSync: (orig, p, ...args) => {
+        const fd = orig(p, ...args);
+        if (String(p).includes('.tmp')) openTmpFds.add(fd);
+        return fd;
+      },
+      closeSync: (orig, fd) => {
+        openTmpFds.delete(fd);
+        return orig(fd);
+      },
       fsyncSync: (orig, fd) => {
         if (fs.fstatSync(fd).isFile()) {
           throw Object.assign(new Error('disk flush failed'), { code: 'EIO' });
@@ -199,13 +218,14 @@ test('writeJson S1: pre-rename fsyncSync failure leaves target untouched, skips 
     },
   );
 
+  assert.equal(openTmpFds.size, 0, 'temp file fd is closed on fsyncSync failure');
   assert.equal(renames, 0, 'rename never runs after fsync failure');
   assert.deepEqual(fs.readFileSync(regPath), beforeBytes, 'agents.json stays intact');
   assert.equal(fs.readdirSync(home).some((n) => n.endsWith('.tmp')), false, 'temp file cleaned up on pre-rename failure');
 });
 
-test('writeJson S1: post-rename directory fsync failure warns as landed with uncertain durability without throwing', { skip: process.platform === 'win32' && 'Windows does not fsync directories' }, (t) => {
-  const { a } = freshBoard(t);
+test('writeJson S1: post-rename directory fsync failure warns once per directory per process and keeps landed writes', { skip: process.platform === 'win32' && 'Windows does not fsync directories' }, (t) => {
+  const { home, a } = freshBoard(t);
   const warnings = [];
   a.store._warn = (msg) => warnings.push(msg);
 
@@ -220,14 +240,20 @@ test('writeJson S1: post-rename directory fsync failure warns as landed with unc
     },
     () => {
       a.store.saveConfig({ ...a.config(), repo: 'o/dir-sync-warn' });
+      a.store.saveRegistry({ ...a.registry(), sol: { ...a.registry().sol } });
       a.store.saveSeen('opus', { 't-222222': '2026-01-02T00:00:00.000Z' });
+      a.store.saveSeen('sol', { 't-333333': '2026-01-03T00:00:00.000Z' });
+      const second = new Store(home);
+      second._warn = (msg) => warnings.push(msg);
+      second.saveConfig({ ...a.config(), repo: 'o/dir-sync-warn-2' });
     },
   );
 
   a.store.invalidate();
-  assert.equal(a.config().repo, 'o/dir-sync-warn', 'config write landed despite dir-sync failure');
+  assert.equal(a.config().repo, 'o/dir-sync-warn-2', 'config writes landed despite dir-sync failure');
   assert.deepEqual(a.store.seen('opus'), { 't-222222': '2026-01-02T00:00:00.000Z' }, 'seen write landed despite dir-sync failure');
-  assert.equal(warnings.length, 2);
+  assert.deepEqual(a.store.seen('sol'), { 't-333333': '2026-01-03T00:00:00.000Z' }, 'second seen write landed');
+  assert.equal(warnings.length, 2, 'only one warning per failing directory per process');
   assert.match(warnings[0], /config\.json was written.*uncertain/);
   assert.match(warnings[1], /opus\.json was written.*uncertain/);
 });

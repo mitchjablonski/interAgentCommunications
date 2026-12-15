@@ -1,0 +1,193 @@
+{
+  "_comment": "Generic public privacy-scan policy. Tracked config holds zero owner-specific or personal terms; runtime terms come from IAC_PRIVATE_TERMS, IAC_PRIVATE_TERMS_FILE (~/.config/iac-privacy-terms — owner handles, personal identifiers, and retired private project names only, excluding generic doc words), --private-term, and non-noreply git config user.email.",
+  "denyPaths": [
+    "private/",
+    "DEPLOYMENT-POLICY.md",
+    "PUBLICATION.md",
+    ".github/workflows/viewer-ui.yml"
+  ],
+  "denyGlobs": [
+    "**/*.pem",
+    "**/*.key",
+    "**/.agora/**",
+    "**/.agora-local/**",
+    "**/.inter-agent-comms/**",
+    "**/.inter-agent-comms-local/**",
+    "**/.claude/**",
+    "**/.codex/**",
+    "**/settings.local*.json",
+    "**/.env",
+    "**/.env.*",
+    "**/.npmrc",
+    "**/CLAUDE.md",
+    "**/CLAUDE.local.md",
+    "**/AGENTS.md",
+    "**/MEMORY.md",
+    "**/*.private.*",
+    "**/NOTES*.md",
+    "**/notes/**",
+    "**/private/**"
+  ],
+  "allowedEmails": [
+    "noreply@anthropic.com",
+    "noreply@github.com",
+    "git@github.com",
+    "git@ssh.github.com"
+  ],
+  "allowedEmailDomains": [
+    "users.noreply.github.com",
+    "example",
+    "example.com",
+    "example.org",
+    "example.net",
+    "invalid",
+    "test"
+  ],
+  "placeholderUsers": [
+    "x",
+    "u",
+    "o",
+    "you",
+    "user",
+    "me",
+    "name",
+    "alice",
+    "bob",
+    "runner",
+    "username",
+    "<user>",
+    "<you>",
+    "nobody"
+  ],
+  "privateTerms": [],
+  "publicSlug": "mitchjablonski/interAgentCommunications",
+  "allow": [
+    {
+      "rule": "issue-ref",
+      "file": "README.md",
+      "match": "issue #12",
+      "why": "illustrative board post in the README example"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "test/iac.test.js",
+      "match": "github.com/o/r/issues/7",
+      "count": 2,
+      "why": "synthetic escalation URL for the placeholder repository o/r"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "test/iac.test.js",
+      "match": "github.com/o/r/issues/9",
+      "why": "synthetic escalation URL for the placeholder repository o/r"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "test/iac.test.js",
+      "match": "github.com/o/r/issues/1",
+      "why": "synthetic escalation URL for the placeholder repository o/r"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/fixtures/legacy-0.2.3-store/agents.json",
+      "sha256": "4ba27aec7fa34df862060ede120b7767b9662b7777015d7a3ce3dff5dc57d652",
+      "why": "synthetic store written by 0.2.3: Ed25519 public keys and signatures, no private key material"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/fixtures/legacy-0.2.3-store/threads/t-238f36.ndjson",
+      "sha256": "96c4070f46df49baa04d0bbe4d921eeec784c79fc23e6add42a27579ea44c26b",
+      "why": "synthetic store written by 0.2.3: Ed25519 public keys and signatures, no private key material"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/fixtures/legacy-0.2.3-store/threads/t-d8fc70.ndjson",
+      "sha256": "6987ff06384c9cd6c1d9456f547c98683d4d5d1878eff3c5cb32e19fe4b9d53c",
+      "why": "synthetic store written by 0.2.3: Ed25519 public keys and signatures, no private key material"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "test/iac.test.js",
+      "match": "github.com/o/r/issues/5",
+      "why": "synthetic issue URL printed by the fake gh in the escalate visibility test"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "scripts/privacy-scan.config.json",
+      "match": "issue #12",
+      "count": 2,
+      "why": "synthetic allow-list pattern strings stored inside tracked public config"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "scripts/privacy-scan.config.json",
+      "match": "github.com/o/r/issues/7",
+      "count": 2,
+      "why": "synthetic allow-list pattern strings stored inside tracked public config"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "scripts/privacy-scan.config.json",
+      "match": "github.com/o/r/issues/9",
+      "count": 2,
+      "why": "synthetic allow-list pattern strings stored inside tracked public config"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "scripts/privacy-scan.config.json",
+      "match": "github.com/o/r/issues/1",
+      "count": 2,
+      "why": "synthetic allow-list pattern strings stored inside tracked public config"
+    },
+    {
+      "rule": "issue-ref",
+      "file": "scripts/privacy-scan.config.json",
+      "match": "github.com/o/r/issues/5",
+      "count": 2,
+      "why": "synthetic allow-list pattern strings stored inside tracked public config"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/ui/package-lock.json",
+      "linePrefix": "\"integrity\": \"sha512-",
+      "matchSha256": "788929b338fb5d143963d643e2216d53f00391f59e8e04ae8f98c573491ac0e8",
+      "why": "verified npm registry SHA-512 integrity digest for @axe-core/playwright@4.14.0"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/ui/package-lock.json",
+      "linePrefix": "\"integrity\": \"sha512-",
+      "matchSha256": "b53c51c6d9ccc4b08f0cef284dbcf9b7e797fc1525d1a0b6505b91794f497185",
+      "why": "verified npm registry SHA-512 integrity digest for @playwright/test@1.65.0"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/ui/package-lock.json",
+      "linePrefix": "\"integrity\": \"sha512-",
+      "matchSha256": "02b4fb2c92a570651b7e54aab3a9a181cbf5cea2fb1f04c27a2d456baf56f7b8",
+      "why": "verified npm registry SHA-512 integrity digest for axe-core@4.14.1"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/ui/package-lock.json",
+      "linePrefix": "\"integrity\": \"sha512-",
+      "matchSha256": "447f8c4629c36719d6b4de5e74e229b2e4a5151917dc3403f8eb61048161c8e1",
+      "why": "verified npm registry SHA-512 integrity digest for playwright@1.65.0"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/ui/package-lock.json",
+      "linePrefix": "\"integrity\": \"sha512-",
+      "matchSha256": "9de500254711b39ec3694ff26053a6924c4270bcf80a3545857dae19720a1bcb",
+      "why": "verified npm registry SHA-512 integrity digest for playwright-core@1.66.0"
+    },
+    {
+      "rule": "high-entropy",
+      "file": "test/ui/package-lock.json",
+      "linePrefix": "\"integrity\": \"sha512-",
+      "matchSha256": "de419f2603c1695370c042d03a5e505b81d122c651fb0a6ee7fd2cca138cc172",
+      "why": "verified npm registry SHA-512 integrity digest for playwright/playwright-core@1.65.0"
+    }
+  ],
+  "binaries": []
+}

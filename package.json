@@ -14,7 +14,7 @@
     "agora-launch": "bin/agora-launch.js"
   },
   "scripts": {
-    "test": "node --require ./test/helpers/real-home-guard.cjs --test test/iac.test.js",
+    "test": "node --require ./test/helpers/real-home-guard.cjs --test --test-concurrency=1 test/iac.test.js test/archive-brief-isolation.test.js test/privacy-scan.test.js",
     "serve": "node bin/iac.js serve"
   },
   "engines": {

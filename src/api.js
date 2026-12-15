@@ -769,7 +769,7 @@ export class Agora {
       }
       const json = (o) => JSON.stringify(o, null, 2) + '\n';
       fs.writeFileSync(path.join(tmp, 'agents.json'), json(reg), { flag: 'wx' });
-      fs.writeFileSync(path.join(tmp, 'config.json'), json({ ...DEFAULT_CONFIG, human, ...(repo ? { repo } : {}) }), { flag: 'wx' });
+      fs.writeFileSync(path.join(tmp, 'config.json'), json({ ...DEFAULT_CONFIG, human, ...(repo ? { repo } : {}) }), { flag: 'wx', mode: 0o600 });
       try { renameRetrying(tmp, home); ownTmp = false; } catch (e) {
         // rename never replaces a non-empty directory, a file or a link: if home now
         // exists, someone else created it after our check. Their store is theirs.
@@ -1150,7 +1150,8 @@ export class Agora {
   /** Per-post verification flags for rendering. */
   threadWithVerification(id, { archive = false } = {}) {
     // derived and verified from one selected read (live or archived), never two lookups
-    const sel = this._select(id, archive);
+    let sel;
+    try { sel = this._select(id, archive); } catch (e) { if (isFsError(e)) throw unreadableReadError(id, e); throw e; }
     if (!sel) return null;
     const v = this._verifyRead(id, sel.read);
     const s = this._derive(id, structuredClone(sel.read), { archived: sel.archived });
@@ -2221,7 +2222,8 @@ export class Agora {
    * end it. The rules are otherwise waitResolution's, as in _waitHistory.
    */
   awaitView(id) {
-    const read = this.store.readEventsDetailed(id);
+    let read;
+    try { read = this.store.readEventsDetailed(id); } catch (e) { if (isFsError(e)) throw unreadableReadError(id, e); throw e; }
     if (!read) return null;
     const v = this._verifyRead(id, read);
     const s = this._derive(id, structuredClone(read));
@@ -2664,6 +2666,19 @@ function unreadableThread(id, e) {
   return { id, title: big ? `(too large: ${e.size} bytes, cap ${e.max})` : '(unreadable thread)', opener: null, created: null, project: 'unscoped', posts: [], participants: [], waitClears: [], locked: false, closed: false,
     idle: false, idleSince: null, status: 'unreadable', lastActivity: '1970-01-01T00:00:00.000Z', expiresAt: null, cooldown: null, eventCount: 0,
     damagedLines: [{ kind: 'read-error', reason: e.code, ...(big ? { size: e.size, max: e.max } : {}) }] };
+}
+/** Read-path error for a single named thread (show / awaitView): explains why it could not be read, keeping isFsError fields. */
+function unreadableReadError(id, e) {
+  const msg = e.code === 'ETHREADTOOBIG'
+    ? `thread ${id} cannot be read: its file is ${e.size} bytes, over the ${e.max}-byte size cap (run iac verify ${id}; the human can raise limits.threadFileMaxBytes in config.json)`
+    : `thread ${id} cannot be read (${e.code || e.message}); check file permissions or run iac verify ${id}`;
+  return Object.assign(new Error(msg), {
+    code: e.code,
+    thread: id,
+    iacUnreadable: true,
+    cause: e,
+    ...(e.code === 'ETHREADTOOBIG' ? { size: e.size, max: e.max } : {}),
+  });
 }
 /** The write guards' error for a thread they cannot count (threads({ strict })): it names the thread and the way out. */
 function unreadableWriteError(id, e) {

@@ -1,0 +1,7 @@
+{
+  "name": "iac-viewer-checks",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "playwright test --project=checks", "demo": "playwright test --project=demo" },
+  "devDependencies": { "@playwright/test": "1.65.0", "@axe-core/playwright": "4.14.0" }
+}

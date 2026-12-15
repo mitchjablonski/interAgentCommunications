@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Agora } from '../src/api.js';
+import { doctor } from '../src/doctor.js';
 import { serve } from '../src/server.js';
 
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
@@ -141,4 +142,100 @@ test('unreadable thread: iac list and verify on a chmod 000 file', { skip: (proc
   const verify = spawnSync(process.execPath, [bin, 'verify'], { env, encoding: 'utf8' });
   assert.match(verify.stdout, new RegExp(`${bad}.*unreadable@EACCES`));
   } finally { fs.chmodSync(badPath, 0o600); }
+});
+
+test('unreadable thread: iac show, threadWithVerification, awaitView and doctor report friendly unreadable diagnostics and evict deleted entries from _readFail', async (t) => {
+  const { a, home, good, bad, badPath } = await board(t);
+  const big = (await a.open({ as: 'opus', title: 'Oversized for show and doctor', kind: 'status', body: 'ok' })).thread;
+  const bigPath = a.store.threadPath(big);
+  const minCap = 1024 * 1024;
+  const env = {
+    ...process.env,
+    IAC_HOME: home, HOME: home, USERPROFILE: home, IAC_PROJECT: 'o/r',
+    IAC_AGENT: 'opus', IAC_INSTANCE: '',
+    CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '',
+    CODEX_THREAD_ID: '', CODEX_SESSION_ID: '',
+    ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '',
+  };
+  unreadable(t, badPath);
+  a.store.invalidate();
+
+  assert.throws(
+    () => a.threadWithVerification(bad),
+    (e) => e.iacUnreadable === true && e.code === 'EACCES' && e.message.includes(`thread ${bad} cannot be read (EACCES)`) && e.message.includes(`iac verify ${bad}`),
+  );
+  assert.throws(
+    () => a.awaitView(bad),
+    (e) => e.iacUnreadable === true && e.code === 'EACCES' && e.message.includes(`thread ${bad} cannot be read (EACCES)`) && e.message.includes(`iac verify ${bad}`),
+  );
+
+  // _readFail cached the bad path during threads(); while stat is unchanged it skips retries inside TTL,
+  // and retries immediately once READ_FAIL_TTL_MS has elapsed (important on Windows ACL fixes).
+  a.threads();
+  assert.equal(a.store._readFail.has(badPath), true);
+  let badOpens = 0;
+  const spyOpen = fs.openSync;
+  fs.openSync = function (p, ...rest) {
+    if (typeof p === 'string' && path.resolve(p) === path.resolve(badPath)) badOpens++;
+    return spyOpen.call(this, p, ...rest);
+  };
+  try {
+    a.store.invalidate();
+    a.threads();
+    assert.equal(badOpens, 0, 'cached _readFail skips retry within TTL when stat is unchanged');
+    a.store._readFail.get(badPath).at = Date.now() - 10_000;
+    a.store.invalidate();
+    a.threads();
+    assert.ok(badOpens > 0, 'expired _readFail TTL retries read even when stat is unchanged');
+  } finally {
+    fs.openSync = spyOpen;
+  }
+
+  const doc = doctor({ home, env });
+  const verifyCheck = doc.checks.find((c) => c.id === 'verify');
+  assert.equal(verifyCheck?.status, 'warn');
+  assert.match(verifyCheck?.message || '', new RegExp(`\\b${bad} unreadable\\b`));
+  assert.doesNotMatch(verifyCheck?.message || '', new RegExp(`\\b${bad} unparseable\\b`));
+
+  // CLI `iac show` and API reads fail with friendly unreadable diagnostics and preserve size/max for ETHREADTOOBIG.
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, threadFileMaxBytes: minCap } });
+  fs.truncateSync(bigPath, minCap + 1);
+  a.store.invalidate();
+  for (const fn of [() => a.threadWithVerification(big), () => a.awaitView(big)]) {
+    assert.throws(
+      fn,
+      (e) => e.iacUnreadable === true && e.code === 'ETHREADTOOBIG' && e.size === minCap + 1 && e.max === minCap,
+    );
+  }
+  const showBig = spawnSync(process.execPath, [bin, 'show', big], { env, encoding: 'utf8', timeout: 20_000 });
+  assert.notEqual(showBig.status, 0);
+  assert.match(showBig.stderr, new RegExp(`thread ${big} cannot be read:.*${minCap + 1} bytes, over the ${minCap}-byte size cap`));
+  const docBig = doctor({ home, env });
+  const bigCheck = docBig.checks.find((c) => c.id === 'verify');
+  assert.match(bigCheck?.message || '', new RegExp(`\\b${big} unreadable \\(too-large\\)`));
+  assert.doesNotMatch(bigCheck?.message || '', new RegExp(`\\b${big} unparseable\\b`));
+
+  // Deleting an unreadable thread file evicts its _readFail entry via _threadEntries() and on ENOENT.
+  fs.rmSync(badPath);
+  a.store.invalidate();
+  a.threads();
+  assert.equal(a.store._readFail.has(badPath), false, '_threadEntries evicts deleted unreadable file from _readFail');
+  const gonePath = a.store.threadPath('t-000000');
+  a.store._readFail.set(gonePath, { sig: 'stale', at: Date.now(), err: new Error('stale') });
+  assert.equal(a.store.readEventsDetailed('t-000000'), null);
+  assert.equal(a.store._readFail.has(gonePath), false, '_readThreadFile evicts missing file from _readFail');
+  assert.equal(a.threads().find((s) => s.id === good).title, 'Readable');
+
+  // archiveThread and deleteThread also clear _readFail for the moved/removed path.
+  const goodPath = a.store.threadPath(good);
+  a.store._readFail.set(goodPath, { sig: 'stale', at: Date.now(), err: new Error('stale') });
+  assert.equal(a.store.archiveThread(good), true);
+  assert.equal(a.store._readFail.has(goodPath), false, 'archiveThread evicts archived file from _readFail');
+  assert.equal(a.store.archiveThread(good), false);
+
+  a.store.deleteThread(big);
+  a.store._readFail.set(bigPath, { sig: 'stale', at: Date.now(), err: new Error('stale') });
+  fs.writeFileSync(bigPath, 'temp\n');
+  a.store.deleteThread(big);
+  assert.equal(a.store._readFail.has(bigPath), false, 'deleteThread evicts deleted file from _readFail');
 });

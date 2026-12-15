@@ -193,6 +193,8 @@ export function resolveHome(explicit, env = process.env) { return resolveHomeWhy
 /** How long a failed thread read is answered from memory while the file is unchanged (see _readThreadFile). */
 const READ_FAIL_TTL_MS = 10_000;
 const READS = new Map();
+/** Directories already warned about post-rename sync failure in this process (see Store#writeJson). */
+const DIR_SYNC_WARNED = new Set();
 /**
  * Bumped whenever cached reads are dropped (an invalidate, a lock taken, a write). An async read
  * that started before the latest drop may hold text older than what a lock holder has read since,
@@ -435,17 +437,18 @@ export class Store {
    * stay durable. The write stays atomic (temp file + rename) either way; only durability
    * across power loss is given up. Never pass it for a real store.
    */
-  writeJson(file, obj) {
+  writeJson(file, obj, { defaultMode } = {}) {
     const p = path.join(this.home, file);
     this._mutating([`json:${file}`, 'exists'], () => {
       let mode;
       try { mode = fs.statSync(p).mode & 0o7777; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      const targetMode = mode ?? defaultMode;
       const tmp = `${p}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       const bytes = Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8');
       let created = false;   // this call's O_EXCL open made `tmp`: only then is it ours to remove
       let landed = false;
       try {
-        const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), mode ?? 0o666);
+        const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), targetMode ?? 0o666);
         created = true;
         try {
           let offset = 0;
@@ -454,16 +457,21 @@ export class Store {
             if (!Number.isSafeInteger(n) || n <= 0 || n > bytes.length - offset) throw new Error(`write made no valid progress: ${tmp}`);
             offset += n;
           }
-          if (mode !== undefined) fs.fchmodSync(fd, mode);   // the create mode is masked by umask
+          if (targetMode !== undefined) fs.fchmodSync(fd, targetMode);   // the create mode is masked by umask
           if (this.fsync) fs.fsyncSync(fd);
         } finally { fs.closeSync(fd); }
         renameReplacing(tmp, p);
         landed = true;
         if (this.fsync) {
+          const dir = path.dirname(p);
           try {
-            syncDirectory(path.dirname(p));
+            syncDirectory(dir);
           } catch (e) {
-            this._warn(`iac: ${p} was written, but syncing directory ${path.dirname(p)} failed (${e.code || e.message}); durability across power loss is uncertain`);
+            const key = path.resolve(dir);
+            if (!DIR_SYNC_WARNED.has(key)) {
+              DIR_SYNC_WARNED.add(key);
+              this._warn(`iac: ${p} was written, but syncing directory ${dir} failed (${e.code || e.message}); durability across power loss is uncertain`);
+            }
           }
         }
       } finally {
@@ -514,7 +522,7 @@ export class Store {
     delete cfg.limits.globalPerHour;   // retired: superseded by familyGlobalPerHour
     return cfg;
   }
-  saveConfig(c) { this.writeJson('config.json', c); }
+  saveConfig(c) { this.writeJson('config.json', c, { defaultMode: 0o600 }); }
   /** The thread file size cap in bytes (config.limits.threadFileMaxBytes, see config()). Every whole-file thread read is bounded by it. */
   threadFileMax() { return this.config().limits.threadFileMaxBytes; }
 
@@ -558,10 +566,22 @@ export class Store {
     if (typeof id !== 'string' || !THREAD_ID.test(id)) throw new Error(`bad thread id: ${id}`);
     return path.join(this.threadsDir, `${id}.ndjson`);
   }
+  _evictMissingReadFails(liveNames) {
+    if (!this._readFail.size) return;
+    for (const k of this._readFail.keys()) {
+      if (path.dirname(k) === this.threadsDir && !liveNames.has(path.basename(k))) this._readFail.delete(k);
+    }
+  }
   /** Cached `Dirent` listing of `threads/` (shared cache key `'threadIds'` invalidated by thread mutations). */
   _threadEntries() {
     return this._cached('threadIds', () => {
-      try { return fs.readdirSync(this.threadsDir, { withFileTypes: true }); } catch { return []; }
+      let entries;
+      try { entries = fs.readdirSync(this.threadsDir, { withFileTypes: true }); } catch (e) {
+        if (e.code === 'ENOENT') this._evictMissingReadFails(new Set());
+        return null;   // distinguish an unavailable listing from a successful empty read
+      }
+      this._evictMissingReadFails(new Set(entries.map((d) => d.name)));
+      return entries;
     });
   }
   _idsFrom(entries) {
@@ -570,8 +590,12 @@ export class Store {
       .map((d) => d.name.slice(0, -7))
       .filter((id) => THREAD_ID.test(id));
   }
+  /** Shares this observation with threadIds and threadNames until the next invalidation. */
+  threadListingAvailable() {
+    return this._threadEntries() !== null;
+  }
   threadIds() {
-    return this._idsFrom(this._threadEntries());
+    return this._idsFrom(this._threadEntries() ?? []);
   }
   /** List valid thread ids, rethrowing directory read errors (EPERM/EACCES/EBUSY) instead of returning empty. */
   threadIdsStrict() {
@@ -584,7 +608,7 @@ export class Store {
   }
   /** Every name in threads/ (thread files, repair sidecars and candidates): one cached listing. */
   threadNames() {
-    return this._threadEntries().map((d) => d.name);
+    return (this._threadEntries() ?? []).map((d) => d.name);
   }
   /**
    * Ids that have recovery evidence beside their thread file in `names` (a threadNames()
@@ -644,13 +668,19 @@ export class Store {
    */
   _readThreadFile(p) {
     // the size cap is part of the file's state here: a raised cap reads a file refused under the old one at once
-    const sig = () => { try { const st = fs.statSync(p); return `${st.mtimeMs}:${st.size}:${st.mode}:${this.threadFileMax()}`; } catch { return null; } };
+    const sig = () => { try { const st = fs.statSync(p); return `${st.mtimeMs}:${st.size}:${st.mode}:${this.threadFileMax()}`; } catch (e) { return e?.code === 'ENOENT' ? undefined : null; } };
     const f = this._readFail.get(p);
-    if (f && Date.now() - f.at < READ_FAIL_TTL_MS && f.sig === sig()) throw f.err;
+    if (f) {
+      const curSig = sig();
+      if (curSig === undefined || Date.now() - f.at >= READ_FAIL_TTL_MS) this._readFail.delete(p);
+      else if (f.sig === curSig) throw f.err;
+    }
     try {
       const text = this._readRetryingTransient(p); this._readFail.delete(p); return text;
     } catch (e) {
-      if (e?.code !== 'ENOENT') {
+      if (e?.code === 'ENOENT') {
+        this._readFail.delete(p);
+      } else {
         try { e.iacUnreadable = true; } catch { /* a frozen error stays untagged */ }
         // running out of descriptors is the process's state, not the file's: never remembered
         if (e?.code !== 'EMFILE' && e?.code !== 'ENFILE') this._readFail.set(p, { sig: sig(), at: Date.now(), err: e });
@@ -838,6 +868,7 @@ export class Store {
         }, retryMs);
       } catch { return false; }   // gone, or the stamp is not durable: do not move it
       try { renameReplacing(from, to, retryMs); } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+      this._readFail.delete(from);
       // destination first: until archive/ is durable the old entry in threads/ is the copy a crash keeps
       syncDirectory(this.archiveDir);
       syncDirectory(this.threadsDir);
@@ -900,7 +931,17 @@ export class Store {
       // Durable quarantine precedes replacement. Even a crash while writing a sidecar
       // leaves the complete original in place; an existing sidecar blocks a retry.
       try {
-        writeExclusive(damagedPath, read.quarantine, 0o600);
+        try {
+          writeExclusive(damagedPath, read.quarantine, 0o600);
+        } catch (qe) {
+          if (qe?.code === 'EEXIST') {
+            throw Object.assign(
+              new Error(`unaccounted quarantine file already exists at ${damagedPath}; inspect it, move it aside if safe, and rerun iac repair (${qe.message})`),
+              { code: 'EEXIST', cause: qe },
+            );
+          }
+          throw qe;
+        }
         syncDirectory(this.threadsDir);
         writeExclusive(candidatePath, candidate, source.stat.mode & 0o7777);
         syncDirectory(this.threadsDir);
@@ -990,7 +1031,7 @@ export class Store {
   threadStat(id) { try { return fs.statSync(this.threadPath(id)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
   /** The thread file's raw text straight from disk, bypassing the read cache, or null when it is gone. */
   threadText(id) { try { return readThreadBounded(this.threadPath(id), this.threadFileMax()).toString('utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
-  deleteThread(id) { const p = this.threadPath(id); this._mutating([`t:${id}`, 'threadIds'], () => fs.rmSync(p, { force: true })); }
+  deleteThread(id) { const p = this.threadPath(id); this._mutating([`t:${id}`, 'threadIds'], () => { fs.rmSync(p, { force: true }); this._readFail.delete(p); }); }
 
   _readSeenLenient(file) {
     const raw = this._cached(`seen:${file}`, () => {
@@ -1037,7 +1078,7 @@ export class Store {
   }
   saveSeen(subject, obj) {
     const file = path.join('seen', `${seenName(subject)}.json`);
-    this._mutating([`seen:${file}`], () => this.writeJson(file, obj));
+    this._mutating([`seen:${file}`], () => this.writeJson(file, obj, { defaultMode: 0o600 }));
   }
 
   /**

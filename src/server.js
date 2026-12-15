@@ -93,6 +93,9 @@ export function serve(agora, port) {
         return res.end(fs.readFileSync(HTML, 'utf8').replace('__IAC_NONCE__', nonce).replace('__IAC_SCRIPT_NONCE__', scriptNonce));
       }
       if (req.method === 'GET' && url.pathname === '/api/state') {
+        // A failed listing cannot establish an empty notification baseline. The next
+        // successful refresh after a failed poll silently observes outstanding waits.
+        if (!agora.store.threadListingAvailable()) return json(res, 503, { error: 'Thread list unavailable. Retry refresh.' });
         const threads = agora.threadsWithVerification()
           .sort((a, b) => Date.parse(b.lastActivity) - Date.parse(a.lastActivity));
         return json(res, 200, { human, registry: Object.fromEntries(Object.entries(agora.registry()).map(([k, v]) => [k, { role: v.role }])),

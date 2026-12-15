@@ -1,8 +1,5 @@
-# One job per OS family (Linux: Node 20 and 24, the lock stress test and archive
-# checks; Windows: native paths and argument quoting), plus the private scan.
-# Both OS jobs also run the private tooling suite at Node 24 in private repositories.
-# timeout-minutes caps a hung job. The Linux job runs the full suite on two Node versions
-# (about 6 minutes each on ubuntu-slim), so its cap is 20; the others stay at 10.
+# Public CI: Linux (Node 20 and 24, concurrent lock test, archive and packed install),
+# serial Windows (ready PRs and main), Playwright viewer checks, and secret-free privacy scan.
 name: ci
 on:
   # No paths filter: Markdown and every other public file are scanned too.
@@ -11,6 +8,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
   workflow_dispatch:
+    inputs:
+      viewer_demo_sha:
+        description: Optional full main commit ID for a synthetic recording
+        type: string
+        required: false
+        default: ''
 
 concurrency:
   # Replace obsolete runs only within one PR; each main/manual run is independent.
@@ -24,7 +27,7 @@ jobs:
   # Check actual dependency outcomes, including unexpected skips or cancellation.
   # Draft privacy reports independently; drafts never qualify as full CI.
   ci-gate:
-    needs: [linux, windows, private-scan]
+    needs: [linux, windows, viewer, privacy-scan]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 1
@@ -32,10 +35,10 @@ jobs:
       - name: Verify applicable CI results
         env:
           DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
-          REPO_PRIVATE: ${{ github.event.repository.private }}
           LINUX_RESULT: ${{ needs.linux.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
-          SCAN_RESULT: ${{ needs.private-scan.result }}
+          VIEWER_RESULT: ${{ needs.viewer.result }}
+          SCAN_RESULT: ${{ needs.privacy-scan.result }}
         run: |
           set -euo pipefail
           if [ "$DRAFT" = true ]; then
@@ -44,34 +47,28 @@ jobs:
           fi
           test "$LINUX_RESULT" = success
           test "$WINDOWS_RESULT" = success
-          if [ "$REPO_PRIVATE" = true ]; then
-            test "$SCAN_RESULT" = success
-          else
-            test "$SCAN_RESULT" = skipped
-          fi
+          test "$VIEWER_RESULT" = success
+          test "$SCAN_RESULT" = success
 
   linux:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-slim
-    timeout-minutes: 20   # runs the suite twice (Node 20 and 24), about 6 min each on ubuntu-slim
+    runs-on: ubuntu-latest
+    timeout-minutes: 30   # runs the suite twice (Node 20 and 24); ubuntu-slim caps jobs at 15 min, too short for both
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           package-manager-cache: false
           node-version: '20'
-      # A public copy of this repository must not carry private/. Runs
-      # everywhere; an unknown visibility counts as public.
-      - name: private/ only in a private repository
-        env:
-          REPO_PRIVATE: ${{ github.event.repository.private }}
+      # Guard against private/ leaking onto a public tree.
+      - name: private/ absent in public tree
         run: |
-          if [ "$REPO_PRIVATE" != "true" ] && [ -e private ]; then
-            echo "refusing: private/ is present but the repository is not private" >&2
+          if [ -e private ]; then
+            echo "refusing: private/ must not be present in the public repository" >&2
             exit 1
           fi
       # Docs-only PR (only added/modified *.md at the root or under docs/): skip
-      # the test suites. Privacy, archive, pack and private tooling still run, and
+      # the test suites. Privacy, archive and pack still run, and
       # main pushes, manual runs, deletions and renames always run everything.
       - name: Change scope
         id: scope
@@ -102,10 +99,6 @@ jobs:
           node-version: '24'
       - run: npm test
         if: steps.scope.outputs.docs_only != 'true'
-      - name: Private tooling at Node 24
-        if: github.event.repository.private
-        run: bash private/ci.sh test
-        shell: bash
       - name: Concurrent writers keep the hash chain valid
         if: steps.scope.outputs.docs_only != 'true'
         run: bash test/lock-stress.sh 8 5
@@ -114,9 +107,6 @@ jobs:
           set -euo pipefail
           git archive --format=tar --output=/tmp/iac-public.tar HEAD
           tar -tf /tmp/iac-public.tar
-          # Nothing under private/ may reach the archive. This fixed check
-          # catches a dropped .gitattributes line, which the attribute query
-          # below (it reads what git archive reads) cannot.
           if tar -tf /tmp/iac-public.tar | grep -E '^private(/|$)'; then
             echo "refusing archive: private/ is present" >&2
             exit 1
@@ -159,28 +149,85 @@ jobs:
           "$bin" post "$thread" --as beta --body "yes"
           "$bin" brief --as beta --project o/r
           out="$("$bin" verify)"; echo "$out"; grep -q "✓" <<<"$out"
-          # the long name and the deprecated agora alias are the same CLI
           "$work/node_modules/.bin/inter-agent-comms" whoami --as alpha
           out="$("$work/node_modules/.bin/agora" verify 2>&1)"; echo "$out"; grep -q "✓" <<<"$out"
           echo "packed install OK"
 
-  # Privacy findings and stale allow entries fail the workflow.
-  # Optional IAC_PRIVATE_TERMS (repository secret, comma-separated) adds
-  # owner-specific private identifiers. Without it the full built-in privacy
-  # scan still runs; the coverage note distinguishes that optional extra check.
-  private-scan:
-    if: github.event.repository.private
+  # Secret-free generic privacy scan over the PR commit range (BASE..HEAD_SHA) or HEAD on main.
+  # Runs on all PRs (including drafts and forks); local owner-term checks run in .githooks/pre-push.
+  privacy-scan:
     runs-on: ubuntu-slim
-    timeout-minutes: 10
-    env:
-      IAC_PRIVATE_TERMS: ${{ secrets.IAC_PRIVATE_TERMS }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           package-manager-cache: false
           node-version: '24'
-      - run: bash private/ci.sh scan
+      - name: Scan committed tree and PR commit range
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            test -n "$BASE"
+            test -n "$HEAD_SHA"
+            git cat-file -e "${BASE}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
+            git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+            git cat-file -e "${BASE}^{commit}"
+            git cat-file -e "${HEAD_SHA}^{commit}"
+            node scripts/privacy-scan.mjs scan-range --base "$BASE" --head "$HEAD_SHA" --no-git-email --no-terms-file --warn-commit-emails
+          else
+            node scripts/privacy-scan.mjs scan-repo --no-git-email --no-terms-file --warn-commit-emails
+          fi
+
+  viewer:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    env:
+      IAC_KEY: ''
+      AGORA_KEY: ''
+      VIEWER_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checkout and demo request
+        env:
+          DEMO_SHA: ${{ inputs.viewer_demo_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VIEWER_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$VIEWER_SOURCE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$DEMO_SHA" ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$DEMO_SHA" = "$VIEWER_SOURCE_SHA"
+          fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install isolated viewer tooling
+        working-directory: test/ui
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Check the served viewer with synthetic data
+        working-directory: test/ui
+        run: npm test
+      - name: Exercise synthetic demo capture
+        if: github.event_name == 'workflow_dispatch' && inputs.viewer_demo_sha != ''
+        working-directory: test/ui
+        run: npm run demo
 
   windows:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
@@ -192,9 +239,6 @@ jobs:
         with:
           package-manager-cache: false
           node-version: '24'
-      # Docs-only PR (only added/modified *.md at the root or under docs/): skip
-      # the test suites. Privacy, archive, pack and private tooling still run, and
-      # main pushes, manual runs, deletions and renames always run everything.
       - name: Change scope
         id: scope
         shell: bash
@@ -207,8 +251,6 @@ jobs:
             all="$(git diff --name-only "$BASE" HEAD)"
             added_or_modified="$(git diff --name-only --diff-filter=AM "$BASE" HEAD)"
             if [ -n "$all" ] && [ "$all" = "$added_or_modified" ]; then
-              # grep exits 1 only when no line is outside the docs whitelist; 0 (a code path),
-              # 2 (an error) or 127 (missing) all keep the full test suites.
               classifier=0
               grep -vE '^(docs/.+|[^/]+\.md)$' <<<"$all" >/dev/null || classifier=$?
               if [ "$classifier" -eq 1 ]; then docs_only=true; fi
@@ -218,12 +260,6 @@ jobs:
           echo "docs-only change: $docs_only"
       - run: npm test
         if: steps.scope.outputs.docs_only != 'true'
-      - name: Private tooling at Node 24
-        if: github.event.repository.private
-        run: bash private/ci.sh test
-        shell: bash
-      # Installs the published tarball, not the checkout, so a missing `files`
-      # entry or a stray local file is caught before release.
       - name: Pack, install elsewhere, exercise the CLI
         shell: bash
         run: |
@@ -248,7 +284,6 @@ jobs:
           "$bin" post "$thread" --as beta --body "yes"
           "$bin" brief --as beta --project o/r
           out="$("$bin" verify)"; echo "$out"; grep -q "✓" <<<"$out"
-          # the long name and the deprecated agora alias are the same CLI
           "$work/node_modules/.bin/inter-agent-comms" whoami --as alpha
           out="$("$work/node_modules/.bin/agora" verify 2>&1)"; echo "$out"; grep -q "✓" <<<"$out"
           echo "packed install OK"

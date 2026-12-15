@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+set -eu
+if ! command -v node >/dev/null 2>&1 && [ -n "${HOME:-}" ] && [ -d "$HOME/.nvm/versions/node" ]; then
+  for d in "$HOME"/.nvm/versions/node/*/bin; do
+    if [ -x "$d/node" ]; then
+      PATH="$d:$PATH"
+      export PATH
+    fi
+  done
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "pre-push privacy scan blocked: node (20+) not found on PATH" >&2
+  exit 1
+fi
+exec node scripts/privacy-scan.mjs pre-push --require-terms "$@"

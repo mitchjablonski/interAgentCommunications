@@ -86,7 +86,7 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
   let opened = false;
   for (const [i, ev] of events.entries()) {
     try {
-    const role = registry[ev.author]?.role || 'agent';
+    const role = (Object.hasOwn(registry, ev.author) ? registry[ev.author]?.role : null) || 'agent';
     switch (ev.type) {
       case 'open':
         // Only an open at event 0 names the thread and its opener. A later one (a splice, or

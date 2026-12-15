@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { PassThrough } from 'node:stream';
 import { Agora } from '../src/api.js';
-import { formatJson } from '../src/cli.js';
+import { agyHook, formatJson } from '../src/cli.js';
 
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
 const CLEAN = {
@@ -38,18 +39,18 @@ test('json S4: formatJson escapes every DEL and C1 code point while preserving J
   assert.equal(formatJson(undefined), undefined);
 });
 
-test('json S4: CLI --json success and error paths escape DEL and C1 controls while keeping signed store history intact', (t) => {
+test('json S4: CLI --json success and error paths escape DEL and C1 controls while keeping signed store history intact', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-json-s4-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
   const a = new Agora(home, { env: { IAC_PROJECT: 'o/r' }, autoSweep: false });
   a.init({ agents: ['opus', 'sol'], human: 'ada' });
 
-  const cli = (args, { agent = 'opus', input } = {}) => spawnSync(
+  const cli = (args, { agent = 'opus', input, extraEnv } = {}) => spawnSync(
     process.execPath,
     [bin, ...args],
     {
-      env: { ...process.env, ...CLEAN, HOME: home, USERPROFILE: home, IAC_HOME: home, IAC_AGENT: agent, IAC_PROJECT: 'o/r' },
+      env: { ...process.env, ...CLEAN, HOME: home, USERPROFILE: home, IAC_HOME: home, IAC_AGENT: agent, IAC_PROJECT: 'o/r', ...extraEnv },
       ...(input !== undefined ? { input } : {}),
       encoding: 'utf8',
       timeout: 20_000,
@@ -151,11 +152,66 @@ test('json S4: CLI --json success and error paths escape DEL and C1 controls whi
     'export IAC_CLAUDE_AGENT_ID=sub1; iac post t-123456 --body "hi\u009b31m\u007f"',
   );
 
-  // agy-hook JSON emitter round-trips cleanly
-  const agy = cli(['agy-hook'], { input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-s4' }) });
-  assert.equal(agy.status, 0, agy.stderr);
-  assert.equal(/[\u007f-\u009f]/.test(agy.stdout), false);
-  assert.deepEqual(JSON.parse(agy.stdout), {});
+  // agy-hook JSON emitter round-trips cleanly both when quiet and with C1/DEL in its emitted brief
+  const agyQuiet = cli(['agy-hook'], { input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-s4' }) });
+  assert.equal(agyQuiet.status, 0, agyQuiet.stderr);
+  assert.equal(/[\u007f-\u009f]/.test(agyQuiet.stdout), false);
+  assert.deepEqual(JSON.parse(agyQuiet.stdout), {});
+
+  a.addAgent('gemini', 'agent', { models: ['gemini-*'], harness: 'antigravity' });
+  const c1Open = cli(['open', '--title', 'agy S4 wait', '--kind', 'question', '--waiting-on', 'gemini', '--body', 'ping\u009b0m\u007f', '--json']);
+  assert.equal(c1Open.status, 0, c1Open.stderr);
+  const appDir = path.join(home, 'agy-app');
+  const logsDir = path.join(appDir, 'brain', 'conv-s4-c1', '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+  fs.writeFileSync(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-4-pro', content: 'ok' })}\n`);
+  const agyBrief = cli(['agy-hook'], {
+    extraEnv: { ANTIGRAVITY_APP_DATA_DIR: appDir },
+    input: JSON.stringify({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-s4-c1',
+      transcriptPath,
+      lastUserInput: 'check\u009b31m\u007finput',
+      workspacePaths: [home],
+    }),
+  });
+  assert.equal(agyBrief.status, 0, agyBrief.stderr);
+  assert.equal(/[\u007f-\u009f]/.test(agyBrief.stdout), false, 'agy-hook brief leaves no raw DEL/C1');
+  const agyMsg = JSON.parse(agyBrief.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.ok(agyMsg.includes(JSON.parse(c1Open.stdout).thread), `expected C1 brief in agy-hook output: ${agyBrief.stdout}`);
+
+  // Direct agyHook check: DEL/C1 inside the brief payload itself is escaped as \u00xx (not raw bytes).
+  const c1Brief = 'iac[gemini]: brief\u009b31m\u007f';
+  const prevAppDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevReceiptDir = process.env.IAC_HOOK_RECEIPT_DIR;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = appDir;
+  process.env.IAC_HOOK_RECEIPT_DIR = path.join(home, 'agy-receipts');
+  const lines = [];
+  const origLog = console.log;
+  console.log = (...args) => lines.push(args.join(' '));
+  try {
+    const stdin = new PassThrough();
+    const pending = agyHook(['--home', home], { stdin, renderBrief: () => c1Brief });
+    stdin.end(JSON.stringify({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-s4-c1',
+      transcriptPath,
+      lastUserInput: 'check\u009b31m\u007finput',
+      workspacePaths: [home],
+    }));
+    assert.equal(await pending, 0);
+  } finally {
+    console.log = origLog;
+    if (prevAppDir === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppDir;
+    if (prevReceiptDir === undefined) delete process.env.IAC_HOOK_RECEIPT_DIR;
+    else process.env.IAC_HOOK_RECEIPT_DIR = prevReceiptDir;
+  }
+  assert.equal(lines.length, 1);
+  assert.equal(/[\u007f-\u009f]/.test(lines[0]), false, 'agyHook stdout must escape DEL/C1');
+  assert.ok(lines[0].includes('\\u009b') && lines[0].includes('\\u007f'));
+  assert.equal(JSON.parse(lines[0]).injectSteps[0].systemMessage.systemMessage, c1Brief);
 });
 
 test('json S4: src/cli.js allows JSON.stringify only inside formatJson and non-stdout allowlist sites', () => {

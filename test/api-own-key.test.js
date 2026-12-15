@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Agora, Rejected, resolveIdentity } from '../src/api.js';
 import { signEvent, verifyEvent, generateKeypair } from '../src/crypto.js';
 import { doctor } from '../src/doctor.js';
+import { deriveState } from '../src/rules.js';
 
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
 
@@ -208,7 +209,7 @@ test('api.js own-key: _verifySignature, waitingBoard, awaitView, and rate-window
 });
 
 test('api.js own-key: roleOf and polluted-prototype registries fail closed across role reads and write paths', async (t) => {
-  const { a, home } = setupStore(t);
+  const { a } = setupStore(t);
   for (const key of PROTO_KEYS) assert.equal(a.roleOf(key), null, `roleOf(${key})`);
   assert.equal(a.roleOf('opus'), 'agent');
   assert.equal(a.roleOf('ada'), 'human');
@@ -234,7 +235,7 @@ test('api.js own-key: roleOf and polluted-prototype registries fail closed acros
       }, Date.now()),
       true,
     );
-    const { thread, post } = await a.open({
+    const { thread } = await a.open({
       as: 'opus',
       title: 'Polluted prototype test',
       kind: 'question',
@@ -284,11 +285,13 @@ test('api.js own-key: roleOf and polluted-prototype registries fail closed acros
       }),
       (e) => e instanceof Rejected && e.code === 'identity-override' && /Relaunch through iac-launch/.test(e.hint) && !/may not write as the human/.test(e.hint),
     );
-    void post;
+    const derived = deriveState('t-proto3', [
+      { type: 'open', id: 'p-11111111', thread: 't-proto3', author: 'protoHuman', ts: new Date().toISOString(), title: 't', kind: 'question', body: 'x', project: 'o/r' },
+    ], a.config(), pollutedReg);
+    assert.equal(derived.posts[0].authorRole, 'agent', 'deriveState ignores inherited human role');
   } finally {
     a.store.registry = origRegistry;
   }
-  void home;
 });
 
 test('cli.js & doctor.js own-key: await --on-me, whoami, and doctor reject prototype-named identities as unregistered', (t) => {

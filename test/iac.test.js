@@ -227,7 +227,7 @@ test('CI concurrency source contract preserves accepted events, jobs and securit
   const source = workflow.replace(/^[ \t]*(?:#.*)?\n/gm, '').replace(/[ \t]+#.*$/gm, '');
   assert.match(source, /^name: ci$/m, 'stable workflow check name');
   const triggers = source.match(/^on:\n(?:  [^\n]*\n)+/gm);
-  assert.deepEqual(triggers, ['on:\n  push:\n    branches: [main]\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]\n  workflow_dispatch:\n']);
+  assert.deepEqual(triggers, ['on:\n  push:\n    branches: [main]\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]\n  workflow_dispatch:\n    inputs:\n      viewer_demo_sha:\n        description: Optional full main commit ID for a synthetic recording\n        type: string\n        required: false\n        default: \'\'\n']);
   const permissions = source.match(/^permissions:\n(?:  [^\n]*\n)+/gm);
   assert.deepEqual(permissions, ['permissions:\n  contents: read\n']);
   const blocks = source.match(/^concurrency:\n(?:  [^\n]*\n)+/gm);
@@ -238,30 +238,21 @@ test('CI concurrency source contract preserves accepted events, jobs and securit
 `);
 });
 
-test('CI private tooling stays gated and failure-propagating on both Node 24 OS jobs', () => {
+test('CI OS coverage, viewer check, archive guards and secret-free privacy stay enforced', () => {
   const workflow = fs.readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const jobsSource = workflow.slice(workflow.indexOf('\njobs:\n') + '\njobs:\n'.length);
   const jobs = [...jobsSource.matchAll(/^  ([a-z][a-z-]*):\n([\s\S]*?)(?=^  [a-z][a-z-]*:\n|$(?![\s\S]))/gm)];
-  assert.deepEqual(jobs.map(([, name]) => name), ['ci-gate', 'linux', 'private-scan', 'windows'], 'stable result gate plus existing coverage jobs');
-  const privateStep = `      - name: Private tooling at Node 24
-        if: github.event.repository.private
-        run: bash private/ci.sh test
-        shell: bash
-`;
-  for (const [osName, runner, versions] of [['linux', 'ubuntu-slim', ['20', '24']], ['windows', 'windows-latest', ['24']]]) {
+  assert.deepEqual(jobs.map(([, name]) => name), ['ci-gate', 'linux', 'privacy-scan', 'viewer', 'windows'], 'stable result gate plus public coverage jobs');
+  assert.doesNotMatch(workflow, /private\/ci\.sh|secrets\./);
+  for (const [osName, runner, versions] of [['linux', 'ubuntu-latest', ['20', '24']], ['windows', 'windows-latest', ['24']]]) {
     const body = jobs.find(([, name]) => name === osName)[2];
     assert.match(body, /^    if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft != true$/m, 'only draft PRs defer native jobs');
     assert.doesNotMatch(body, /^    (?:permissions|continue-on-error):/m, 'OS jobs retain workflow permissions and fail on errors');
-    // Step conditions: exactly one private-tooling guard; any other is the exact docs-only
-    // test-suite gate (pinned by the docs-only test below), never anything broader.
     const conditions = body.match(/^      (?:- |  )if: .*$/gm) || [];
-    assert.equal(conditions.filter((c) => c.trim() === 'if: github.event.repository.private').length, 1, 'one private tooling guard');
-    assert.deepEqual(conditions.filter((c) => c.trim() !== 'if: github.event.repository.private').map((c) => c.trim()),
-      Array(osName === 'linux' ? 3 : 1).fill("if: steps.scope.outputs.docs_only != 'true'"), 'only the docs-only gate besides it');
+    assert.deepEqual(conditions.map((c) => c.trim()),
+      Array(osName === 'linux' ? 3 : 1).fill("if: steps.scope.outputs.docs_only != 'true'"), 'only the docs-only gate appears on OS steps');
     assert.match(body, new RegExp(`^    runs-on: ${runner}$`, 'm'));
     assert.deepEqual([...body.matchAll(/node-version: '([^']+)'/g)].map(([, version]) => version), versions);
-    assert.equal(body.split(privateStep).length, 2, 'one exact private-only bash step, no failure suppression');
-    assert.match(body, /node-version: '24'\n(?:[\s\S]*?\n)?      - run: npm test\n        if: steps\.scope\.outputs\.docs_only != 'true'\n      - name: Private tooling at Node 24\n/);
     assert.doesNotMatch(body, /continue-on-error:|always\(\)|\|\| true/, 'tooling failure fails its OS job');
     assert.equal((body.match(/- run: npm test/g) || []).length, versions.length);
     assert.match(body, /- name: Pack, install elsewhere, exercise the CLI/);
@@ -275,19 +266,24 @@ test('CI private tooling stays gated and failure-propagating on both Node 24 OS 
       assert.ok(tarballGuard.includes(pattern), 'packed tarball excludes ' + pattern);
     }
   }
-  // This is a source contract, not an expression evaluator. The exact GitHub
-  // boolean visibility guard runs the step in private copies, skips it in public
-  // copies/absent visibility, and never substitutes a private/ existence test.
-  assert.equal((workflow.match(/        if: github\.event\.repository\.private\n/g) || []).length, 2);
-  assert.match(workflow, /if \[ "\$REPO_PRIVATE" != "true" \] && \[ -e private \]; then/);
-  const scan = jobs.find(([, name]) => name === 'private-scan')[2];
-  assert.match(scan, /^    if: github\.event\.repository\.private$/m);
-  assert.doesNotMatch(scan, /continue-on-error:|needs:|IAC_PRIVATE_TERMS\s*[!=]=/);
-  assert.match(scan, /IAC_PRIVATE_TERMS: \$\{\{ secrets\.IAC_PRIVATE_TERMS \}\}/);
-  assert.match(scan, /- run: bash private\/ci\.sh scan/);
+  const scan = jobs.find(([, name]) => name === 'privacy-scan')[2];
+  assert.doesNotMatch(scan, /^    if:|continue-on-error:|needs:|secrets\./m);
+  assert.match(scan, /node scripts\/privacy-scan\.mjs scan-range --base "\$BASE" --head "\$HEAD_SHA" --no-git-email --no-terms-file --warn-commit-emails/);
+  assert.match(scan, /node scripts\/privacy-scan\.mjs scan-repo --no-git-email --no-terms-file --warn-commit-emails/);
   assert.doesNotMatch(scan, /^    permissions:/m, 'scan inherits workflow permissions');
   assert.doesNotMatch(scan, /^      (?:- |  )if:/m, 'scan steps cannot be individually skipped');
+  const viewer = jobs.find(([, name]) => name === 'viewer')[2];
+  assert.match(viewer, /^    if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft == false$/m);
+  assert.ok(viewer.includes("IAC_KEY: ''") && viewer.includes("AGORA_KEY: ''"));
+  assert.ok(viewer.includes('ref: ${{ github.event.pull_request.head.sha || github.sha }}'));
+  assert.match(viewer, /persist-credentials: false/);
+  assert.match(viewer, /working-directory: test\/ui/);
+  assert.match(viewer, /npm ci --ignore-scripts --no-audit --no-fund/);
+  assert.match(viewer, /test "\$GITHUB_REF" = refs\/heads\/main/);
+  assert.match(viewer, /test "\$DEMO_SHA" = "\$VIEWER_SOURCE_SHA"/);
+  assert.ok(viewer.includes("if: github.event_name == 'workflow_dispatch' && inputs.viewer_demo_sha != ''"));
   const linux = jobs.find(([, name]) => name === 'linux')[2];
+  assert.match(linux, /if \[ -e private \]; then/);
   assert.match(linux, /run: bash test\/lock-stress\.sh 8 5/);
   assert.match(linux, /^[ \t]+git archive --format=tar --output=\/tmp\/iac-public\.tar HEAD$/m);
   assert.match(linux, /^[ \t]+if tar -tf \/tmp\/iac-public\.tar \| grep -E '\^private\(\/\|\$\)'; then$/m);
@@ -299,7 +295,7 @@ test('CI private tooling stays gated and failure-propagating on both Node 24 OS 
   }
 });
 
-test('CI ready docs-only PRs skip only test suites; privacy never defers and native packaging stays covered', () => {
+test('CI ready docs-only PRs skip only test suites; privacy, viewer and native packaging stay covered', () => {
   const workflow = fs.readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const jobsSource = workflow.slice(workflow.indexOf('\njobs:\n') + '\njobs:\n'.length);
   const jobs = Object.fromEntries([...jobsSource.matchAll(/^  ([a-z][a-z-]*):\n([\s\S]*?)(?=^  [a-z][a-z-]*:\n|$(?![\s\S]))/gm)].map(([, n, b]) => [n, b]));
@@ -312,29 +308,26 @@ test('CI ready docs-only PRs skip only test suites; privacy never defers and nat
     // every test-suite run is gated; nothing else is
     assert.equal(body.split('      - run: npm test\n' + gate).length - 1, (body.match(/- run: npm test/g) || []).length);
     assert.equal(body.split(gate).length - 1, name === 'linux' ? 3 : 1);
-    for (const always of ['      - name: Private tooling at Node 24\n        if: github.event.repository.private\n', '      - name: Pack, install elsewhere, exercise the CLI\n'])
-      assert.ok(body.includes(always), `${name}: ${always.trim().split('\n')[0]} is not gated`);
+    assert.ok(body.includes('      - name: Pack, install elsewhere, exercise the CLI\n'), `${name}: Pack step is not gated`);
   }
   assert.ok(jobs.linux.includes('      - name: Concurrent writers keep the hash chain valid\n' + gate));
   assert.match(jobs.linux, /      - name: Export-ignored and local files are absent from the archive\n        run: \|/);
-  assert.match(jobs.linux, /      - name: private\/ only in a private repository\n        env:/);
-  assert.doesNotMatch(jobs['private-scan'], /scope|docs_only/, 'the privacy scan never skips');
+  assert.match(jobs.linux, /      - name: private\/ absent in public tree\n        run: \|/);
+  assert.doesNotMatch(jobs['privacy-scan'], /scope|docs_only/, 'the privacy scan never skips');
+  assert.doesNotMatch(jobs.viewer, /scope|docs_only/, 'viewer check never skips via docs_only');
 });
 
 test('CI draft routing requires fresh ready native qualification', () => {
   const read = name => fs.readFileSync(new URL('../.github/workflows/' + name, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const ci = read('ci.yml');
-  for (const source of [ci]) {
-    assert.match(source, /types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft, edited\]/);
-    assert.doesNotMatch(source, /pull_request_target:|continue-on-error:/);
-  }
+  assert.match(ci, /types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft, edited\]/);
+  assert.doesNotMatch(ci, /pull_request_target:|continue-on-error:/);
   const gate = ci.match(/^  ci-gate:\n([\s\S]*?)(?=^  linux:)/m)?.[1];
   assert.ok(gate);
-  assert.ok(gate.includes('    needs: [linux, windows, private-scan]'));
+  assert.ok(gate.includes('    needs: [linux, windows, viewer, privacy-scan]'));
   assert.match(gate, /^    if: always\(\)$/m, 'gate evaluates after failed or skipped dependencies');
   assert.ok(gate.includes("DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}"));
-  assert.ok(gate.includes('REPO_PRIVATE: ${{ github.event.repository.private }}'));
-  for (const [key, job] of [['LINUX_RESULT', 'linux'], ['WINDOWS_RESULT', 'windows'], ['SCAN_RESULT', 'private-scan']]) {
+  for (const [key, job] of [['LINUX_RESULT', 'linux'], ['WINDOWS_RESULT', 'windows'], ['VIEWER_RESULT', 'viewer'], ['SCAN_RESULT', 'privacy-scan']]) {
     assert.ok(gate.includes(key + ': ${{ needs.' + job + '.result }}'));
   }
   const script = gate.slice(gate.indexOf('        run: |\n') + '        run: |\n'.length)
@@ -347,23 +340,17 @@ test('CI draft routing requires fresh ready native qualification', () => {
     'fi',
     'test "$LINUX_RESULT" = success',
     'test "$WINDOWS_RESULT" = success',
-    'if [ "$REPO_PRIVATE" = true ]; then',
-    '  test "$SCAN_RESULT" = success',
-    'else',
-    '  test "$SCAN_RESULT" = skipped',
-    'fi',
+    'test "$VIEWER_RESULT" = success',
+    'test "$SCAN_RESULT" = success',
   ].join('\n'), 'complete failure-propagating gate script');
-  const qualifies = ({ draft = false, privateRepo = true, linux = 'success', windows = 'success', scan = 'success' } = {}) =>
-    !draft && linux === 'success' && windows === 'success' && scan === (privateRepo ? 'success' : 'skipped');
+  const qualifies = ({ draft = false, linux = 'success', windows = 'success', viewer = 'success', scan = 'success' } = {}) =>
+    !draft && linux === 'success' && windows === 'success' && viewer === 'success' && scan === 'success';
   assert.equal(qualifies(), true);
-  assert.equal(qualifies({ draft: true, linux: 'skipped', windows: 'skipped' }), false, 'passing draft privacy never qualifies');
+  assert.equal(qualifies({ draft: true, linux: 'skipped', windows: 'skipped', viewer: 'skipped' }), false, 'passing draft privacy never qualifies');
   assert.equal(qualifies({ draft: true }), false, 'stale native success cannot qualify a draft');
   for (const result of ['failure', 'cancelled', 'skipped', '']) {
-    for (const job of ['linux', 'windows', 'scan']) assert.equal(qualifies({ [job]: result }), false);
+    for (const job of ['linux', 'windows', 'viewer', 'scan']) assert.equal(qualifies({ [job]: result }), false);
   }
-  assert.equal(qualifies({ privateRepo: false, scan: 'skipped' }), true, 'public snapshot expects private scan skipped');
-  for (const scan of ['success', 'failure', 'cancelled', '']) assert.equal(qualifies({ privateRepo: false, scan }), false);
-  // Fixtures describe the pinned native contract, not GitHub scheduling.
   const native = event => event.name !== 'pull_request' || event.draft !== true;
   const draft = { name: 'pull_request', draft: true, sha: 'same-sha' };
   for (const action of ['opened', 'synchronize', 'reopened', 'converted_to_draft', 'edited'])
@@ -377,24 +364,24 @@ test('CI draft routing requires fresh ready native qualification', () => {
   for (const name of ['push', 'workflow_dispatch']) assert.equal(native({ name }), true);
 });
 
-test('CI pins reviewed actions and gates privacy with optional personal terms', () => {
+test('CI pins reviewed actions and keeps privacy scan secret-free', () => {
   const workflow = fs.readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const actions = [...workflow.matchAll(/^[ \t]*(?:- )?uses: (\S+)/gm)].map(([, action]) => action);
-  assert.equal(actions.length, 7);
+  assert.equal(actions.length, 9);
   for (const action of actions) {
     assert.ok([
       'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
       'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
     ].includes(action), 'only reviewed pinned actions run');
   }
-  assert.equal((workflow.match(/package-manager-cache: false/g) || []).length, 4);
-  const scan = workflow.match(/^  private-scan:\n[\s\S]*?(?=^  windows:)/m)?.[0];
+  assert.equal((workflow.match(/package-manager-cache: false/g) || []).length, 5);
+  assert.doesNotMatch(workflow, /secrets\./, 'PR-controlled workflow uses zero repository secrets');
+  const scan = workflow.match(/^  privacy-scan:\n[\s\S]*?(?=^  viewer:)/m)?.[0];
   assert.ok(scan);
   assert.match(scan, /^    runs-on: ubuntu-(?:slim|latest|24\.04)$/m);
-  assert.match(scan, /if: github\.event\.repository\.private\n/);
-  assert.match(scan, /IAC_PRIVATE_TERMS: \$\{\{ secrets\.IAC_PRIVATE_TERMS \}\}/);
-  assert.match(scan, /run: bash private\/ci\.sh scan/);
-  assert.doesNotMatch(scan, /continue-on-error|needs:|IAC_PRIVATE_TERMS\s*[!=]=/);
+  assert.match(scan, /node scripts\/privacy-scan\.mjs scan-range --base "\$BASE" --head "\$HEAD_SHA" --no-git-email --no-terms-file --warn-commit-emails/);
+  assert.match(scan, /node scripts\/privacy-scan\.mjs scan-repo --no-git-email --no-terms-file --warn-commit-emails/);
+  assert.doesNotMatch(scan, /continue-on-error|needs:|secrets\./);
 });
 
 test('CI concurrency event fixtures isolate PRs, consecutive main commits and manual runs', () => {

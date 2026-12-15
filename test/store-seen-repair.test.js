@@ -268,7 +268,14 @@ test('repair A7b: repeated repairs write numbered .damaged.<n> sidecars, preserv
   const bad4 = Buffer.from('{"torn":4\n');
   fs.appendFileSync(threadPath, bad4);
   const rawBeforeRefusal = fs.readFileSync(threadPath);
-  await assert.rejects(a.repair({ as: 'ada', thread }), /EEXIST/);
+  await assert.rejects(
+    a.repair({ as: 'ada', thread }),
+    (e) => e?.code === 'EEXIST' &&
+      /^unaccounted quarantine file already exists at /.test(e.message) &&
+      e.message.includes(orphanSidecar) &&
+      e.message.includes('inspect it, move it aside if safe, and rerun iac repair') &&
+      /repair recovery paths:/.test(e.message),
+  );
   assert.deepEqual(fs.readFileSync(orphanSidecar), peerBytes, 'unaccounted sidecar untouched');
   assert.deepEqual(fs.readFileSync(threadPath), rawBeforeRefusal, 'thread untouched when EEXIST blocks repair');
 

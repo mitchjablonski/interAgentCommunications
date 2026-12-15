@@ -229,15 +229,23 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
           }
         } catch {}
       }
-      const t0 = now(); let done = 0; const bad = []; const broken = [];
+      const t0 = now(); let done = 0; const bad = []; const unreadableThreads = []; const broken = [];
       for (const id of ids) {
         if (done && now() - t0 > verifyBudgetMs) break;
-        try { const v = agora.verify(id); if (v && !v.ok) bad.push(id); } catch { broken.push(id); }
+        try { const v = agora.verify(id); if (v && !v.ok) bad.push(id); } catch (e) {
+          if (e?.iacUnreadable) unreadableThreads.push({ id, code: e.code });
+          else broken.push(id);
+        }
         done++;
       }
       const scope = done < ids.length ? `${done} of ${ids.length} threads (time budget; iac verify checks all)` : `${ids.length} thread(s)`;
-      if (bad.length || broken.length) {
-        add('verify', 'warn', `${scope}: ${[...bad.map((x) => `${x} PROBLEMS`), ...broken.map((x) => `${x} unparseable`)].join(', ')}`, `iac verify ${bad[0] || broken[0]} for details; a tampered thread shows UNVERIFIED posts`);
+      if (bad.length || unreadableThreads.length || broken.length) {
+        const items = [
+          ...bad.map((x) => `${x} PROBLEMS`),
+          ...unreadableThreads.map((x) => x.code === 'ETHREADTOOBIG' ? `${x.id} unreadable (too-large)` : `${x.id} unreadable`),
+          ...broken.map((x) => `${x} unparseable`),
+        ];
+        add('verify', 'warn', `${scope}: ${items.join(', ')}`, `iac verify ${bad[0] || unreadableThreads[0]?.id || broken[0]} for details; a tampered thread shows UNVERIFIED posts`);
       } else add('verify', 'ok', `${scope}: signatures and hash chains ok`);
       if (strayThreads.length || strayArchive.length) {
         strayThreads.sort(); strayArchive.sort();
@@ -396,7 +404,7 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
   const fams = cfg.families || {};
   const unmapped = Object.entries(reg).filter(([k, v]) => v?.role !== 'human' && !(fams[k] || []).length).map(([k]) => k);
   const invalidPins = Object.keys(fams).filter((f) => declaredHarness(f, cfg) === 'invalid');
-  const unpinned = Object.keys(reg).filter((k) => reg[k]?.role !== 'human' && (fams[k] || []).length && !declaredHarness(k, cfg));
+  const unpinned = Object.keys(reg).filter((k) => (Object.hasOwn(reg, k) ? reg[k]?.role : null) !== 'human' && (fams[k] || []).length && !declaredHarness(k, cfg));
   if (invalidPins.length) add('families', 'fail', `config.json familyHarness is invalid for ${invalidPins.join(', ')}: no session can attest ${invalidPins.length === 1 ? 'it' : 'them'}`, `iac set-models ${invalidPins[0]} --harness claude-code|codex|antigravity`);
   else if (unmapped.length || unpinned.length) add('families', 'warn', [unmapped.length && `${unmapped.join(', ')} match${unmapped.length === 1 ? 'es' : ''} no model glob (launcher/--as only)`, unpinned.length && `${unpinned.join(', ')} declare${unpinned.length === 1 ? 's' : ''} no harness`].filter(Boolean).join('; '),
     unmapped.length ? `iac set-models ${unmapped[0]} --models '<glob>' --harness claude-code|codex|antigravity` : `iac set-models ${unpinned[0]} --harness claude-code|codex|antigravity`);

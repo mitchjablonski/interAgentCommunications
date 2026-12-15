@@ -482,7 +482,9 @@ export const MAX_TIMER_MS = 2_147_483_647;
 const DRY_RUN_CMDS = new Set(['open', 'post', 'ack']);
 
 function clampTimerMs(ms) {
-  return Math.min(ms, MAX_TIMER_MS);
+  const n = Number(ms);
+  if (Number.isNaN(n) || n <= 0) return 0;
+  return Math.min(n, MAX_TIMER_MS);
 }
 
 function envTimeoutMs(name) {
@@ -490,7 +492,7 @@ function envTimeoutMs(name) {
   if (raw == null || raw === '') return undefined;
   if (!/^\d+$/.test(raw)) return undefined;
   const n = Number(raw);
-  return Number.isSafeInteger(n) && n > 0 ? clampTimerMs(n) : undefined;
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
 export function bodyReadLimit(agora) {
@@ -651,7 +653,7 @@ export async function codexHook(argv, { now, spawn, stdin, schedule } = {}) {
  * no board writes, no stderr, and always exit zero.
  * Mid-turn PreInvocation calls (while a turn's tool loop is active) emit `{}` without re-briefing.
  */
-export async function agyHook(argv, { now, spawn, stdin, schedule } = {}) {
+export async function agyHook(argv, { now, spawn, stdin, schedule, renderBrief = brief } = {}) {
   let receiptStatus = 'failure'; let receiptReason; let receiptEnabled = true; let emitted = false;
   const emit = (obj = {}) => {
     if (emitted) return;
@@ -697,7 +699,7 @@ export async function agyHook(argv, { now, spawn, stdin, schedule } = {}) {
     }
     const project = cwd ? detectProject({ cwd, env: cleanEnv, now, spawn }) : (envVar(cleanEnv, 'PROJECT') || 'global');
     await agora.prepareBoardRead();
-    const line = brief(agora, id.agent, {
+    const line = renderBrief(agora, id.agent, {
       project,
       instance: resolveInstance({ agent: id.agent, project, env: agora.env, session: id.source === 'harness' ? id.session : null }),
     });
