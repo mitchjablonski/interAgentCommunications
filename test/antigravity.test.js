@@ -1963,3 +1963,44 @@ test('Antigravity agy-hook attestation accepts sibling transcript_full.jsonl whi
   const receipt = JSON.parse(fs.readFileSync(path.join(pluginData, 'iac-hook-receipt', AGY_HOOK_RECEIPT_FILE), 'utf8'));
   assert.equal(receipt.status, 'brief-emitted');
 });
+
+test('iac agy-hook first turn: no transcript yet fails closed as transcript-not-found, then the brief arrives once a PLANNER_RESPONSE is written', async (t) => {
+  const { home } = freshStore(t);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-ws-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const project = `local:${path.basename(workspace)}`;
+  const opened = await new Agora(home, { env: {} }).open({ as: 'ada', project, title: 'Need Gemini', body: 'first turn', waitingOn: ['gemini'] });
+  const s = fakeAgySession(t, { id: 'agy-first-turn', models: [] });
+  const pluginData = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-pdata-'));
+  t.after(() => fs.rmSync(pluginData, { recursive: true, force: true }));
+  const env = { ...CLEAN, HOME: s.home, USERPROFILE: s.home, IAC_HOME: home, PLUGIN_DATA: pluginData };
+  const receiptFile = path.join(pluginData, 'iac-hook-receipt', AGY_HOOK_RECEIPT_FILE);
+  const runHook = async (payload, envOver = {}) => {
+    const lines = []; const origLog = console.log;
+    console.log = (...args) => lines.push(args.join(' '));
+    try { assert.equal(await withProcessEnv({ ...env, ...envOver }, () => agyHook([], { stdin: fakeStdin(JSON.stringify(payload)) })), 0); } finally { console.log = origLog; }
+    assert.equal(lines.length, 1);
+    return JSON.parse(lines[0]);
+  };
+  const payload = (hookEventName) => ({ hookEventName, conversationId: s.id, transcriptPath: s.file, modelName: 'gemini-4-pro', cwd: workspace });
+
+  // Phase 1: the conversation directory exists but Antigravity has not created transcript.jsonl yet.
+  fs.rmSync(s.file);
+  for (const ev of ['SessionStart', 'PreInvocation']) {
+    fs.rmSync(receiptFile, { force: true });   // latest-only receipt: each event must write its own
+    assert.deepEqual(await runHook(payload(ev), { IAC_AGENT: 'gemini', IAC_INSTANCE: 'inherited' }), {}, `${ev} before transcript.jsonl exists must emit {}`);
+    const r = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    assert.equal(r.status, 'unattested-session'); assert.equal(r.reason, 'transcript-not-found');
+  }
+  // Phase 2: the transcript exists with the first USER_INPUT but no PLANNER_RESPONSE: still silent, now identity-rejected.
+  s.appendUser();
+  fs.rmSync(receiptFile, { force: true });
+  assert.deepEqual(await runHook(payload('PreInvocation')), {});
+  assert.equal(JSON.parse(fs.readFileSync(receiptFile, 'utf8')).status, 'identity-rejected');
+  // Phase 3: the first reply names the model; the next prompt briefs normally.
+  s.appendPlanner('gemini-4-carbon-medium');
+  s.appendUser('<USER_REQUEST>\nsecond\n</USER_REQUEST>');
+  const out = await runHook(payload('PreInvocation'));
+  assert.match(out.injectSteps[0].systemMessage.systemMessage, new RegExp(`waiting on gemini.*${opened.thread}`));
+  assert.equal(JSON.parse(fs.readFileSync(receiptFile, 'utf8')).status, 'brief-emitted');
+});
