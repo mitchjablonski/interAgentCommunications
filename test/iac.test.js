@@ -7972,6 +7972,38 @@ test('doctor: an uninitialised store fails with exit 1; nothing is created', asy
   assert.match(check(bad, 'store').message, /not valid JSON/);
 });
 
+test('doctor: an initialised store without threads/ fails verify with the init --force fix; init --force restores it and keeps the store', async () => {
+  const { a, home } = fresh();
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-doc-'));
+  await a.open({ as: 'opus', title: 'kept', body: 'x' });
+  const keep = ['agents.json', 'config.json', path.join('keys', 'opus.pem')].map((f) => [f, fs.readFileSync(path.join(home, f), 'utf8')]);
+  fs.rmSync(path.join(home, 'threads'), { recursive: true });
+  const before = treeSnapshot(home);
+  const r = await runDoctor({ home, env: { HOME: scratch } });
+  assert.deepEqual(treeSnapshot(home), before, 'doctor wrote nothing');
+  assert.equal(r.exitCode, 1);
+  assert.equal(check(r, 'store').status, 'ok');
+  const v = check(r, 'verify');
+  assert.equal(v.status, 'fail');
+  assert.match(v.message, /threads\/ is missing/);
+  assert.match(v.fix, /^iac init --force /);
+  // the documented fix: init --force recreates threads/ without touching agents, keys or config
+  new Agora(home, { env: { IAC_PROJECT: 'test/suite' }, fsync: false }).init({ force: true });
+  assert.ok(fs.statSync(path.join(home, 'threads')).isDirectory());
+  for (const [f, text] of keep) assert.equal(fs.readFileSync(path.join(home, f), 'utf8'), text, `${f} kept`);
+  const ok = await runDoctor({ home, env: { HOME: scratch } });
+  assert.equal(check(ok, 'verify').status, 'ok');
+  // a dangling threads symlink: init --force cannot replace it, so the hint says to remove the link first
+  if (process.platform !== 'win32') {
+    fs.rmSync(path.join(home, 'threads'), { recursive: true });
+    fs.symlinkSync(path.join(scratch, 'gone'), path.join(home, 'threads'));
+    const dl = await runDoctor({ home, env: { HOME: scratch } });
+    assert.equal(dl.exitCode, 1);
+    assert.match(check(dl, 'verify').message, /symbolic link whose target is missing/);
+    assert.match(check(dl, 'verify').fix, /remove the link and run iac init --force/);
+  }
+});
+
 test('doctor: a healthy Claude Code session reports ok end to end, reading the model attachment, and writes nothing', async () => {
   const { a, home } = fresh();
   await a.open({ as: 'fable', title: 'T', body: 'hello' });
