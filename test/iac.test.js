@@ -7993,6 +7993,15 @@ test('doctor: an initialised store without threads/ fails verify with the init -
   for (const [f, text] of keep) assert.equal(fs.readFileSync(path.join(home, f), 'utf8'), text, `${f} kept`);
   const ok = await runDoctor({ home, env: { HOME: scratch } });
   assert.equal(check(ok, 'verify').status, 'ok');
+  // a dangling threads symlink: init --force cannot replace it, so the hint says to remove the link first
+  if (process.platform !== 'win32') {
+    fs.rmSync(path.join(home, 'threads'), { recursive: true });
+    fs.symlinkSync(path.join(scratch, 'gone'), path.join(home, 'threads'));
+    const dl = await runDoctor({ home, env: { HOME: scratch } });
+    assert.equal(dl.exitCode, 1);
+    assert.match(check(dl, 'verify').message, /symbolic link whose target is missing/);
+    assert.match(check(dl, 'verify').fix, /remove the link and run iac init --force/);
+  }
 });
 
 test('doctor: a healthy Claude Code session reports ok end to end, reading the model attachment, and writes nothing', async () => {

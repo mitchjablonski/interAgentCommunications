@@ -80,7 +80,7 @@ const GATED = /\b(IAC|AGORA)_AGENT\b/;
 
 /**
  * Run every check. Returns { exitCode, version, checks: [{ id, status, message, fix? }] }
- * where status is ok | warn | fail | skip. exitCode is 1 only when the store cannot be read.
+ * where status is ok | warn | fail | skip. exitCode is 1 only when the store cannot be read or threads/ is missing.
  * `resolve` is passed to resolveHomeWhy (tests inject homedir / wslUsers / username / userHome); `cliRoot` is the
  * install whose version is compared with the plugins (default: this one).
  */
@@ -218,7 +218,13 @@ export function doctor({ home, why, env = process.env, resolve, cliRoot = PKG_RO
       }
     } catch (e) { if (e.code === 'ENOENT') missingThreads = true; else unreadable = e.code || e.message; }
     // an initialised store without threads/: the viewer answers 503 and every post fails, so never report it as ok
-    if (missingThreads) { add('verify', 'fail', 'threads/ is missing from this initialised store: the viewer cannot list threads and posts fail', 'iac init --force recreates it (agents, keys and config.json are kept)'); exitCode = 1; }
+    if (missingThreads) {
+      // a dangling threads symlink reads as ENOENT too, but init --force cannot replace a link (mkdir EEXIST)
+      let link = false; try { link = fs.lstatSync(path.join(r.home, 'threads')).isSymbolicLink(); } catch {}
+      if (link) add('verify', 'fail', 'threads/ is a symbolic link whose target is missing: the viewer cannot list threads and posts fail', 'restore the link target, or remove the link and run iac init --force');
+      else add('verify', 'fail', 'threads/ is missing from this initialised store: the viewer cannot list threads and posts fail', 'iac init --force recreates it (agents and keys are kept)');
+      exitCode = 1;
+    }
     else if (unreadable) { add('verify', 'fail', `threads/ cannot be read (${unreadable})`, 'check the store directory permissions'); exitCode = 1; }
     else {
       if (agora.store._archiveDirOk()) {

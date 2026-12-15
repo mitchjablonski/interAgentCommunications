@@ -67,7 +67,7 @@ off even under your real `HOME`. Through the Codex or Antigravity MCP it says th
 that its harness lines describe the server's environment, not the caller.
 When `PLUGIN_DATA` is set by Antigravity for an installed plugin, `iac agy-hook` writes a latest-only content-free receipt at `$PLUGIN_DATA/iac-hook-receipt/iac-agy-hook-receipt.json` (status `no-payload`, `ignored-event`, `unattested-session`, `identity-rejected`, `brief-empty`, `brief-emitted`, or `failure`, plus optional fixed `reason` on `unattested-session`).
 It exits 1 only when the store cannot be read (`config.json` or `agents.json`
-missing, unparseable or not an object, or `threads/` unreadable) and 0
+missing, unparseable or not an object, or `threads/` unreadable or missing) and 0
 otherwise, whatever the warnings and failures;
 `--json` gives `{ exitCode, version, store, storeSource, checks: [{ id, status, message, fix }] }`.
 
