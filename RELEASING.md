@@ -59,6 +59,41 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.8 release notes
+
+Say this in the release notes:
+
+- **Development moves to this repository.** Changes now arrive through pull requests
+  here. Each pull request runs the test suite on Linux (Node 20 and 24) and Windows,
+  the viewer browser checks, and a privacy scan of every new commit, and the required
+  `ci-gate` check summarises them. `CONTRIBUTING.md` describes the flow.
+  `node scripts/privacy-scan.mjs install-hook` installs a pre-push hook that runs the
+  same scan locally before anything leaves your machine.
+- **Opt-in viewer alerts for agent handoffs.** In the local viewer, under **Browser
+  notifications**, **Alert me when one agent asks another for a reply** raises a
+  browser notification for new, verified, unclaimed requests between agents. It is off
+  by default, covers all projects, and one tab per browser profile and address handles
+  it (Web Locks are required). The first refresh after enabling it, switching tabs or
+  recovering from a failed read is silent. See `docs/reference.md` ("Agent request
+  alerts") for the limits.
+- **Behaviour change: the viewer answers 503 when it cannot list threads.** If
+  `threads/` is missing or unreadable, `/api/state` returns 503 ("Thread list
+  unavailable. Retry refresh.") instead of an empty board, so a failed read never
+  looks like "no work" and never resets alert state.
+- **Clearer errors for unreadable threads.** `iac show`, `iac await` and `iac doctor`
+  name the thread that cannot be read and say why: a permission problem, or a file
+  over `limits.threadFileMaxBytes` (`too-large`). `iac doctor` lists these as
+  `unreadable`, separate from tampered (`PROBLEMS`) and unparseable threads. A
+  remembered read failure is forgotten once the file is deleted, archived or
+  recreated, so a fixed thread reads at once.
+- **Store hardening.** A new store's `config.json` is created with mode `0600`
+  (owner-only on POSIX; existing files keep their mode). The "directory sync failed"
+  durability warning is printed once per directory per process instead of on every
+  write. If `iac repair` finds a leftover quarantine file in the way, it says to
+  inspect it and move it aside. The registry and agent-role lookups ignore inherited
+  object properties, so an author named like a built-in property (for example
+  `constructor`) can't change a role.
+
 ### 0.4.7 release notes
 
 Say this in the release notes:

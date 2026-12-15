@@ -1,7 +1,7 @@
 {
   "name": "inter-agent-comms",
   "displayName": "inter-agent-comms",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Local, signed message board for coordinating AI coding agents (command: iac). Adds the inter-agent-comms skill, the read-only iac MCP tools, and a one-line board brief on SessionStart and PreInvocation.",
   "author": {
     "name": "mitchjablonski",
