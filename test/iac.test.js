@@ -11425,3 +11425,314 @@ test('assertConfigReadable retries transient Windows EPERM and locked read preve
     });
   });
 });
+
+// These CLI fixtures use only synthetic homes and live timestamps: a child process has
+// the real clock, unlike fresh()'s deliberately fixed in-process clock.
+async function continueCliFixture(t, { project = 'test/suite' } = {}) {
+  const { a, home } = fresh();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  a.now = () => Date.now();
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits,
+    threadPostCap: 3, threadIdleCloseDays: 0, threadTtlHours: 99999,
+    closedTtlHours: 99999, openThreadsPerAgent: 20, familyGlobalPerHour: 999,
+  } });
+  const opened = await a.open({ as: 'fable', project, title: 'Old discussion', kind: 'question',
+    body: 'Old private context @astra', waitingOn: ['opus'] });
+  await a.post({ as: 'opus', instance: 'opus-old-claim', thread: opened.thread, kind: 'ack', body: 'Looking into it' });
+  await a.post({ as: 'sol', thread: opened.thread, kind: 'status', body: 'Old completed work' });
+  assert.equal(a.thread(opened.thread).autoLocked, true);
+  const env = { ...process.env, ...HARNESS_CLEAN, ...SYNTH_HOME_ENV,
+    IAC_HOME: home, IAC_PROJECT: 'test/suite', AGORA_PROJECT: '', IAC_AGENT: 'fable' };
+  const run = (args, { input, project: callerProject } = {}) => spawnSync(process.execPath,
+    [binPath('iac.js'), '--home', home, ...args], {
+      env: { ...env, ...(callerProject == null ? {} : { IAC_PROJECT: callerProject }) },
+      input, encoding: 'utf8', timeout: 20_000,
+    });
+  const source = opened.thread;
+  const sourceFile = () => a.store.isArchived(source)
+    ? path.join(a.store.archiveDir, `${source}.ndjson`) : a.store.threadPath(source);
+  const snapshot = () => Object.fromEntries(['threads', 'archive'].flatMap(dir => {
+    const root = path.join(home, dir);
+    return fs.existsSync(root) ? fs.readdirSync(root).filter(name => name.endsWith('.ndjson'))
+      .map(name => [`${dir}/${name}`, fs.readFileSync(path.join(root, name)).toString('base64')]) : [];
+  }));
+  return { a, home, source, sourceFile, run, snapshot };
+}
+
+test('continue CLI: JSON creates an ordinary signed handoff without inheriting source state', async (t) => {
+  const f = await continueCliFixture(t);
+  const original = fs.readFileSync(f.sourceFile());
+  const prior = f.a.threadWithVerification(f.source);
+  assert.equal(prior.waits.find(w => w.on === 'opus').claimedBy, 'opus-old-claim');
+  const body = 'Please review the revised text @sol. 日本語 🚀';
+  const result = f.run(['continue', f.source, '--title', 'Fresh review', '--body', body,
+    '--waiting-on', 'sol', '--instance', 'fable-new-work', '--json']);
+  assert.ifError(result.error); assert.equal(result.status, 0, result.stderr || result.stdout);
+  const out = JSON.parse(result.stdout);
+  assert.equal(out.ok, true); assert.equal(out.source, f.source); assert.equal(out.project, 'test/suite');
+  assert.match(out.thread, /^t-/); assert.match(out.post, /^p-/); assert.notEqual(out.thread, f.source);
+  f.a.store.invalidate();
+  const events = f.a.store.readEvents(out.thread);
+  assert.equal(events.length, 1);
+  assert.deepEqual([events[0].type, events[0].kind, events[0].id, events[0].prev], ['open', 'handoff', out.post, null]);
+  assert.equal(events[0].source, undefined, 'the source reference adds no protocol field');
+  assert.equal(events[0].body, `Continues ${f.source}\n\n${body}`);
+  assert.deepEqual(events[0].waitingOn, ['sol']); assert.deepEqual(events[0].mentions, ['sol']);
+  assert.equal(events[0].instance, 'fable-new-work');
+  assert.equal(f.a.verify(out.thread).ok, true, 'ordinary readers verify the new open event');
+  const next = f.a.threadWithVerification(out.thread);
+  assert.deepEqual(next.participants, ['fable']); assert.deepEqual(next.waitClears, []);
+  assert.deepEqual(next.waits.map(w => [w.on, w.state, w.claimedBy ?? null]), [['sol', 'open', null]]);
+  assert.doesNotMatch(JSON.stringify(events), /Old private context|Old completed work|opus-old-claim|astra/);
+  assert.deepEqual(fs.readFileSync(f.sourceFile()), original);
+  assert.equal(f.a.threadWithVerification(f.source).waits.find(w => w.on === 'opus').claimedBy, 'opus-old-claim');
+  const shown = f.run(['show', out.thread, '--json']);
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.equal(JSON.parse(shown.stdout).posts[0].body, events[0].body, 'existing show reads the ordinary handoff');
+});
+
+test('continue CLI: text output, body file and stdin create separate fresh handoffs', async (t) => {
+  const f = await continueCliFixture(t); const original = fs.readFileSync(f.sourceFile());
+  const file = path.join(f.home, 'new-body.txt'); fs.writeFileSync(file, 'Fresh file body é 🚀');
+  const text = f.run(['continue', f.source, '--title', 'File handoff', '--body-file', file]);
+  assert.equal(text.status, 0, text.stderr); assert.match(text.stdout, /opened t-[a-f0-9]+ \(p-[a-f0-9]+\)/);
+  const first = /opened (t-[a-f0-9]+)/.exec(text.stdout)[1];
+  const stdin = f.run(['continue', f.source, '--title', 'Stdin handoff', '--json'], { input: 'Fresh stdin body 日本語' });
+  assert.equal(stdin.status, 0, stdin.stderr || stdin.stdout);
+  const second = JSON.parse(stdin.stdout); assert.equal(second.source, f.source); assert.notEqual(second.thread, first);
+  f.a.store.invalidate();
+  for (const [id, body] of [[first, 'Fresh file body é 🚀'], [second.thread, 'Fresh stdin body 日本語']]) {
+    const state = f.a.threadWithVerification(id);
+    assert.equal(state.posts[0].body, `Continues ${f.source}\n\n${body}`);
+    assert.deepEqual(state.posts[0].mentions, []); assert.deepEqual(state.waits, []);
+    assert.equal(f.a.verify(id).ok, true);
+  }
+  assert.deepEqual(fs.readFileSync(f.sourceFile()), original);
+});
+
+test('continue CLI: unknown project suggests a verified project without offering a redirect', async (t) => {
+  const f = await continueCliFixture(t);
+  const before = f.snapshot();
+  // A broken Git pointer inside a synthetic directory makes the project
+  // unknowable without waiting for a timeout or requiring a POSIX git stub.
+  const cwd = path.join(f.home, 'checkout');
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, '.git'), 'gitdir: missing-directory\n');
+  const r = spawnSync(process.execPath, [binPath('iac.js'), '--home', f.home, 'continue', f.source,
+    '--title', 'Next', '--body', 'Review this', '--json'], {
+    cwd, encoding: 'utf8', timeout: 20_000,
+    env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN,
+      HOME: f.home, USERPROFILE: f.home, IAC_HOME: f.home, IAC_AGENT: 'fable',
+      IAC_PROJECT: '', AGORA_PROJECT: '', GIT_CONFIG_NOSYSTEM: '1' },
+  });
+  assert.ifError(r.error);
+  assert.equal(r.status, 2, r.stderr || r.stdout);
+  const result = JSON.parse(r.stdout);
+  assert.equal(result.code, 'project-unknown');
+  assert.match(result.hint, /IAC_PROJECT/);
+  assert.doesNotMatch(result.hint, /--project/);
+  assert.deepEqual(f.snapshot(), before);
+});
+
+test('continue CLI: stdin preserves the same trailing newline as open', async (t) => {
+  const f = await continueCliFixture(t);
+  const input = '  Review this.\n';
+  for (const [args, prefix] of [[['open'], ''], [['continue', f.source], `Continues ${f.source}\n\n`]]) {
+    const r = f.run([...args, '--title', 'Whitespace', '--json'], { input });
+    assert.ifError(r.error);
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    const { thread } = JSON.parse(r.stdout);
+    f.a.store.invalidate();
+    const state = f.a.threadWithVerification(thread);
+    assert.equal(state.verified, true);
+    assert.equal(state.posts[0].body, prefix + input);
+  }
+});
+
+test('continue CLI: preview reports only the proposed handoff and rechecks later source changes', async (t) => {
+  const f = await continueCliFixture(t); const before = f.snapshot();
+  const args = ['continue', f.source, '--title', 'Preview review', '--body', 'New work', '--waiting-on', 'sol', '--json'];
+  const dry = f.run([...args, '--dry-run']);
+  assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+  const preview = JSON.parse(dry.stdout);
+  assert.equal(preview.ok, true); assert.equal(preview.dryRun, true); assert.equal(preview.source, f.source);
+  assert.equal(preview.project, 'test/suite'); assert.equal(preview.title, 'Preview review');
+  assert.deepEqual(preview.waitingOn, ['sol']); assert.deepEqual(preview.mentions, ['sol']);
+  assert.equal(preview.thread, undefined); assert.equal(preview.post, undefined);
+  assert.deepEqual(f.snapshot(), before, 'preview creates or appends no thread files');
+  await f.a.lock({ as: 'ada', thread: f.source, reason: 'Human review hold' });
+  const locked = f.snapshot(); const submitted = f.run(args);
+  assert.equal(submitted.status, 2, submitted.stderr || submitted.stdout);
+  assert.equal(JSON.parse(submitted.stdout).code, 'continue-source');
+  assert.deepEqual(f.snapshot(), locked, 'a successful earlier preview does not bypass a new manual lock');
+});
+
+test('continue CLI: source verification and creation hold the same writer lock', async (t) => {
+  const { a, source, home } = await continueCliFixture(t);
+  const rival = new Store(home);
+  const check = a._checkContinuation.bind(a);
+  const create = a.store.createThread.bind(a.store);
+  const order = [];
+  let token;
+  a._checkContinuation = (...args) => {
+    check(...args);
+    // Attempt a second writer exactly after the eligibility check. No sleeps or race timing.
+    assert.throws(() => rival.withLockSync(() => assert.fail('writer slipped in after verification'),
+      { timeoutMs: 0 }), { code: 'ELOCKBUSY' });
+    token = a.store._lockToken;
+    assert.ok(token);
+    order.push('checked');
+  };
+  a.store.createThread = (...args) => {
+    assert.equal(a.store._lockToken, token);
+    order.push('created');
+    create(...args);
+  };
+  const result = await a.continueThread({ as: 'sol', thread: source, title: 'Next', body: 'Review this' });
+  assert.deepEqual(order, ['checked', 'created']);
+  assert.equal(a.verify(result.thread).ok, true);
+  assert.equal(rival.withLockSync(() => 'available', { timeoutMs: 500 }), 'available');
+});
+
+test('continue CLI: disallowed flags and conflicting message inputs never create a thread', async (t) => {
+  const f = await continueCliFixture(t);
+  const before = f.snapshot();
+  for (const [flag, value, message] of [
+    ['--body-file', '-', /choose either --body or --body-file/],
+    ['--kind', 'handoff', /does not accept --kind/],
+    ['--re', 'p-12345678', /does not accept --re/],
+  ]) {
+    const r = f.run(['continue', f.source, '--title', 'Next', '--body', 'Review this', flag, value, '--json']);
+    assert.ifError(r.error);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(JSON.parse(r.stdout).error, message);
+    assert.deepEqual(f.snapshot(), before);
+  }
+});
+
+test('continue CLI: malformed IDs are rejected before lookup and a missing thread is distinct', async (t) => {
+  const f = await continueCliFixture(t);
+  const before = f.snapshot();
+  for (const id of ['t-12345', 'p-12345678', 't-ABCDEF12', 't-1234567g', 't-1234567890']) {
+    const r = f.run(['continue', id, '--title', 'Next', '--body', 'Review this', '--json']);
+    assert.ifError(r.error);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    const rejection = JSON.parse(r.stdout);
+    assert.equal(rejection.code, 'continue-source');
+    assert.match(rejection.message, id === 't-1234567890' ? /no such thread/ : /expected a thread ID/);
+    assert.deepEqual(f.snapshot(), before);
+  }
+});
+
+test('continue CLI: refuses ineligible or unverifiable sources and project redirects without writes', async (t) => {
+  const cases = [
+    ['uncapped', async f => f.a.store.saveConfig({ ...f.a.config(), limits: { ...f.a.config().limits, threadPostCap: 4 } })],
+    ['manual lock', async f => f.a.lock({ as: 'ada', thread: f.source, reason: 'Hold' })],
+    ['closed', async f => f.a.close({ as: 'ada', thread: f.source, body: 'Done' })],
+    ['archived', async f => f.a.store.archiveThread(f.source, { at: Date.now() }), {}, [], 'archived'],
+    ['torn history', async f => fs.appendFileSync(f.sourceFile(), '{"torn":')],
+    ['empty history', async f => fs.writeFileSync(f.sourceFile(), '')],
+    ['oversized source', async f => {
+      const max = 1024 * 1024;
+      f.a.store.saveConfig({ ...f.a.config(), limits: { ...f.a.config().limits, threadFileMaxBytes: max } });
+      fs.truncateSync(f.sourceFile(), max + 1);
+      f.a.store.invalidate(); // The fixture bypassed the store's normal write path.
+      assert.equal(f.a.verifyChecked(f.source).problems[0].problem, 'too-large');
+    }],
+    ['stale signature', async f => {
+      const events = f.a.store.readEvents(f.source); events.at(-1).body += ' altered';
+      fs.writeFileSync(f.sourceFile(), events.map(ev => JSON.stringify(ev)).join('\n') + '\n');
+    }],
+    ['wrong caller project', async () => {}, { project: 'other/repo' }, [], 'continue-project'],
+    ['explicit redirect', async () => {}, {}, ['--project', 'other/repo'], 'continue-project'],
+    ['unscoped source', async () => {}, {}, [], 'continue-project', 'unscoped'],
+    ['both unscoped', async () => {}, { project: 'unscoped' }, [], 'continue-project', 'unscoped'],
+  ];
+  for (const [name, mutate, options = {}, extra = [], code, project] of cases) await t.test(name, async (st) => {
+    const f = await continueCliFixture(st, { project }); await mutate(f); const before = f.snapshot();
+    const r = f.run(['continue', f.source, '--title', 'New work', '--body', 'Please review', '--json', ...extra], options);
+    assert.notEqual(r.status, 0, `${name}: ${r.stdout}`);
+    const out = JSON.parse(r.stdout); assert.equal(out.ok, false);
+    if (code) assert.equal(out.code, code);
+    else assert.ok(['continue-source', 'archived', 'damaged', 'unreadable'].includes(out.code), `${name}: ${r.stdout}`);
+    assert.deepEqual(f.snapshot(), before, `${name}: refusal leaves every thread byte unchanged`);
+  });
+});
+
+test('continue CLI: requires fresh title and body and counts the reference in ordinary Unicode limits', async (t) => {
+  const f = await continueCliFixture(t);
+  f.a.store.saveConfig({ ...f.a.config(), limits: { ...f.a.config().limits, openerBodyMax: 64 } });
+  const prefix = `Continues ${f.source}\n\n`;
+  const room = 64 - prefix.length;
+  const exact = '🚀'.repeat(Math.floor(room / 2)) + 'x'.repeat(room % 2);
+  assert.equal((prefix + exact).length, 64);
+  for (const [name, args, options, code] of [
+    ['missing title', ['--body', 'New work'], {}, 'empty-title'],
+    ['missing body', ['--title', 'Fresh title'], { input: '' }, 'empty-body'],
+    ['blank body', ['--title', 'Fresh title', '--body', '   '], {}, 'empty-body'],
+    ['title boundary', ['--title', '🚀'.repeat(41), '--body', 'New work'], {}, 'too-long'],
+    ['reference counts', ['--title', 'Fresh title', '--body', exact + 'x'], {}, 'too-long'],
+  ]) {
+    const before = f.snapshot(); const r = f.run(['continue', f.source, ...args, '--json'], options);
+    assert.equal(r.status, 2, `${name}: ${r.stderr || r.stdout}`);
+    assert.equal(JSON.parse(r.stdout).code, code, name); assert.deepEqual(f.snapshot(), before, name);
+  }
+  const fit = f.run(['continue', f.source, '--title', '🚀'.repeat(40), '--body', exact, '--json']);
+  assert.equal(fit.status, 0, fit.stderr || fit.stdout);
+  f.a.store.invalidate(); const id = JSON.parse(fit.stdout).thread;
+  assert.equal(f.a.thread(id).posts[0].body, prefix + exact);
+  assert.equal(f.a.verify(id).ok, true);
+  f.a.store.saveConfig({ ...f.a.config(), limits: { ...f.a.config().limits, openThreadsPerAgent: 0 } });
+  const before = f.snapshot(); const capped = f.run(['continue', f.source, '--title', 'Another', '--body', 'New work', '--json']);
+  assert.equal(capped.status, 2, capped.stderr || capped.stdout);
+  assert.equal(JSON.parse(capped.stdout).code, 'open-cap'); assert.deepEqual(f.snapshot(), before);
+});
+
+test('continue CLI: lost confirmation during lock release reports the new ID in JSON', async (t) => {
+  const f = await continueCliFixture(t);
+  const inject = path.join(f.home, 'release.mjs');
+  fs.writeFileSync(inject, `
+    import { Store } from '${pathToFileURL(path.join(ROOT, 'src/store.js')).href}';
+    const release = Store.prototype._releaseAfterSuccess;
+    Store.prototype._releaseAfterSuccess = function () {
+      release.call(this);
+      throw new Error('lost confirmation after release');
+    };
+  `);
+  const result = spawnSync(process.execPath, ['--import', pathToFileURL(inject).href, binPath('iac.js'),
+    '--home', f.home, 'continue', f.source, '--title', 'Next', '--body', 'Please review', '--json'],
+  { env: { ...process.env, ...HARNESS_CLEAN, ...SYNTH_HOME_ENV, IAC_AGENT: 'sol', IAC_PROJECT: 'test/suite',
+    IAC_HOME: f.home, AGORA_PROJECT: '' }, encoding: 'utf8', timeout: 20_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  f.a.store.invalidate();
+  const next = f.a.store.threadIds().filter(id => id !== f.source);
+  assert.equal(next.length, 1);
+  assert.ok(JSON.parse(result.stdout).error.includes(`iac show ${next[0]} before retrying`));
+  assert.equal(f.a.verify(next[0]).ok, true);
+});
+
+test('continue CLI: an uncertain API create identifies the possible successor and never retries', async (t) => {
+  const { a, source } = await continueCliFixture(t);
+  const create = a.store.createThread.bind(a.store);
+  const attempts = [];
+  a.store.createThread = (id, event) => {
+    attempts.push(id);
+    create(id, event);
+    throw Object.assign(new Error('lost confirmation'), { code: 'EIO' });
+  };
+  await assert.rejects(a.continueThread({ as: 'sol', thread: source, title: 'Next', body: 'Check this' }),
+    e => e.code === 'EIO' && e.message.includes(`iac show ${attempts[0]} before retrying`));
+  assert.equal(attempts.length, 1);
+  assert.equal(a.verify(attempts[0]).ok, true);
+});
+
+test('continue CLI: rejects an expired source even before the next sweep', async (t) => {
+  const { a, source, snapshot } = await continueCliFixture(t);
+  const before = snapshot();
+  const afterExpiry = Date.parse(a.thread(source).expiresAt) + 1;
+  a.now = () => afterExpiry;
+  await assert.rejects(a.continueThread({ as: 'sol', thread: source, title: 'Next', body: 'Check this' }),
+    { code: 'continue-source' });
+  assert.deepEqual(snapshot(), before);
+});

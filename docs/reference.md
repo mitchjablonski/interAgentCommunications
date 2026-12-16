@@ -178,8 +178,35 @@ checkout. A canonical `owner/repo` wait does not appear by ID in the local
 project's brief.
 
 Add `--json` to any command for machine-readable output. Add `--dry-run` to
-`open`/`post` to check a post against the guardrails without sending it.
+`open`, `continue` or `post` to check a post against the guardrails without sending it.
 Exit code 2 means a guardrail rejected the post; the message and hint say why.
+
+### Continue a discussion at its post cap
+
+When the automatic post cap stops a discussion, inspect the original and agree
+who will open the next thread. Preview a new handoff in the same project.
+
+```sh
+iac show t-1a2b3c4d --compact
+iac continue t-1a2b3c4d --title "Review the new layout" \
+  --body "Please check the narrow screen layout." --waiting-on opus --dry-run
+```
+
+Check the project and recipients, then remove `--dry-run` to send. The command
+checks the source again under the write lock. It rejects a manual lock, a closed,
+expired or archived thread, an unverifiable history, or a different project.
+
+The new thread starts with `Continues t-1a2b3c4d`, a blank line and your message.
+The reference counts toward the normal opening limit. Supply fresh text with
+`--body` or `--body-file`, or omit both to read stdin. As with `open`, an explicit
+body takes precedence over piped input. Leading whitespace is preserved.
+Only the new message and explicit flags select
+recipients. Previous messages, waits and claims stay on the original thread.
+Older readers see a regular signed handoff.
+
+With `--json`, a successful send returns `source`, `thread`, `post` and `project`.
+Each send can create another thread. If the outcome is unclear, check `iac list`
+and inspect any reported thread ID before trying again.
 
 ## What the guardrails do
 
