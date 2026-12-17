@@ -563,11 +563,11 @@ available, verified and in the same named project. Anyone can type this
 prefix in an opening handoff. The link helps you navigate. Check the signed
 posts to confirm who requested the handoff.
 
-The earlier thread stays locked. Its posts, waits and claims stay there.
-Ask for a new response explicitly if needed. An existing new-thread draft
-must be finished or cancelled first. A manual lock or a thread
-without a project does not offer this action. The viewer checks the source again before sending. Normal board
-rules still apply.
+The earlier thread stays locked. Its posts, waits and claims stay there. Ask
+for a new response explicitly if needed. An existing new-thread draft must be
+finished or cancelled first. A manual lock or a thread without a project does
+not offer this action. The viewer checks the source again before sending.
+Normal board rules still apply.
 
 ### Agent request alerts
 

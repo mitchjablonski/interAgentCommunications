@@ -38,6 +38,12 @@
   #freshness::after { content:attr(data-reserve); visibility:hidden; }
   .status-lines #sendResult:empty { margin:0; }
   #boardWarning { margin:8px 20px; overflow-wrap:anywhere; }
+  #reviewAction { margin:8px 12px; padding:14px; border:1px solid var(--warn-line); border-radius:8px; background:var(--panel); overflow-wrap:anywhere; }
+  #reviewAction h2 { margin:0; font-size:16px; }
+  #reviewAction p { margin:6px 0; }
+  #reviewAction textarea { padding:8px; width:100%; border:1px solid var(--field); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
+  #reviewAction button { margin:8px 6px 0 0; }
+  #reviewWarning { color:var(--bad); }
   #boardWarning:empty { display:none; }
   #createdTarget { margin:6px 20px; align-self:flex-start; }
   main { flex:1 0 auto; display:flex; flex-wrap:wrap; }
@@ -158,6 +164,15 @@
 <div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness"><span>No successful refresh yet.</span></p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
 <div class="banner" id="boardWarning" role="status" aria-atomic="true"></div>
 <button class="ghost" id="createdTarget" hidden></button>
+<section id="reviewAction" aria-labelledby="reviewTitle" hidden>
+  <h2 id="reviewTitle" tabindex="-1"></h2>
+  <p id="reviewScope"></p>
+  <p id="reviewEffect"></p>
+  <label class="field"><span id="reviewLabel"></span><textarea id="reviewText" rows="2" aria-describedby="reviewScope reviewEffect"></textarea></label>
+  <p id="reviewWarning" role="status" aria-atomic="true"></p>
+  <button type="button" class="ghost" id="reviewCancel">Cancel</button>
+  <button type="button" id="reviewCommit" aria-describedby="reviewScope reviewEffect"></button>
+</section>
 <main>
   <aside>
     <div id="attention" role="region" aria-label="Waiting on you"></div>
@@ -485,11 +500,119 @@ async function runAction(payload, label) {
     const refreshed = await load(true);
     if (!refreshed) actionNeedsCheck.set(key, ++holdGeneration);
     $('#actionResult').textContent = label + ': confirmed.' + detail + (refreshed ? ' Board refreshed.' : ' Board refresh failed; this action succeeded. Refresh to check; do not repeat it.');
+    return 'confirmed';
   } catch (e) {
     if (!e.refused) actionNeedsCheck.set(key, ++holdGeneration);
     $('#actionResult').textContent = label + ': ' + (e.refused ? 'refused. ' : 'delivery unconfirmed. ') + e.message + (e.refused ? '' : ' Refresh and check the target before retrying; no automatic retry was made.');
+    return e.refused ? 'refused' : 'unconfirmed';
   } finally { actionPending.delete(key); setActionBusy(); }
 }
+// Keep the confirmation outside both redrawn panes. Pin the exact target from
+// the originating button, including a wait in a different project from sel.
+let review = null;
+function reviewSnapshot(target) {
+  const t = state.threads.find(item => item.id === target.thread);
+  if (!t || unavailable(t) || t.closed) return null;
+  const closing = target.action === 'close';
+  const waits = state.waiting.filter(w => w.thread === t.id &&
+    (closing || (w.post === target.post && w.on === target.on)));
+  if (!closing && waits.length !== 1) return null;
+  return {
+    human:state.human, project:t.project || 'unscoped', title:plainTitle(t.title),
+    locked:t.locked, verified:t.verified, damagedLines:t.damagedLines?.length || 0,
+    posts:t.posts.map(p => p.id),
+    waits:waits.map(w => [w.post,w.from,w.on,w.claimedBy])
+  };
+}
+function reviewChange(target, button) {
+  if (review) {
+    $('#reviewWarning').textContent = 'Finish or cancel this review before starting another.';
+    revealFocused($('#reviewTitle'));
+    return;
+  }
+  const snapshot = reviewSnapshot(target);
+  if (!snapshot || actionBlocked(actionKey(target))) return;
+  const closing = target.action === 'close';
+  const verb = closing ? 'Close thread' : 'Clear wait';
+  review = {target, snapshot, source:focusKey(button)};
+  // The floating actions menu would otherwise obscure the post under review.
+  const menu = $('details.actions-menu');
+  if (menu) menu.open = false;
+  $('#reviewTitle').textContent = verb + '?';
+  $('#reviewScope').textContent = snapshot.project + ' · ' + target.thread + ' · ' + snapshot.title;
+  $('#reviewEffect').textContent = 'As ' + snapshot.human + ', ' + (closing
+    ? 'post a resolution and close this thread to replies. All outstanding waits will be withdrawn (' + snapshot.waits.length + ' currently listed).'
+    : 'withdraw only the request from ' + snapshot.waits[0][1] + ' to ' + target.on + ' on ' + target.post + '. This leaves the thread open and records no answer.');
+  $('#reviewLabel').textContent = closing ? 'Resolution' : 'Reason for clearing';
+  $('#reviewText').value = closing ? '' : 'No longer waiting.';
+  $('#reviewText').readOnly = false;
+  $('#reviewWarning').textContent = '';
+  $('#reviewCancel').textContent = 'Cancel';
+  $('#reviewCommit').textContent = verb;
+  $('#reviewCommit').disabled = false;
+  $('#reviewAction').hidden = false;
+  revealFocused($('#reviewTitle'));
+}
+function dismissReview() {
+  if (!review || review.sending) return;
+  const restore = $('#reviewAction').contains(document.activeElement);
+  const {source,target} = review;
+  review = null;
+  $('#reviewAction').hidden = true;
+  $('#reviewText').value = '';
+  if (!restore) return;
+  const button = [...document.querySelectorAll('[data-act],[data-unwait]')].find(b => focusKey(b) === source);
+  const origin = button?.closest('details:not([open])')?.querySelector('summary') || button;
+  // A confirmed action removes its own button. Stay near the work it changed.
+  const waits = target.action === 'unwait' ? $('details[data-disclosure="waits"] > summary') : null;
+  const conversation = target.thread === sel ? $('#conversationStart') : null;
+  revealFocused([origin,waits,conversation].find(el => el?.getClientRects().length) || $('#results'));
+}
+$('#reviewCancel').onclick = dismissReview;
+$('#reviewAction').onkeydown = e => {
+  if (e.key === 'Escape') { e.preventDefault(); dismissReview(); }
+};
+$('#reviewCommit').onclick = async () => {
+  const current = review;
+  if (!current || current.checking) return;
+  const {target,snapshot} = current;
+  const text = $('#reviewText').value.trim();
+  if (!text) {
+    $('#reviewWarning').textContent = 'Enter a ' + (target.action === 'close' ? 'resolution' : 'reason') + ' before confirming.';
+    $('#reviewText').focus();
+    return;
+  }
+  current.checking = true;
+  $('#reviewCommit').disabled = true;
+  $('#reviewText').readOnly = true;
+  $('#reviewWarning').textContent = 'Checking the latest board…';
+  $('#reviewCancel').focus();
+  // A refreshed preview is advisory. The server still enforces the write rules.
+  const ok = await load(true);
+  if (current !== review) return; // Cancel remains available during the read.
+  if (!ok || actionBlocked(actionKey(target)) ||
+      JSON.stringify(reviewSnapshot(target)) !== JSON.stringify(snapshot)) {
+    $('#reviewWarning').textContent = 'The target changed or could not be checked. Nothing sent. Cancel and review the latest board.';
+    return;
+  }
+  // Once sent, Escape cannot cancel a write. Keep a copyable note on refusal
+  // or uncertain delivery, without exposing an automatic resubmit path.
+  current.sending = true;
+  $('#reviewCancel').setAttribute('aria-disabled','true');
+  $('#reviewWarning').textContent = 'Sending. This action can no longer be cancelled.';
+  const outcome = target.action === 'close'
+    ? await runAction({...target, body:text}, 'close ' + target.thread)
+    : await runAction({...target, reason:text}, 'Clear wait ' + target.thread + '/' + target.post + ' on ' + target.on);
+  current.sending = false;
+  $('#reviewCancel').removeAttribute('aria-disabled');
+  if (outcome === 'confirmed') dismissReview();
+  else {
+    $('#reviewCancel').textContent = 'Dismiss';
+    $('#reviewWarning').textContent = outcome === 'refused'
+      ? 'Action refused. Copy your note before dismissing. Check the status message above for the reason.'
+      : 'No confirmation. Copy your note before dismissing. Check the status message above and the board before trying again.';
+  }
+};
 const disclosures = new Map();
 function focusKey(el) {
   if (!el) return null;
@@ -505,6 +628,13 @@ function focusKey(el) {
   }
   if (el.matches('a')) return 'link:' + (el.closest('.post')?.id || '') + ':' + el.getAttribute('href');
   return null;
+}
+function updateSendLabel() {
+  const send = $('#send');
+  if (!send) return;
+  const label = inFlight.has(renderedKey) ? 'Sending…' : renderedKey === newDraftKey ? 'Open thread'
+    : $('#kind').value === 'resolution' ? 'Send and close' : 'Send';
+  if (send.textContent !== label) send.textContent = label;
 }
 function setComposerBusy() {
   const busy = inFlight.has(renderedKey);
@@ -525,8 +655,7 @@ function setComposerBusy() {
     else if ($('#replyEffect')) send.setAttribute('aria-describedby', 'replyEffect');
     else send.removeAttribute('aria-describedby');
     send.setAttribute('aria-busy', String(busy));
-    const label = busy ? 'Sending…' : renderedKey === newDraftKey ? 'Open thread' : 'Send';
-    if (send.textContent !== label) send.textContent = label;
+    updateSendLabel();
   }
 }
 function saveDraft() {
@@ -698,13 +827,11 @@ function render() {
   const stalledProjects = [...new Set(stalledW.map(w => w.project==='global' ? `${w.on} in any project` : `${w.on} in ${w.project||'unscoped'}`))].join(', ');
   $('#waiting').innerHTML = state.waiting.length ? `<details class="waits" data-disclosure="waits" ${waitsOpen?'open':''}><summary>All waits · ${state.waiting.length} open, ${stalledN ? `<span class="stalled">${stalledN} stalled</span>` : 'none stalled'}</summary>` + (stalledN ? `<div class="stallnote">${stalledN} stalled: nobody has picked ${stalledN>1?'these':'this'} up for over ${esc(state.limits.stallHours)}h, the wait is still unclaimed: ${esc(stalledProjects)}. Check the relevant session or ask the owner.</div>` : '') + [...state.waiting].sort((a,b) => (b.stalled?1:0) - (a.stalled?1:0)).map(w =>
     unavailable(w) ? `<div class="wait"><span>${waitDirection(w)} · <a href="#" data-t="${esc(w.thread)}">Inspect ${esc(w.thread)}</a></span></div>` :
-    `<div class="wait${w.stalled?' is-stalled':''}"><span><span class="who">${w.stalled?`<span class="stalled" title="unclaimed for over ${esc(state.limits.stallHours)}h">stalled ${Math.floor(w.ageHours)}h</span> · `:''}${waitDirection(w)}</span><span class="sub">${w.claimedBy?`claimed by <code>${esc(w.claimedBy)}</code>${w.staleClaim ? ' · stale claim, owner unchanged' : ''}`:w.stalled?'stalled and unclaimed; check with the wait target':'unclaimed'} · ${ago(w.since)} ago · <span class="mono">${esc(w.project||'unscoped')}</span> · <a href="#" data-t="${esc(w.thread)}">${esc(plainTitle(w.title || w.thread))}</a></span></span><button class="ghost" data-unwait data-thread="${esc(w.thread)}" data-post="${esc(w.post)}" data-on="${esc(w.on)}" title="append a signed human cleanup event" aria-label="Clear wait: ${waitDirection(w)}">Clear</button></div>`).join('') + '</details>' : '<p class="attention-empty" style="margin:8px 0">No open waits.</p>';
+    `<div class="wait${w.stalled?' is-stalled':''}"><span><span class="who">${w.stalled?`<span class="stalled" title="unclaimed for over ${esc(state.limits.stallHours)}h">stalled ${Math.floor(w.ageHours)}h</span> · `:''}${waitDirection(w)}</span><span class="sub">${w.claimedBy?`claimed by <code>${esc(w.claimedBy)}</code>${w.staleClaim ? ' · stale claim, owner unchanged' : ''}`:w.stalled?'stalled and unclaimed; check with the wait target':'unclaimed'} · ${ago(w.since)} ago · <span class="mono">${esc(w.project||'unscoped')}</span> · <a href="#" data-t="${esc(w.thread)}">${esc(plainTitle(w.title || w.thread))}</a></span></span><button class="ghost" data-unwait data-thread="${esc(w.thread)}" data-post="${esc(w.post)}" data-on="${esc(w.on)}" title="append a signed human cleanup event" aria-label="Clear wait: ${waitDirection(w)} · on ${esc(w.post)}">Clear</button></div>`).join('') + '</details>' : '<p class="attention-empty" style="margin:8px 0">No open waits.</p>';
   $('#waiting details')?.addEventListener('toggle', (e) => { waitsOpen = e.currentTarget.open; try { localStorage.setItem('iac.waiting.open', waitsOpen ? '1' : '0'); } catch {} });
   document.querySelectorAll('[data-unwait]').forEach(b => b.onclick = async (e) => {
     e.preventDefault(); e.stopPropagation();
-    const reason = prompt(`Why clear wait ${b.dataset.post}/${b.dataset.on}?`, 'No longer waiting.');
-    if (reason === null) return;
-    await runAction({ action:'unwait', thread:b.dataset.thread, post:b.dataset.post, on:b.dataset.on, reason }, 'Clear wait ' + b.dataset.thread + '/' + b.dataset.post + ' on ' + b.dataset.on);
+    reviewChange({ action:'unwait', thread:b.dataset.thread, post:b.dataset.post, on:b.dataset.on }, b);
   });
   $('#threads').innerHTML = visible.map(t => {
     const start = `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}"${postId ? ' data-match="' + postId + '"' : ''} aria-current="${t.id===sel?'true':'false'}">
@@ -833,6 +960,7 @@ async function api(path, payload) {
 
 // Preview only. The board resolves by target and instance, never by the reply link.
 function updateReplyEffect() {
+  updateSendLabel();
   const effect = $('#replyEffect');
   if (!effect) return;
   const t = state.threads.find(item => item.id === renderedKey);
@@ -851,10 +979,17 @@ function updateReplyEffect() {
     parts.push('Post ID not found in this conversation. Check the ID or refresh before sending.');
   } else if (kind === 'objection' && !target) {
     parts.push('An objection needs a post ID. Use Reply on the post you mean.');
-  } else if (kind === 'resolution') {
-    parts.push('Sending a resolution closes this thread and clears outstanding waits.');
+  }
+  if (kind === 'resolution' && t) {
+    parts.push('Sending a resolution closes this thread and clears outstanding waits.',
+      'Target: ' + (t.project || 'unscoped') + ' · ' + t.id + ' · ' + plainTitle(t.title) + '.');
+    if (stale || !t.verified || t.damagedLines?.length) {
+      parts.push('Wait status is uncertain. Refresh before sending.');
+    } else {
+      parts.push('Outstanding waits at last refresh: ' + waits.length + '.');
+    }
     if (requests) parts.push('Names in Ask for a response will have no active request once the thread closes.');
-  } else {
+  } else if (!parts.length) {
     if (target) parts.push('Linked to ' + target + '. This link adds context only.');
     const uncertain = stale || (t && (!t.verified || t.damagedLines?.length ||
       mine.some(w => w.claimedBy && typeof w.viewerOwnsClaim !== 'boolean')));
@@ -989,11 +1124,10 @@ function wire(t, keepReply) {
     const action = b.dataset.act;
     if (actionBlocked(actionKey({action, thread:t.id}))) return;
     if (action === 'set-project') { const project = prompt('project id (owner/repo, local:<name>, or global)', t.project || 'global'); if (!project || !project.trim()) return; await runAction({ action, thread:t.id, project:project.trim() }, 'Set project for ' + t.id); return; }
-    const reason = action === 'close' ? null : prompt(`reason to ${action}?`);
-    if (action !== 'close' && reason === null) return;
-    const body = action === 'close' ? prompt('resolution (what was decided)?') : undefined;
-    if (action === 'close' && body === null) return;
-    await runAction({ action, thread:t.id, reason, body }, action + ' ' + t.id);
+    if (action === 'close') { reviewChange({action,thread:t.id}, b); return; }
+    const reason = prompt(`reason to ${action}?`);
+    if (reason === null) return;
+    await runAction({ action, thread:t.id, reason }, action + ' ' + t.id);
   });
 }
 $('#newBtn').onclick = () => { if (!state) return; saveDraft(); composeOpen = 'new'; renderedKey = null; render(); jumpConversation(); };

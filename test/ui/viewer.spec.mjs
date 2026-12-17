@@ -1015,15 +1015,29 @@ for (const width of [320, 1280]) test('keyboard handoff draft and cancellation a
 
 for (const width of [320, 768, 1280]) test('accessibility and overflow at ' + width, async ({ page, board }) => {
   await page.setViewportSize({ width, height: 900 }); await ready(page, board);
-  const states = ['conversation', 'new-draft', 'recovery'];
+  const states = ['conversation', 'close-review', 'new-draft', 'recovery'];
   const violations = [];
   const overflows = [];
   for (const state of states) {
-    if (state === 'new-draft') await page.locator('#newBtn').click();
+    if (state === 'close-review') {
+      await openThreadActions(page);
+      await page.locator('[data-act=close]').click();
+      await expect(page.locator('#reviewTitle')).toBeFocused();
+      await expect(page.locator('details.actions-menu')).toHaveJSProperty('open', false);
+    }
+    if (state === 'new-draft') {
+      await page.locator('#reviewCancel').click();
+      await page.locator('#newBtn').click();
+    }
     if (state === 'recovery') await recover(page);
     const { overflow, results } = await captureAccessibility(page, width, state);
     overflows.push({ state, overflow });
     violations.push(...results.violations.map(v => ({ state, ...v })));
+    if (state === 'close-review') {
+      const obscuredSignatures = results.incomplete.filter(rule => rule.id === 'color-contrast')
+        .flatMap(rule => rule.nodes).filter(node => node.target.some(selector => String(selector).includes('.sig')));
+      expect.soft(obscuredSignatures, 'Signature contrast must be measurable during review').toEqual([]);
+    }
     const obscuredStatus = results.incomplete
       .filter(rule => rule.id === 'color-contrast')
       .flatMap(rule => rule.nodes)
@@ -1422,6 +1436,183 @@ test('signature explanation keeps disclosure and keyboard focus through refresh'
   await expect(page.locator('#kind')).toHaveAccessibleName(/message type|post kind/i);
 });
 
+test('close names the target and consequence, cancels by keyboard and preserves an unsent reply', async ({page,board}) => {
+  await ready(page,board);
+  const writes = [];
+  page.on('request', r => { if (r.url().endsWith('/api/action')) writes.push(r.postDataJSON()); });
+  await page.locator('#body').fill('Unsent reply survives close');
+  await openThreadActions(page);
+  const close = page.locator('[data-act=close]');
+  await close.click();
+  await expect(page.locator('#reviewTitle')).toBeFocused();
+  await expect(page.locator('#reviewScope')).toContainText('example/widget-demo');
+  await expect(page.locator('#reviewScope')).toContainText(board.main);
+  await expect(page.locator('#reviewEffect')).toContainText('All outstanding waits will be withdrawn (1 currently listed)');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('details.actions-menu summary')).toBeFocused();
+  await expect(page.locator('#body')).toHaveValue('Unsent reply survives close');
+  await openThreadActions(page);
+  await close.click();
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('#reviewText')).toBeFocused();
+  expect(writes).toEqual([]);
+  await page.locator('#reviewText').fill('Synthetic decision');
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('#actionResult')).toContainText('Board refreshed.');
+  expect(writes).toEqual([{action:'close',thread:board.main,body:'Synthetic decision'}]);
+  await expect(page.locator('#conversationStart')).toBeFocused();
+  await expect(page.locator('#send')).toHaveCount(0);
+  await expect(await recover(page)).toHaveValue(/Unsent reply survives close/);
+});
+
+test('resolution names the selected thread even outside the project filter', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  await page.locator('#proj').selectOption('example/other');
+  await page.locator('#kind').selectOption('resolution');
+  const send = page.locator('#send');
+  await expect(send).toHaveAccessibleName('Send and close');
+  await expect(send).toHaveAccessibleDescription(/closes this thread and clears outstanding waits/);
+  const effect = page.locator('#replyEffect');
+  await expect(effect).toContainText('example/widget-demo · ' + board.main + ' · Display name decision');
+  await expect(effect).toContainText('Outstanding waits at last refresh: 1');
+  await page.locator('#body').fill('Pending decision.');
+  await page.clock.fastForward(16000);
+  await expect(effect).toContainText('Wait status is uncertain');
+  await expect(effect).not.toContainText('Outstanding waits at last refresh');
+  await refreshSignals(page);
+  await expect(effect).toContainText('Outstanding waits at last refresh: 1');
+  await page.locator('#kind').selectOption('answer');
+  await expect(send).toHaveAccessibleName('Send');
+  await expect(effect).not.toContainText('closes this thread');
+  expect(board.a.thread(board.main).closed).toBe(false);
+});
+
+test('a plain post invalidates a close review without changing the wait', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  await openThreadActions(page);
+  await page.locator('[data-act=close]').click();
+  await page.locator('#reviewText').fill('Keep my decision');
+  const before = board.a.threadWithVerification(board.main);
+  board.tick();
+  await board.a.post({as:'alex',thread:board.main,kind:'status',body:'More context from a bystander.'});
+  expect(board.a.threadWithVerification(board.main).waits).toEqual(before.waits);
+  const writes = [];
+  page.on('request', r => { if (r.method() === 'POST') writes.push(r.url()); });
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('#reviewWarning')).toContainText('Nothing sent');
+  await expect(page.locator('#reviewText')).toHaveValue('Keep my decision');
+  expect(writes).toEqual([]);
+});
+
+test('Clear selects one recipient when a single post asks two people', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  board.tick();
+  const {thread,post} = await board.a.open({as:'builder',project:'example/other',kind:'question',
+    title:'Two recipients',body:'Please both review.',waitingOn:['reviewer','alex']});
+  await refreshSignals(page);
+  await page.locator('details[data-disclosure="waits"] summary').click();
+  await page.locator('[data-unwait][data-post="'+post+'"][data-on="alex"]').click();
+  await expect(page.locator('#reviewEffect')).toContainText('from builder to alex on ' + post);
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('#actionResult')).toContainText('confirmed.');
+  const result = board.a.threadWithVerification(thread);
+  expect(result.verified).toBe(true);
+  expect(result.waits).toHaveLength(2);
+  expect(result.waits).toContainEqual(expect.objectContaining({post,on:'alex',state:'cleared'}));
+  expect(result.waits).toContainEqual(expect.objectContaining({post,on:'reviewer',state:'open'}));
+});
+
+for (const change of ['verification', 'damage']) test('close detects changed ' + change + ' with identical post and wait IDs', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  await openThreadActions(page);
+  await page.locator('[data-act=close]').click();
+  await page.locator('#reviewText').fill('Review before closing');
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch(), state = await response.json();
+    const t = state.threads.find(t => t.id === board.main);
+    if (change === 'verification') t.verified = false;
+    else t.damagedLines = [{line:3,reason:'invalid-json'}];
+    await route.fulfill({response,json:state});
+  }, {times:1});
+  let writes = 0;
+  page.on('request', r => { if (r.method() === 'POST') writes++; });
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('#reviewWarning')).toContainText('Nothing sent');
+  await expect(page.locator('#reviewText')).toHaveValue('Review before closing');
+  await expect(page.locator('#reviewCommit')).toBeDisabled();
+  expect(writes).toBe(0);
+});
+
+test('a new claim or failed read blocks close without sending or discarding the resolution', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  let writes = 0;
+  page.on('request', r => { if (r.url().endsWith('/api/action')) writes++; });
+  for (const changed of [false,true]) {
+    await openThreadActions(page);
+    await page.locator('[data-act=close]').click();
+    await page.locator('#reviewText').fill('Pending review');
+    if (changed) {
+      board.tick();
+      await board.a.post({thread:board.main,as:'reviewer',kind:'ack',body:'Claim before confirmation'});
+    } else {
+      await page.route('**/api/state', route => route.fulfill({status:503,body:'Unavailable'}), {times:1});
+    }
+    await page.locator('#reviewCommit').click();
+    await expect(page.locator('#reviewWarning')).toContainText('Nothing sent');
+    await expect(page.locator('#reviewText')).toHaveValue('Pending review');
+    await expect(page.locator('#reviewCommit')).toBeDisabled();
+    await page.locator('#reviewCancel').click();
+  }
+  expect(writes).toBe(0);
+});
+
+for (const status of [400,422,503]) test('unconfirmed or refused close keeps a copyable note at HTTP ' + status, async ({page,board}) => {
+  await ready(page,board);
+  let writes = 0;
+  await page.route('**/api/action', route => {
+    writes++;
+    return route.fulfill({status,contentType:'application/json',body:'{"error":"Synthetic failure"}'});
+  });
+  await openThreadActions(page);
+  await page.locator('[data-act=close]').click();
+  await page.locator('#reviewText').fill('Preserve this resolution');
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('#reviewWarning')).toContainText(status === 503 ? 'No confirmation. Copy your note' : 'Action refused. Copy your note');
+  await expect(page.locator('#actionResult')).toContainText(status === 503 ? 'delivery unconfirmed' : 'refused');
+  await expect(page.locator('#reviewText')).toHaveValue('Preserve this resolution');
+  await expect(page.locator('#reviewCommit')).toBeDisabled();
+  await page.locator('#reviewCancel').click();
+  await expect(page.locator('[data-act=close]')).toHaveAttribute('aria-disabled', String(status === 503));
+  expect(writes).toBe(1);
+});
+
+test('cancelling during the confirmation read prevents a late write', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  await openThreadActions(page);
+  await page.locator('[data-act=close]').click();
+  await page.locator('#reviewText').fill('Do not send');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let writes = 0;
+  page.on('request', r => { if (r.url().endsWith('/api/action')) writes++; });
+  await page.route('**/api/state', async route => { await gate; await route.continue(); }, {times:1});
+  const pending = page.waitForRequest('**/api/state');
+  await page.locator('#reviewCommit').click();
+  await pending;
+  try { await page.locator('#reviewCancel').click(); }
+  finally { release(); }
+  await expect(page.locator('#freshness')).not.toContainText('Refreshing');
+  await expect(page.locator('#reviewAction')).toBeHidden();
+  await expect(page.locator('#send')).toBeVisible();
+  expect(writes).toBe(0);
+});
+
 test('fresh wait disclosure and quiet default preserve a visible cross-project clear', async ({ page, board }) => {
   await page.clock.install();
   await ready(page, board);
@@ -1447,11 +1638,17 @@ test('fresh wait disclosure and quiet default preserve a visible cross-project c
   await refresh(page);
   await expect(allWaits).toHaveJSProperty('open', true);
   await expect(clear).toBeVisible();
-  await expect(clear).toHaveAccessibleName('Clear wait: Next action: You (alex) · Requested by: builder');
+  await expect(clear).toHaveAccessibleName(/^Clear wait: Next action: You \(alex\) · Requested by: builder · on p-[0-9a-f]+$/);
   const post = await clear.getAttribute('data-post');
   expect(post).toBeTruthy();
-  page.once('dialog', dialog => dialog.accept('Synthetic cross-project request is no longer needed.'));
   await clear.click();
+  await expect(page.locator('#reviewScope')).toContainText('example/other');
+  await expect(page.locator('#reviewScope')).toContainText(board.other);
+  await expect(page.locator('#reviewEffect')).toContainText('from builder to alex on ' + post);
+  await page.locator('#reviewText').fill('Synthetic cross-project request is no longer needed.');
+  await refresh(page);
+  await expect(page.locator('#reviewText')).toHaveValue('Synthetic cross-project request is no longer needed.');
+  await page.locator('#reviewCommit').click();
   await expect(page.locator('#actionResult')).toContainText('Clear wait ' + board.other + '/' + post + ' on alex: confirmed.');
   await expect(clear).toHaveCount(0);
   await expect(page.locator('#attention [data-t="' + board.other + '"]')).toHaveCount(0);
@@ -2223,3 +2420,43 @@ for (const status of ['unreadable','damaged']) {
     expect(results.violations).toEqual([]);
   });
 }
+
+test('clearing a wait by keyboard restores focus on cancel and stays with the waits after confirming', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  board.tick();
+  const {post} = await board.a.open({as:'builder',project:'example/other',kind:'question',
+    title:'Focus target',body:'Please review.',waitingOn:['reviewer']});
+  await refreshSignals(page);
+  const summary = page.locator('details[data-disclosure="waits"] > summary');
+  await summary.click();
+  const clear = page.locator('[data-unwait][data-post="' + post + '"]');
+  await clear.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#reviewTitle')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(clear).toBeFocused();
+  await page.keyboard.press('Enter');
+  await page.locator('#reviewCommit').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#actionResult')).toContainText('Board refreshed.');
+  await expect(clear).toHaveCount(0);
+  await expect(summary).toBeFocused();
+});
+
+test('clearing the last wait on the selected thread keeps focus in its conversation', async ({page,board}) => {
+  await ready(page,board);
+  await page.locator('details[data-disclosure="waits"] > summary').click();
+  while (await page.locator('[data-unwait]:not([data-thread="' + board.main + '"])').count()) {
+    const before = await page.locator('[data-unwait]').count();
+    await page.locator('[data-unwait]:not([data-thread="' + board.main + '"])').first().click();
+    await page.locator('#reviewCommit').click();
+    await expect(page.locator('[data-unwait]')).toHaveCount(before - 1);
+    await expect(page.locator('#reviewAction')).toBeHidden();
+  }
+  await expect(page.locator('[data-unwait]')).toHaveCount(1);
+  await page.locator('[data-unwait]').click();
+  await page.locator('#reviewCommit').click();
+  await expect(page.locator('[data-unwait]')).toHaveCount(0);
+  await expect(page.locator('#conversationStart')).toBeFocused();
+});
