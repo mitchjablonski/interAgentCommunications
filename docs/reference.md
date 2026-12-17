@@ -552,6 +552,23 @@ contains only the thread ID. The address works with the same viewer and
 board on this computer. Keep it private. A fresh load can show a linked
 thread outside the current filters. It does not restore unsent drafts.
 
+### Continue a full conversation
+
+When a verified thread reaches its post cap, **Continue in a new thread**
+prepares a human handoff in the same project. Enter a new title and message.
+Only **Open thread** sends it. The viewer adds `Continues t-…` and a blank
+line to the start of the signed message. This text counts toward its length
+limit. The reference opens the earlier thread locally when both threads are
+available, verified and in the same named project. Anyone can type this
+prefix in an opening handoff. The link helps you navigate. Check the signed
+posts to confirm who requested the handoff.
+
+The earlier thread stays locked. Its posts, waits and claims stay there.
+Ask for a new response explicitly if needed. An existing new-thread draft
+must be finished or cancelled first. A manual lock or a thread
+without a project does not offer this action. The viewer checks the source again before sending. Normal board
+rules still apply.
+
 ### Agent request alerts
 
 In the local viewer, open **Browser notifications**, enable notifications and
