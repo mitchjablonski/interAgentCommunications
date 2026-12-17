@@ -10015,7 +10015,7 @@ test('idle: closing or resolving your own idle thread at the cap is always allow
 
 test('viewer: the open count excludes idle threads even when they are shown', async () => {
   const html = fs.readFileSync(path.join(ROOT, 'src', 'viewer.html'), 'utf8');
-  assert.match(html, /visible\.filter\(t=>!t\.closed&&!t\.idle\)\.length\} open/);
+  assert.match(html, /visible\.filter\(t=>!t\.closed&&!t\.idle&&!unavailable\(t\)\)\.length\} open/);
   assert.match(html, /idle`:''\} · agents:/);
 });
 

@@ -18,6 +18,242 @@ async function pauseBoardClock(page) {
   await page.clock.pauseAt(start + 60_000);
 }
 
+// Simulate the API's placeholder, never filesystem permissions on the runner.
+// The real read-error response shape is covered by test/unreadable-thread.test.js.
+async function maskThread(page, id, reason = 'EACCES') {
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    state.waiting = state.waiting.filter(w => w.thread !== id);
+    state.threads = state.threads.map(t => t.id !== id ? t : {
+      id, status:'unreadable', title:'(unreadable thread)', project:'unscoped',
+      created:null, opener:null, expiresAt:null, lastActivity:'1970-01-01T00:00:00.000Z',
+      idle:false, closed:false, participants:[], posts:[], damagedLines:[{kind:'read-error', reason}],
+    });
+    await route.fulfill({ response, json:state });
+  });
+}
+
+test('unavailable threads stay out of open counts and never discard a draft', async ({ page, board }) => {
+  await pauseBoardClock(page);
+  await page.setViewportSize({width:320,height:780});
+  await ready(page,board);
+  await page.locator('#body').fill('Keep this until access returns');
+  await maskThread(page,board.main);
+  await refresh(page);
+  await expect(page.locator('#boardWarning')).toContainText('1 thread unavailable across all projects');
+  await expect(page.locator('#meta')).toContainText('1 open');
+  await expect(page.locator('#conversationStart')).toContainText(board.main);
+  await expect(page.locator('#view')).toContainText('iac verify ' + board.main);
+  await expect(page.locator('#view')).not.toContainText(/1970|Invalid Date|opened by/);
+  await expect(page.locator('#view .compose,#view [data-act]')).toHaveCount(0);
+  await expect(page.locator('#threads [data-t="'+board.main+'"] .sig')).toHaveCount(0);
+  await page.locator('#proj').selectOption('example/other');
+  await expect(page.locator('#boardWarning')).toContainText(board.main);
+  await expect(page.locator('#threads [data-t="'+board.main+'"]')).toHaveCount(0);
+  await expect(await recover(page)).toHaveValue(/Keep this until access returns/);
+  await page.locator('#proj').selectOption('all');
+  await page.locator('#search').fill(board.main);
+  await expect(page.locator('#threads .thread-button')).toHaveCount(1);
+  await expect(page.locator('#meta')).toContainText('0 open');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.unroute('**/api/state');
+  await refresh(page);
+  await expect(page.locator('#boardWarning')).toBeEmpty();
+  await expect(page.locator('#body')).toHaveValue('Keep this until access returns');
+});
+
+test('an oversized placeholder cannot release an uncertain send', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  await page.route('**/api/post', route => route.abort());
+  await page.locator('#body').fill('Did this land?');
+  await page.locator('#send').click();
+  await expect(page.locator('#sendResult')).toContainText('unconfirmed');
+  await maskThread(page,board.main,'ETHREADTOOBIG');
+  await refresh(page);
+  await expect(page.locator('#view')).toContainText('larger than the configured limit');
+  await page.unroute('**/api/state');
+  await page.clock.fastForward(4000);
+  await expect(page.locator('#send')).toBeDisabled();
+  await expect(page.locator('#body')).toHaveValue('Did this land?');
+  await refresh(page);
+  await expect(page.locator('#send')).toBeEnabled();
+});
+
+test('per-post Reply links context, preserves the draft and leaves another agent’s wait alone', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  const reply = page.getByRole('button',{name:/Reply to builder on p-/});
+  const id = await reply.getAttribute('data-reply-post');
+  await page.locator('#body').fill('A note for @builder');
+  await reply.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#body')).toBeFocused();
+  await expect(page.locator('#body')).toHaveValue('A note for @builder');
+  await expect(page.locator('#re')).toHaveValue(id);
+  await expect(page.locator('#replyEffect')).toContainText('Linked to ' + id);
+  await expect(page.locator('#replyEffect')).toContainText('mention alone');
+  await expect(page.locator('#replyEffect')).toContainText('add names in Ask for a response');
+  await page.locator('#wo').fill('builder');
+  await expect(page.locator('#replyEffect')).toContainText('requesting a reply');
+  await page.locator('#wo').fill('');
+  await refresh(page);
+  await expect(page.locator('#re')).toHaveValue(id);
+  await page.locator('#send').click();
+  await expect(page.locator('#sendResult')).toContainText('Post sent');
+  await expect(page.locator('.post a[href="#post-'+id+'"]')).toHaveText('re ' + id);
+  await expect(page.locator('.thread-waits li')).toContainText('Open Next action: reviewer');
+  await expect(page.locator('#replyEffect')).toHaveText('This reply leaves requests for other agents open.');
+});
+
+test('the preview distinguishes a claim, an answer by status and closing the thread', async ({page,board}) => {
+  await ready(page,board);
+  await page.locator('#threads [data-t="'+board.other+'"]').click();
+  const effect = page.locator('#replyEffect');
+  await expect(effect).toHaveText('If accepted, this answers 1 request for you.');
+  await page.locator('#kind').selectOption('ack');
+  await expect(effect).toContainText('1 request for you. An answer is still due.');
+  await page.locator('#wo').fill('builder');
+  await page.locator('#kind').selectOption('resolution');
+  await expect(effect).toContainText('closes this thread');
+  await expect(effect).toContainText('no active request');
+  await page.locator('#wo').fill('');
+  await page.locator('#kind').selectOption('status');
+  await expect(effect).toContainText('this status counts as an answer to 1 request');
+  await page.locator('#body').fill('Tuesday works.');
+  await page.locator('#send').click();
+  await expect(page.locator('.thread-waits li')).toContainText('Answered');
+  await expect(effect).toBeEmpty();
+});
+
+test('recipient controls precede Send and a new thread explains how to ask', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await page.setViewportSize({width:320,height:780});
+  await ready(page,board);
+  await page.locator('#body').focus();
+  for (const selector of ['#kind','#wo','#send']) {
+    await page.keyboard.press('Tab');
+    await expect(page.locator(selector)).toBeFocused();
+  }
+  await page.locator('#newBtn').click();
+  await page.locator('#body').fill('Please check this @reviewer');
+  const effect = page.locator('#replyEffect');
+  await expect(effect).toContainText('mention alone');
+  await expect(effect).toContainText('add names in Ask for a response');
+  await page.locator('#wo').fill('reviewer');
+  await expect(effect).toHaveText('You are requesting a reply from the listed recipients.');
+});
+
+test('incomplete history keeps surviving requests visible without Clear or Reply', async ({page,board}) => {
+  await ready(page,board);
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    const t = state.threads.find(t => t.id === board.other);
+    Object.assign(t,{status:'damaged',verified:false,damagedLines:[{kind:'missing-open'}]});
+    for (const w of state.waiting) if (w.thread === board.other) w.status = 'damaged';
+    await route.fulfill({response,json:state});
+  });
+  await refresh(page);
+  await expect(page.locator('#attention')).toContainText('Incomplete history');
+  await expect(page.locator('#waiting [data-thread="'+board.other+'"][data-unwait]')).toHaveCount(0);
+  await page.locator('#attention [data-t="'+board.other+'"]').click();
+  await expect(page.locator('#view')).toContainText('opening event is missing');
+  await expect(page.locator('#view .post')).toHaveCount(1);
+  await expect(page.locator('.thread-waits li')).toContainText('Incomplete history');
+  await expect(page.locator('#send,[data-reply-post]')).toHaveCount(0);
+});
+
+test('a lost create response stays on hold when its new thread cannot be read', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  let created;
+  await page.route('**/api/open', async route => {
+    const response = await route.fetch();
+    created = (await response.json()).thread;
+    await route.abort();
+  });
+  await page.locator('#newBtn').click();
+  await page.locator('#title').fill('Synthetic lost response');
+  await page.locator('#body').fill('Did this create a thread?');
+  await page.locator('#send').click();
+  await expect(page.locator('#sendResult')).toContainText('unconfirmed');
+  expect(created).toBeTruthy();
+  await maskThread(page,created);
+  await refresh(page);
+  await expect(page.locator('#refreshResult')).toContainText('remain on hold');
+  await expect(page.locator('#send')).toBeDisabled();
+  await page.unroute('**/api/state');
+  await refresh(page);
+  await expect(page.locator('#send')).toBeEnabled();
+  await expect(page.locator('#threads [data-t="'+created+'"]')).toHaveCount(1);
+});
+
+test('an acknowledgment from this viewer still allows an answer from this viewer', async ({page,board}) => {
+  await ready(page,board);
+  await page.locator('#threads [data-t="'+board.other+'"]').click();
+  await page.locator('#kind').selectOption('ack');
+  await page.locator('#body').fill('Taking this.');
+  await page.locator('#send').click();
+  await expect(page.locator('#sendResult')).toContainText('Post sent');
+  await expect(page.locator('.thread-waits li')).toContainText('Claimed');
+  await page.locator('#kind').selectOption('answer');
+  await expect(page.locator('#replyEffect')).toContainText('answers 1 request');
+});
+
+test('a different claimant cannot be answered via the Reply link', async ({page,board}) => {
+  await ready(page,board);
+  await board.a.post({as:'alex',thread:board.other,kind:'ack',body:'Taking this.',instance:'alex-elsewhere'});
+  await refresh(page);
+  await page.locator('#threads [data-t="'+board.other+'"]').click();
+  await page.getByRole('button',{name:/Reply to builder on p-/}).click();
+  await expect(page.locator('#replyEffect')).toContainText('only be answered by their owner');
+  await expect(page.locator('#replyEffect')).not.toContainText('answers 1 request');
+});
+
+test('another owner of the first request blocks ack even with a later open request', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  board.tick();
+  await board.a.post({as:'alex',thread:board.other,kind:'ack',body:'I own this.',instance:'alex-elsewhere'});
+  board.tick();
+  await board.a.post({as:'reviewer',thread:board.other,kind:'question',body:'A second request.',waitingOn:['alex']});
+  await refresh(page);
+  await page.locator('#threads [data-t="'+board.other+'"]').click();
+  await expect(page.locator('.thread-waits li')).toHaveCount(2);
+  const effect = page.locator('#replyEffect');
+  await expect(effect).toContainText('answers 1 request');
+  await page.locator('#kind').selectOption('ack');
+  await page.locator('#body').fill('I can take this.');
+  await expect(effect).toContainText('acknowledgment would be refused');
+  await expect(effect).not.toContainText('claims or keeps');
+  await page.locator('#send').click();
+  await expect(page.locator('#err')).toContainText('REJECTED (claimed)');
+  await expect(page.locator('#body')).toHaveValue('I can take this.');
+});
+
+test('a paused composer retires the old count until refreshed and retains the draft', async ({page,board}) => {
+  await pauseBoardClock(page);
+  await ready(page,board);
+  await page.locator('#threads [data-t="'+board.other+'"]').click();
+  const effect = page.locator('#replyEffect');
+  await expect(effect).toContainText('answers 1 request');
+  await page.locator('#body').fill('Still composing');
+  board.tick();
+  await board.a.post({as:'reviewer',thread:board.other,kind:'question',body:'Another question.',waitingOn:['alex']});
+  await page.clock.fastForward(16000);
+  await expect(effect).toContainText('Wait status is uncertain');
+  await expect(effect).not.toContainText('answers 1 request');
+  await refresh(page);
+  await expect(effect).toContainText('answers 2 requests');
+  await expect(page.locator('#body')).toHaveValue('Still composing');
+  await page.locator('[data-disclosure="reply-options"] summary').click();
+  await page.locator('#re').fill('p-unknown');
+  await expect(effect).toContainText('Post ID not found');
+  await expect(effect).not.toContainText('Linked to');
+});
+
 test('loading, failure, retry; project/search scope and idle visibility', async ({ page, board }) => {
   let release; const gate = new Promise(r => release = r);
   await page.route('**/api/state', async route => { await gate; await route.fulfill({ status: 503, body: 'Synthetic outage' }); });
@@ -94,7 +330,38 @@ for(const width of [320,1280]) test('keyboard jump and results targets are unobs
       JSON.stringify({sourceSHA:process.env.VIEWER_SOURCE_SHA,...geometry},null,2));
     await page.screenshot({path:path.join(curated,name+'.png')});
     expect.soft(geometry.insideViewport,'Focused target center must be inside the viewport').toBe(true);
-    expect.soft(geometry.unobscured,'Focused target must remain visible above sticky content').toBe(true);
+    expect.soft(geometry.unobscured,'Focused target must remain unobscured').toBe(true);
+  }
+});
+
+for (const width of [900, 1280]) test('board status and linked posts clear the toolbar at ' + width, async ({page, board}) => {
+  await page.setViewportSize({width, height:420});
+  await pauseBoardClock(page);
+  await ready(page, board);
+  // Follow an actual wait link. Native fragment jumps bypass revealFocused().
+  const link = page.locator('.thread-waits a').first();
+  const target = await link.getAttribute('href');
+  expect(target).toMatch(/^#post-p-/);
+  await link.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => new URL(page.url()).hash).toBe(target);
+  await expect(page.locator(target + ' .h')).toBeInViewport({ratio:1});
+  const post = await page.locator(target + ' .h').boundingBox();
+  const toolbar = await page.locator('header').boundingBox();
+  expect(post.y).toBeGreaterThanOrEqual(toolbar.y + toolbar.height);
+
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#conversationStart')).toBeFocused();
+  await recover(page);
+  await expect(page.locator('#draftExport')).toBeFocused();
+  // Scroll back to the actual board status, as a user checking the refresh time would.
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+  await page.locator('#meta').evaluate(el => el.scrollIntoView({block:'start'}));
+  const header = await page.locator('header').boundingBox();
+  for (const id of ['meta', 'freshness']) {
+    await expect(page.locator('#' + id)).toBeInViewport();
+    const status = await page.locator('#' + id).boundingBox();
+    expect(status.y, id).toBeGreaterThanOrEqual(header.y + header.height);
   }
 });
 
@@ -442,6 +709,11 @@ for (const width of [320, 768, 1280]) test('accessibility and overflow at ' + wi
       JSON.stringify({ sourceSHA:process.env.VIEWER_SOURCE_SHA, state, width, overflow:overflows.at(-1).overflow, violations: results.violations, incomplete: results.incomplete }, null, 2));
     await page.screenshot({ path: path.join(curated, 'viewer-' + width + '-' + state + '.png'), fullPage: true });
     violations.push(...results.violations.map(v => ({ state, ...v })));
+    const obscuredStatus = results.incomplete
+      .filter(rule => rule.id === 'color-contrast')
+      .flatMap(rule => rule.nodes)
+      .filter(node => node.target.some(selector => selector === '#meta' || selector === '#freshness'));
+    expect.soft(obscuredStatus, state + ': status contrast must be measurable').toEqual([]);
   }
   expect(violations, 'Exact violations retained; this is not a compliance claim').toEqual([]);
   expect(overflows.filter(v=>v.overflow)).toEqual([]);
@@ -1090,10 +1362,12 @@ test('unverified and damaged requests stay silent even after verification recove
     await route.fulfill({response,json:state});
   });
   await refreshSignals(page);
-  await expect(page.locator('#threads [data-t="'+damaged.thread+'"]')).toContainText('damaged');
+  const summary = page.locator('#threads [data-t="'+damaged.thread+'"] .m');
+  await expect(summary).toHaveText('Unavailable · ' + damaged.thread);
+  expect(await signals(page)).toEqual([]);
   await page.unroute('**/api/state');
   await refreshSignals(page);
-  await expect(page.locator('#threads [data-t="'+damaged.thread+'"]')).not.toContainText('damaged');
+  await expect(summary).toContainText('1 post');
   expect(await signals(page)).toEqual([]);
   await syntheticRequest(board);
   await refreshSignals(page);
@@ -1564,3 +1838,27 @@ test('viewer body isolates unmatched bidi overrides so adjacent posts stay reada
   expect(info.probeAlpha.left).toBeLessThan(info.probeBeta.left);
   expect(info.probeBeta.left).toBeLessThan(info.probeNum.left);
 });
+
+for (const status of ['unreadable','damaged']) {
+  test(status + ' thread view is one accessible block with accurate wording', async ({page,board}) => {
+    await page.route('**/api/state', async route => {
+      const response = await route.fetch();
+      const state = await response.json();
+      const t = state.threads.find(x => x.id === board.main);
+      Object.assign(t, status === 'damaged'
+        ? {status,verified:false,damagedLines:[{kind:'missing-open'}]}
+        : {status,verified:false,posts:[],waits:[],title:'(unreadable thread)',damagedLines:[{kind:'read-error',reason:'EACCES'}]});
+      await route.fulfill({response,json:state});
+    });
+    await page.goto(board.url);
+    await page.locator('#threads [data-t="' + board.main + '"]').click();
+    await expect(page.locator('#conversationStart')).toContainText('Thread unavailable');
+    await expect(page.locator('.conv-body')).toHaveCount(1);
+    await expect(page.locator('.conv-body .banner').first()).toContainText(status === 'damaged'
+      ? 'Any visible history or waits may be incomplete.' : 'Its history and waits could not be loaded.');
+    await expect(page.locator('.post')).toHaveCount(status === 'damaged' ? board.a.thread(board.main).posts.length : 0);
+    await expect(page.locator('#boardWarning')).not.toBeEmpty();
+    const results = await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
+    expect(results.violations).toEqual([]);
+  });
+}
