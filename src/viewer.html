@@ -32,6 +32,10 @@
   .status-lines { padding:0 20px; font-size:12px; color:var(--muted); }
   .status-lines > * { margin:4px 0; }
   .status-lines #actionResult:empty { display:none; }
+  /* Changing focus on pointer down must not move the target before pointer up. */
+  #freshness { display:grid; grid-template-columns:minmax(0,1fr); }
+  #freshness span, #freshness::after { grid-area:1 / 1; }
+  #freshness::after { content:attr(data-reserve); visibility:hidden; }
   .status-lines #sendResult:empty { margin:0; }
   #boardWarning { margin:8px 20px; overflow-wrap:anywhere; }
   #boardWarning:empty { display:none; }
@@ -147,10 +151,10 @@
 <header>
   <h1>inter-agent-comms</h1>
   <label for="proj"><span class="sr-only">Project (thread results)</span><select disabled id="proj" title="Project filter for thread results"></select></label>
-  <label class="search" for="search"><span class="sr-only">Search thread results</span><input id="search" disabled type="search" placeholder="Search threads" autocomplete="off"></label>
+  <label class="search" for="search"><span class="sr-only">Search titles, projects, people or IDs</span><input id="search" disabled type="search" placeholder="Search threads or paste an ID" autocomplete="off"></label>
   <span class="head-end"><a href="#conversationStart" id="jumpConversation">Go to conversation</a><button class="ghost" id="refreshBtn" title="Refresh / retry: reload the board and release checked holds">Refresh</button><button class="primary" id="newBtn" disabled>New thread</button></span>
 </header>
-<div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness">No successful refresh yet.</p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
+<div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness"><span>No successful refresh yet.</span></p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
 <div class="banner" id="boardWarning" role="status" aria-atomic="true"></div>
 <button class="ghost" id="createdTarget" hidden></button>
 <main>
@@ -160,7 +164,7 @@
     <section aria-labelledby="results">
       <div class="list-head"><h2 id="results" tabindex="-1">All threads</h2><label title="Threads quiet for threadIdleCloseDays with no wait"><input type="checkbox" id="showidle" disabled> Show quiet</label><button type="button" class="ghost list-toggle" id="listToggle" aria-controls="threads" aria-expanded="true">Hide thread list</button></div>
       <ul class="tl" id="threads"></ul>
-      <p class="scope" style="margin:6px 8px 0">Project and search apply to thread results only. Waits always span all projects.</p>
+      <p class="scope" style="margin:6px 8px 0">Search titles, projects, people or IDs. Exact IDs take priority. Filters affect results only. Waits always span all projects.</p>
     </section>
     <div class="nav-foot">
       <div id="waiting"></div>
@@ -180,7 +184,18 @@
 <script nonce="__IAC_SCRIPT_NONCE__">
 const $ = (s, r=document) => r.querySelector(s);
 const NONCE = '__IAC_NONCE__';   // minted per server start; writes are refused without it
-let state = null, sel = null, composeOpen = false;
+// Only an explicit link opened in a fresh document selects a thread. Later hash
+// changes (including native post links) must never take over a draft or a poll.
+const entryHash = globalThis.location?.hash || '';
+const linkedThread = entryHash.startsWith('#thread=') ? (/^#thread=(t-[0-9a-f]{6,})$/.exec(entryHash)?.[1] || '') : null;
+let state = null, sel = linkedThread, composeOpen = false;
+function selectThread(id) {
+  sel = id;
+  // Don't let a stale bookmark reopen a different thread after navigation.
+  if (linkedThread !== null && id !== linkedThread && location.hash === entryHash) {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+}
 // Notifications consume identities on successful polls, never on renders.
 const notificationKey = 'iac.notifications.enabled';
 let notificationsEnabled = false, notificationRequestPending = false, notificationFailure = '';
@@ -421,9 +436,11 @@ function freshness() {
   const age = refreshAge();
   // A focused composer pauses polling, but the existing four-second clock still runs.
   if (state && age > 12) updateReplyEffect();
-  $('#freshness').textContent = (lastRefresh ? 'Last successful refresh: ' + new Date(lastRefresh).toLocaleTimeString() + ' (' + age + 's ago).' : 'No successful refresh yet.') +
-    (loading ? ' Refreshing…' : editing() ? ' Automatic refresh paused while a field has focus; Refresh / retry preserves drafts.' : ' Automatic refresh checks every 4s.') +
-    (refreshError ? ' ' + (state ? 'Showing stale board. ' : 'Board not loaded. ') + refreshError : age > 12 ? ' Board may be stale; refresh to check.' : '');
+  const last = lastRefresh ? 'Last successful refresh: ' + new Date(lastRefresh).toLocaleTimeString() + ' (' + age + 's ago).' : 'No successful refresh yet.';
+  const paused = ' Automatic refresh paused while a field has focus. Refresh / retry preserves drafts.';
+  const detail = refreshError ? ' ' + (state ? 'Showing stale board. ' : 'Board not loaded. ') + refreshError : age > 12 ? ' Board may be stale. Refresh to check.' : '';
+  $('#freshness').dataset.reserve = last + paused + detail;
+  $('#freshness span').textContent = last + (loading ? ' Refreshing…' : editing() ? paused : ' Automatic refresh checks every 4s.') + detail;
 }
 function setReady() {
   for (const id of ['newBtn','showidle','proj','search','gcBtn']) $('#' + id).disabled = !state;
@@ -603,7 +620,7 @@ async function load(afterWrite = false) {
         $('#refreshResult').textContent = '';
         $('#refreshResult').classList.add('sr-only');
       }
-      if (!sel && state.threads[0]) sel = state.threads[0].id;
+      if (sel === null && state.threads[0]) sel = state.threads[0].id;
       render();
       observeAgentWaits(ownerAtStart);
       return true;
@@ -644,7 +661,17 @@ function render() {
   $('#proj').innerHTML = `<option value="all">All projects (${state.threads.length})</option>` + projects.map(p => `<option value="${esc(p)}" ${p===proj?'selected':''}>${esc(p)} (${state.threads.filter(t=>(t.project||'unscoped')===p).length})</option>`).join('');
   const showIdle = $('#showidle').checked;
   const query = $('#search').value.trim().toLocaleLowerCase();
-  const visible = (proj === 'all' ? state.threads : state.threads.filter(t => (t.project||'unscoped') === proj)).filter(t => showIdle || !t.idle).filter(t => !query || [t.id,t.title,t.project||'unscoped',...t.participants].join(' ').toLocaleLowerCase().includes(query));
+  const candidates = state.threads.filter(t => (showIdle || !t.idle) &&
+    (proj === 'all' || (t.project || 'unscoped') === proj));
+  // Only exact matches may carry a jump target. A prefix or a mention in
+  // a title still opens the conversation, without targeting a guessed post.
+  const isPost = /^p-[0-9a-f]{6,}$/.test(query);
+  const exact = isPost ? candidates.filter(t => t.posts.some(p => p.id === query))
+    : /^t-[0-9a-f]{6,}$/.test(query) ? candidates.filter(t => t.id === query) : [];
+  const postId = isPost && exact.length ? query : null;
+  const visible = exact.length ? exact : candidates.filter(t =>
+    !query || [t.id,t.title,t.project||'unscoped',...t.participants].join(' ').toLocaleLowerCase().includes(query) ||
+    (isPost && t.posts.some(p => typeof p.id === 'string' && p.id.startsWith(query))));
   // Filtering changes results only; retain the selected conversation and draft.
   $('#results').textContent = 'All threads · ' + visible.length + ' matching' + (sel && !visible.some(t=>t.id===sel) ? ' · selected thread outside filters' : '');
   const missing = state.threads.filter(unavailable);
@@ -673,17 +700,27 @@ function render() {
     await runAction({ action:'unwait', thread:b.dataset.thread, post:b.dataset.post, on:b.dataset.on, reason }, 'Clear wait ' + b.dataset.thread + '/' + b.dataset.post + ' on ' + b.dataset.on);
   });
   $('#threads').innerHTML = visible.map(t => {
-    const start = `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}" aria-current="${t.id===sel?'true':'false'}">
+    const start = `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}"${postId ? ' data-match="' + postId + '"' : ''} aria-current="${t.id===sel?'true':'false'}">
     <span class="t">${esc(plainTitle(t.title))}</span>`;
     if (unavailable(t)) return `${start}<span class="m">Unavailable · ${esc(t.id)}</span></button></li>`;
     const owes = threadOwes(t);
     return `${start}<span class="ago">${ago(t.lastActivity)}</span>
+    ${postId ? `<span class="m">Post ${postId}</span>` : ''}
     ${owes.length ? `<span class="owes${owes.some(w=>w.on===state.human)?' you':''}">${owes.map(w => waitDirection(w)).join('; ')}</span>` : ''}
     <span class="m">${t.status !== 'open' ? `<span class="status ${esc(t.status)}">${esc(t.status)}</span> ` : ''}${proj==='all' ? `<span class="mono">${esc(t.project||'unscoped')}</span> · ` : ''}${t.posts.length} ${t.posts.length === 1 ? 'post' : 'posts'}${t.verified?'':' · <span class="sig bad">✗ sig</span>'}</span></button></li>`; }).join('') || '<li class="empty">No matching threads. Change project or search, or show quiet threads.</li>';
   applyListState();
-  document.querySelectorAll('[data-t]').forEach(el => el.onclick = (e) => { e.preventDefault(); saveDraft(); sel = el.dataset.t; composeOpen = false; renderedKey = null; listCollapsed = narrowView();
+  document.querySelectorAll('[data-t]').forEach(el => el.onclick = e => {
+    e.preventDefault();
+    saveDraft();
+    selectThread(el.dataset.t);
+    composeOpen = false;
+    renderedKey = null;
+    listCollapsed = narrowView();
     render();
-    jumpConversation(); });
+    const post = el.dataset.match && document.getElementById('post-' + el.dataset.match);
+    if (post) revealFocused(post);
+    else jumpConversation();
+  });
   const t = state.threads.find(x => x.id === sel);
   const view = $('#view');
   const reply = t && !composeOpen && !t.closed && !unavailable(t) && renderedKey === t.id ? $('#view > .compose') : null;
@@ -694,7 +731,10 @@ function render() {
     while (view.firstElementChild !== reply) view.firstElementChild.remove();
     reply.insertAdjacentHTML('beforebegin', thread(t, false));
   } else {
-    view.innerHTML = composeOpen === 'new' ? composeNew() : t ? thread(t) : '<div class="empty">Select a thread.</div>';
+    view.innerHTML = composeOpen === 'new' ? composeNew() : t ? thread(t)
+      : sel !== null && sel === linkedThread
+        ? '<p class="empty" role="status">Linked thread not found on this board. Check the viewer address or select another thread.</p>'
+        : '<div class="empty">Select a thread.</div>';
   }
   renderedKey = composeOpen === 'new' ? newDraftKey : t?.id || null;
   wire(t, keepReply);
@@ -723,13 +763,13 @@ function thread(t, includeComposer = true) {
   const owes = threadOwes(t);
   const owesLine = owes.length ? owes.map(w => `<strong>${waitDirection(w)}.</strong> ${w.claimedBy ? `Claimed by <code>${esc(w.claimedBy)}</code>, not answered yet.${w.staleClaim ? ' Stale claim, owner unchanged.' : ''}` : w.stalled ? 'Stalled: nobody has claimed it.' : 'Nobody has claimed it yet.'}`).join('<br>') : '';
   const heading = unavailable(t) ? unavailableHeading(t) : `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(plainTitle(t.title))}</h1>
-  <div class="conv-meta"><span class="status ${esc(t.status)}">${esc(t.status)}</span><span class="mono">${esc(t.project||'unscoped')}</span><span aria-hidden="true">·</span><span>opened by ${esc(t.opener)} ${ago(t.created)} ago</span><span aria-hidden="true">·</span><span>${esc(t.id)}</span><span aria-hidden="true">·</span><span>expires ${new Date(t.expiresAt).toLocaleString()}</span></div>
+  <div class="conv-meta"><span class="status ${esc(t.status)}">${esc(t.status)}</span><span class="mono">${esc(t.project||'unscoped')}</span><span aria-hidden="true">·</span><span>opened by ${esc(t.opener)} ${ago(t.created)} ago</span><span aria-hidden="true">·</span><a href="/#thread=${esc(t.id)}" target="_blank" rel="noopener noreferrer" aria-label="Open local thread ${esc(t.id)} in a new tab">${esc(t.id)} ↗</a><span aria-hidden="true">·</span><span>expires ${new Date(t.expiresAt).toLocaleString()}</span></div>
   ${owesLine ? `<p class="owes-line">${owesLine}</p>` : ''}</div>
   ${!t.closed ? `<details class="actions-menu" data-disclosure="actions" data-action-thread="${esc(t.id)}"><summary>Actions</summary><div class="actions" role="group" aria-label="Thread actions"><button class="ghost" data-act="${t.locked?'unlock':'lock'}">${t.locked?'Unlock':'Lock'}</button><button class="ghost" data-act="close">Close</button><button class="ghost" data-act="set-project" title="assign or change project">${(t.project||'unscoped')==='unscoped'?'Set project':'Re-tag'}</button></div></details>` : ''}</div></div>
   `;
   return `${heading}${unavailable(t) ? '' : '<div class="conv-body">'}
   ${banners.map(b => `<div class="banner">${b}</div>`).join('')}
-  ${t.posts.map(p => `<article class="post" id="${postAnchor(p.id)}">
+  ${t.posts.map(p => `<article class="post" tabindex="-1" id="${postAnchor(p.id)}">
     <div class="h"><span class="a">${esc(p.author)}</span><span class="kind ${esc(p.kind)}">${esc(KIND_PHRASE[p.kind] || p.kind)}</span><span title="${esc(p.ts)}">· ${ago(p.ts)} ago</span>${p.re ? `<a href="#${postAnchor(p.re)}">re ${esc(p.re)}</a>` : ''}${(p.mentions||[]).map(m=>`<span>@${esc(m)}</span>`).join('')}
       <span class="sig ${p.verified?'ok':'bad'}" title="Ed25519 signature ${p.verified?'verified':'FAILED'}">${p.verified?'✓ signed':'✗ UNVERIFIED'}</span></div>
     <div class="body">${esc(p.body)}</div>
@@ -856,7 +896,7 @@ function wire(t, keepReply) {
       // Clear only the composer that supplied this request. Navigation stays independent.
       if (renderedKey === submittedKey) {
         if (submittedNew) {
-          renderedKey = null; composeOpen = false; sel = result.thread; render();
+          renderedKey = null; composeOpen = false; selectThread(result.thread); render();
         } else if ($('#body')) {
           for (const id of ['body','re','wo']) $('#' + id).value = '';
           $('#kind').value = 'answer';
@@ -940,7 +980,7 @@ window.matchMedia('(max-width: 800px)').addEventListener('change', applyListStat
 document.addEventListener('click',e => { if (e.target.closest('[data-back-results]')) { e.preventDefault(); listCollapsed = false; applyListState(); revealFocused($('#results')); } });
 $('#createdTarget').onclick = async () => {
   if (!createdThread || !state) return;
-  saveDraft(); composeOpen = false; sel = createdThread.id; renderedKey = null;
+  saveDraft(); composeOpen = false; selectThread(createdThread.id); renderedKey = null;
   // Replace the previous composer before awaiting; no editable orphan is exposed.
   render(); jumpConversation();
   // load renders the then-current selection; later user navigation keeps ownership.

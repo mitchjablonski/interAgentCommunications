@@ -256,7 +256,7 @@ test('viewer: forged post fields and a javascript: issueUrl render as text, not 
   const out = pageRenderer(await (await fetch(base + '/')).text())(state, tv);
   assert.doesNotMatch(out, /<img/i, 'no injected element');
   for (const id of ['send', 'body']) assert.equal(out.split(`id="${id}"`).length - 1, 1, `only the composer's own #${id}; a store id never takes it`);
-  assert.match(out, /<article class="post" id="post-send">/);
+  assert.match(out, /<article class="post" tabindex="-1" id="post-send">/);
   assert.ok(openPost && out.includes(`href="#post-${openPost}"`), 'wait-timeline links point at the namespaced anchor');
   assert.match(out, /href="#post-p-2&quot;&gt;&lt;img/, 'reply links point at the namespaced anchor');
   assert.doesNotMatch(out, /href="javascript:/i, 'no javascript: link');
