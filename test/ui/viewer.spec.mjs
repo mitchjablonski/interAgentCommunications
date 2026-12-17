@@ -483,6 +483,173 @@ for (const width of [900, 1280]) test('board status and linked posts clear the t
   }
 });
 
+// Model one changed API field per case. The signed, successful continuation
+// path below exercises a real board. Here the message must stay readable.
+for (const reason of ['different project','missing','malformed ID','later post','wrong kind',
+  'unverified target','unverified opening post','unverified thread','unscoped','self','unavailable']) {
+  test('handoff reference stays plain text for ' + reason, async ({page,board}) => {
+    await pauseBoardClock(page);
+    const id = reason === 'self' ? board.main : board.other;
+    const reference = reason === 'malformed ID' ? id + '" data-extra="unexpected' : id;
+    const body = 'Continues ' + reference + '\n\nSynthetic handoff';
+    await page.route('**/api/state', async route => {
+      const response = await route.fetch(), state = await response.json();
+      const t = state.threads.find(t=>t.id===board.main);
+      const target = state.threads.find(t=>t.id===board.other);
+      if (reason !== 'different project') target.project = t.project;
+      const p = {...t.posts[0],kind:'handoff',body};
+      if (reason === 'later post') t.posts.push({...p,id:'p-000000000000'});
+      else t.posts[0] = p;
+      if (reason === 'wrong kind') p.kind = 'status';
+      if (reason === 'unverified target') target.verified = false;
+      if (reason === 'unverified opening post') p.verified = false;
+      if (reason === 'unverified thread') t.verified = false;
+      if (reason === 'unscoped') target.project = t.project = 'unscoped';
+      if (reason === 'unavailable') target.status = 'unreadable';
+      if (reason === 'missing') state.threads = state.threads.filter(x=>x!==target);
+      await route.fulfill({response,json:state});
+    });
+    await ready(page,board);
+    const article = page.locator('.post').filter({hasText:'Synthetic handoff'});
+    await expect(article.locator('.body')).toHaveText(body);
+    await expect(article.locator('a[href^="/#thread="], [data-extra]')).toHaveCount(0);
+  });
+}
+
+async function cappedBoard(page,board) {
+  await pauseBoardClock(page);
+  const config = board.a.config();
+  board.a.store.saveConfig({...config,limits:{...config.limits,threadPostCap:2}});
+  board.tick();
+  await board.a.post({as:'reviewer',thread:board.main,kind:'ack',body:'I will review'});
+  const source = board.a.threadWithVerification(board.main);
+  expect(source.autoLocked).toBe(true);
+  expect(source.waits[0].state).toBe('claimed');
+  await ready(page,board);
+  return source;
+}
+
+test('a capped handoff signs only the new message and local reference, leaving the source untouched', async ({page,board,context}) => {
+  await page.setViewportSize({width:320,height:640});
+  const source = await cappedBoard(page,board);
+  const writes = [];
+  page.on('request', r => { if (r.method() === 'POST') writes.push(new URL(r.url()).pathname); });
+  await page.locator('#body').fill('Keep this source draft');
+  await page.locator('#proj').selectOption('example/other');
+  await page.locator('#continueThread').click();
+  await expect(page.locator('#handoffInfo')).toContainText('Continues ' + board.main);
+  await expect(page.locator('#project')).toHaveValue('example/widget-demo');
+  await expect(page.locator('#project')).toHaveJSProperty('readOnly',true);
+  await expect(page.locator('#kind')).toHaveValue('handoff');
+  await expect(page.locator('#wo')).toHaveValue('');
+  await expect(page.locator('#title')).toHaveValue('');
+  await expect(page.locator('#body')).toHaveValue('');
+  await page.locator('#title').fill('Next decision');
+  await page.locator('#body').fill('Review this new question.');
+  await refresh(page);
+  await expect(page.locator('#kind')).toBeDisabled();
+  await expect(page.locator('#body')).toHaveValue('Review this new question.');
+  await expect(await recover(page)).toHaveValue(/Keep this source draft/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+  expect(writes).toEqual([]);
+  board.tick();
+  await page.locator('#send').click();
+  await expect(page.locator('#sendResult')).toContainText('Board refreshed.');
+  expect(writes).toEqual(['/api/open']);
+  await expect(page.locator('#conversationStart')).toHaveText('Next decision');
+  const link = page.getByRole('link',{name:'Open referenced thread ' + board.main + ' in a new tab'});
+  await expect(link).toHaveAttribute('href','/#thread=' + board.main);
+  const [tab] = await Promise.all([context.waitForEvent('page'),link.click()]);
+  try { await expect(tab.locator('#conversationStart')).toHaveText(source.title); }
+  finally { await tab.close(); }
+  const current = board.a.threadWithVerification(board.main);
+  expect(current.autoLocked).toBe(true);
+  expect(current.posts).toEqual(source.posts);
+  expect(current.waits).toEqual(source.waits);
+  const next = board.a.threadsWithVerification().find(t=>t.title === 'Next decision');
+  expect(next.verified).toBe(true);
+  expect(next.project).toBe(source.project);
+  expect(next.posts).toMatchObject([{kind:'handoff',author:'alex',body:'Continues ' + board.main + '\n\nReview this new question.'}]);
+  expect(next.waits).toEqual([]);
+});
+
+test('a capped handoff cannot overwrite another new draft or escape a manual lock', async ({page,board}) => {
+  await cappedBoard(page,board);
+  const writes = [];
+  page.on('request', r => { if (r.method() === 'POST') writes.push(r.url()); });
+  await page.locator('#newBtn').click();
+  await page.locator('#title').fill('Existing new thread');
+  await page.locator('#threads [data-t="'+board.main+'"]').click();
+  await page.locator('#continueThread').click();
+  await expect(page.locator('#actionResult')).toContainText('existing new thread');
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#title')).toHaveValue('Existing new thread');
+  await page.locator('#cancel').click();
+  await page.locator('#continueThread').click();
+  await page.locator('#title').fill('Proposed follow-up');
+  await page.locator('#body').fill('Still unsent');
+  board.tick();
+  await board.a.lock({as:'alex',thread:board.main,reason:'Wait for a decision'});
+  await page.locator('#send').click();
+  await expect(page.locator('#err')).toContainText('Nothing sent');
+  await expect(page.locator('#body')).toHaveValue('Still unsent');
+  await page.locator('#cancel').click();
+  await expect(page.locator('#view')).toContainText('Wait for a decision');
+  await expect(page.locator('#continueThread')).toHaveCount(0);
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#handoffInfo')).toHaveCount(0);
+  await expect(page.locator('#kind')).toBeEnabled();
+  expect(writes).toEqual([]);
+});
+
+test('a delayed handoff check cannot replace a different draft or send after a failed read', async ({page,board}) => {
+  await cappedBoard(page,board);
+  await page.locator('#continueThread').click();
+  await page.locator('#title').fill('Check the source');
+  await page.locator('#body').fill('Keep the draft');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let writes = 0;
+  page.on('request', r => { if (r.method() === 'POST') writes++; });
+  await page.route('**/api/state', async route => {
+    await gate;
+    await route.fulfill({status:503,body:'Synthetic failure'});
+  }, {times:1});
+  const checking = page.waitForRequest('**/api/state');
+  await page.locator('#send').click();
+  await checking;
+  try {
+    await expect(page.locator('#cancel')).toBeDisabled();
+    await page.locator('#threads [data-t="'+board.other+'"]').click();
+    await page.locator('#body').fill('Separate reply');
+  } finally { release(); }
+  await expect(page.locator('#sendResult')).toContainText('Nothing sent');
+  await expect(page.locator('#body')).toHaveValue('Separate reply');
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#body')).toHaveValue('Keep the draft');
+  await expect(page.locator('#cancel')).toBeEnabled();
+  expect(writes).toBe(0);
+});
+
+test('an uncertain handoff stays held through navigation and cannot be opened twice', async ({page,board}) => {
+  await cappedBoard(page,board);
+  let attempts = 0;
+  await page.route('**/api/open', route => { attempts++; return route.abort(); });
+  await page.locator('#continueThread').click();
+  await page.locator('#title').fill('Uncertain proposal');
+  await page.locator('#body').fill('Check before retry');
+  await page.locator('#send').click();
+  await expect(page.locator('#sendResult')).toContainText('Send unconfirmed');
+  await page.locator('#threads [data-t="'+board.main+'"]').click();
+  await page.locator('#continueThread').click();
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#send')).toHaveAttribute('aria-disabled','true');
+  await expect(page.locator('#body')).toHaveValue('Check before retry');
+  await expect(page.locator('#handoffInfo')).toContainText(board.main);
+  await page.locator('#send').press('Enter');
+  expect(attempts).toBe(1);
+});
+
 test('single new draft; canonical create survives unrelated activity and navigation', async ({ page, board }) => {
   await ready(page, board);
   await page.locator('#newBtn').click();
@@ -812,20 +979,50 @@ test('action pending, refusal, accepted read failure; cleanup cancel and confirm
   expect(board.a.store.archiveIds().length).toBe(0);
 });
 
+async function captureAccessibility(page, width, state) {
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+  const results = await new AxeBuilder({ page }).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
+  await fs.mkdir(curated, { recursive: true });
+  await fs.writeFile(path.join(curated, 'axe-' + width + '-' + state + '.json'),
+    JSON.stringify({ sourceSHA:process.env.VIEWER_SOURCE_SHA, state, width, overflow, violations: results.violations, incomplete: results.incomplete }, null, 2));
+  await page.screenshot({ path: path.join(curated, 'viewer-' + width + '-' + state + '.png'), fullPage: true });
+  return { overflow, results };
+}
+
+for (const width of [320, 1280]) test('keyboard handoff draft and cancellation at ' + width, async ({ page, board }) => {
+  await page.setViewportSize({ width, height: 900 });
+  await cappedBoard(page,board);
+  const start = page.locator('#continueThread');
+  await start.focus();
+  await page.keyboard.press('Enter');
+  const heading = page.locator('#conversationStart');
+  await expect(heading).toBeFocused();
+  await expect(heading).toHaveAccessibleDescription(new RegExp('Continues ' + board.main));
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#title')).toBeFocused();
+  // cappedBoard pauses polling for keyboard assertions. Axe needs browser timers.
+  await page.clock.resume();
+  const { overflow, results } = await captureAccessibility(page, width, 'handoff');
+  expect(results.violations).toEqual([]);
+  expect(overflow).toBe(false);
+  await page.locator('#cancel').focus();
+  await page.keyboard.press('Enter');
+  await expect(start).toBeFocused();
+  await expect(start).toBeInViewport();
+  await expect(heading).not.toHaveAttribute('aria-describedby','handoffInfo');
+  expect(board.a.threadWithVerification(board.main).waits[0].state).toBe('claimed');
+});
+
 for (const width of [320, 768, 1280]) test('accessibility and overflow at ' + width, async ({ page, board }) => {
   await page.setViewportSize({ width, height: 900 }); await ready(page, board);
   const states = ['conversation', 'new-draft', 'recovery'];
   const violations = [];
   const overflows = [];
-  await fs.mkdir(curated, { recursive: true });
   for (const state of states) {
     if (state === 'new-draft') await page.locator('#newBtn').click();
     if (state === 'recovery') await recover(page);
-    overflows.push({state,overflow:await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)});
-    const results = await new AxeBuilder({ page }).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
-    await fs.writeFile(path.join(curated, 'axe-' + width + '-' + state + '.json'),
-      JSON.stringify({ sourceSHA:process.env.VIEWER_SOURCE_SHA, state, width, overflow:overflows.at(-1).overflow, violations: results.violations, incomplete: results.incomplete }, null, 2));
-    await page.screenshot({ path: path.join(curated, 'viewer-' + width + '-' + state + '.png'), fullPage: true });
+    const { overflow, results } = await captureAccessibility(page, width, state);
+    overflows.push({ state, overflow });
     violations.push(...results.violations.map(v => ({ state, ...v })));
     const obscuredStatus = results.incomplete
       .filter(rule => rule.id === 'color-contrast')

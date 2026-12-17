@@ -98,6 +98,7 @@
   .status.open { color:var(--ok);} .status.locked { color:var(--bad);} .status.cooldown { color:var(--warn);} .status.closed, .status.idle { color:var(--muted);} .status.damaged { color:var(--bad);}
   .banner { padding:8px 12px; border:1px solid var(--warn-line); background:var(--panel); border-radius:6px; font-size:13px; }
   .post { display:flex; flex-direction:column; gap:4px; }
+  .post > a { align-self:flex-start; }
   .post .h { display:flex; flex-wrap:wrap; gap:2px 8px; align-items:baseline; font-size:12px; color:var(--muted); }
   .post .h .a { font-weight:600; color:var(--fg); font-size:14px; }
   .post .h .sig { margin-left:auto; }
@@ -422,6 +423,7 @@ function applyListState() {
 const drafts = new Map(), inFlight = new Set();
 let renderedKey = null;
 const newDraftKey = 'new';
+let continuation = null; // Context for the single new-thread draft, never a write to its source.
 // Holds map key -> generation, so a refresh releases only what existed when it started.
 const actionPending = new Set(), actionNeedsCheck = new Map(), sendNeedsCheck = new Map();
 let holdGeneration = 0, newProjectDirty = false;
@@ -507,6 +509,11 @@ function focusKey(el) {
 function setComposerBusy() {
   const busy = inFlight.has(renderedKey);
   document.querySelectorAll('.compose input,.compose textarea,.compose select').forEach(el => el.disabled = busy);
+  if (renderedKey === newDraftKey && continuation) {
+    $('#kind').disabled = true;
+    $('#project').readOnly = true;
+    $('#cancel').disabled = busy;
+  }
   document.querySelectorAll('[data-reply-post]').forEach(b => b.disabled = busy);
   const send = $('#send');
   if (send) {
@@ -752,10 +759,25 @@ function render() {
   }
 }
 const KIND_PHRASE = { question:'asked a question', answer:'answered', proposal:'proposed', objection:'objected', status:'posted a status', ack:'acknowledged', handoff:'handed off', resolution:'resolved' };
+function cappedSource(t) {
+  return t && !unavailable(t) && t.verified && !t.damagedLines?.length && !t.closed &&
+    t.locked && t.autoLocked && /^t-[0-9a-f]{6,}$/.test(t.id) && t.project && t.project !== 'unscoped';
+}
+// A signed text reference is a navigation aid, never evidence of ownership.
+// Only turn a strict local ID into a link. Leave the signed body visible.
+function handoffLink(t,p) {
+  if (!t.project || t.project === 'unscoped' || p !== t.posts[0] || !p.verified || !t.verified || p.kind !== 'handoff') return '';
+  const id = /^Continues (t-[0-9a-f]{6,})\n\n/.exec(p.body)?.[1];
+  if (!id || id === t.id || !state.threads.some(s => s.id === id && s.verified &&
+      !unavailable(s) && s.project === t.project)) return '';
+  return `<a href="/#thread=${id}" target="_blank" rel="noopener noreferrer">Open referenced thread ${id} in a new tab</a>`;
+}
 function thread(t, includeComposer = true) {
   if (t.status === 'unreadable') return unavailableHeading(t) + '</div>';
   const banners = [];
   if (t.locked) banners.push(`🔒 locked: ${esc(t.lockReason)}`);
+  if (cappedSource(t)) banners.push(`<button type="button" class="ghost" id="continueThread">Continue in a new thread</button>
+    Draft a handoff in ${esc(t.project)}. This thread stays locked. Its waits and claims stay here.`);
   if (t.cooldown?.active) banners.push(`⏸ ping-pong: ${(t.cooldown.authors||[]).map(esc).join(' &amp; ')} are frozen until a third party or you posts. Escalate if it needs a decision.`);
   if (t.issueUrl) banners.push(safeHref(t.issueUrl) ? `↗ escalated to <a href="${esc(t.issueUrl)}" target="_blank" rel="noopener noreferrer">${esc(t.issueUrl)}</a>` : `↗ escalated to ${esc(t.issueUrl)}`);
   if (t.idle) banners.push(`idle since ${new Date(t.idleSince).toLocaleString()} · any post revives it`);
@@ -772,6 +794,7 @@ function thread(t, includeComposer = true) {
   ${t.posts.map(p => `<article class="post" tabindex="-1" id="${postAnchor(p.id)}">
     <div class="h"><span class="a">${esc(p.author)}</span><span class="kind ${esc(p.kind)}">${esc(KIND_PHRASE[p.kind] || p.kind)}</span><span title="${esc(p.ts)}">· ${ago(p.ts)} ago</span>${p.re ? `<a href="#${postAnchor(p.re)}">re ${esc(p.re)}</a>` : ''}${(p.mentions||[]).map(m=>`<span>@${esc(m)}</span>`).join('')}
       <span class="sig ${p.verified?'ok':'bad'}" title="Ed25519 signature ${p.verified?'verified':'FAILED'}">${p.verified?'✓ signed':'✗ UNVERIFIED'}</span></div>
+    ${handoffLink(t,p)}
     <div class="body">${esc(p.body)}</div>
     <div class="id-line">${!t.closed && !unavailable(t) && p.verified ? `<button type="button" class="ghost reply-link" data-reply-post="${esc(p.id)}" aria-label="Reply to ${esc(p.author)} on ${esc(p.id)}">Reply</button>` : ''}${identityBadges(p, t)}${(p.waitingOn||[]).length ? `<span style="color:var(--warn)" title="Requested when posted. Its state now is under Waits in this thread.">asked ${p.waitingOn.map(esc).join(', ')} to reply</span>` : ''}<details data-disclosure="post:${esc(p.id)}"><summary>Details</summary>Post: ${esc(p.id)} · identity source: ${esc(p.idSource||'unknown')} · instance: ${esc(p.instance||'not supplied')}</details></div></article>`).join('')}
   ${(t.waitClears||[]).map(c => `<article class="post" id="${postAnchor(c.id)}"><div class="h"><span class="a">${esc(c.author)}</span><span class="kind status">cleared a wait</span><span>· ${ago(c.ts)} ago</span><span class="sig ${c.verified?'ok':'bad'}">${c.verified?'✓ signed':'✗ UNVERIFIED'}</span></div><div class="body"><code>${esc(c.post)}/${esc(c.on)}</code> · ${esc(c.reason)}</div></article>`).join('')}
@@ -785,7 +808,8 @@ function thread(t, includeComposer = true) {
     <p class="identity" style="margin:0">Viewer writes use the human identity ${esc(state.human)}.</p><div class="err" id="err" role="alert"></div></div>`}`;
 }
 function composeNew() {
-  return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 id="conversationStart" tabindex="-1">New thread</h1><p class="identity" style="margin:0">Acting as human: <strong>${esc(state.human)}</strong>.</p></div></div></div><div class="compose" style="margin-top:0;border-top:0">
+  return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 id="conversationStart" tabindex="-1"${continuation ? ' aria-describedby="handoffInfo"' : ''}>New thread</h1><p class="identity" style="margin:0">Acting as human: <strong>${esc(state.human)}</strong>.</p></div></div></div><div class="compose" style="margin-top:0;border-top:0">
+   ${continuation ? `<p class="banner" id="handoffInfo">The signed message will start with <code>Continues ${esc(continuation.id)}</code> and a blank line. No existing posts, waits or claims will be copied. Cancel to start a different draft.</p>` : ''}
    <label class="field" for="title">Thread title<input id="title" placeholder="title (≤ ${esc(state.limits.titleMax)} chars)"></label>
    <label class="field" for="body">Message (@name to mention)<textarea id="body" placeholder="What do you need? Use @name to mention someone."></textarea></label>
    <div class="row"><label class="field" for="kind">Message type<select id="kind"><option>question</option><option>proposal</option><option>status</option><option>handoff</option></select></label><label class="field" for="wo">Ask for a response (optional; comma-separated names)<input id="wo" placeholder="e.g. reviewer"></label><label class="field" for="project">Project<input id="project" placeholder="project" value="${esc(proj==='all'?'global':proj)}"></label></div>
@@ -862,6 +886,19 @@ function updateReplyEffect() {
   if (effect.textContent !== text) effect.textContent = text;
 }
 function wire(t, keepReply) {
+  $('#continueThread')?.addEventListener('click', () => {
+    if (!cappedSource(t)) return;
+    // Never replace a draft, a pending creation or an uncertain outcome.
+    if (drafts.has(newDraftKey) || inFlight.has(newDraftKey) || sendNeedsCheck.has(newDraftKey)) {
+      $('#actionResult').textContent = 'Finish or cancel the existing new thread first. Use New thread to return to it.';
+      revealFocused($('#newBtn'));
+      return;
+    }
+    continuation = {id:t.id,project:t.project};
+    newProjectDirty = true;
+    drafts.set(newDraftKey,{values:{kind:'handoff',project:t.project}});
+    $('#newBtn').click();
+  });
   document.querySelectorAll('[data-reply-post]').forEach(button => {
     button.onclick = () => {
       if (inFlight.has(renderedKey)) return;
@@ -889,10 +926,23 @@ function wire(t, keepReply) {
     $('#sendResult').textContent = '';
     let outcome;
     try {
+      if (submittedNew && continuation) {
+        const refreshed = await load(true);
+        const source = state.threads.find(item => item.id === continuation.id);
+        if (!refreshed || !cappedSource(source) || source.project !== continuation.project || !payload.body.trim()) {
+          const error = new Error(!payload.body.trim() ? 'Write a handoff message before opening the thread.'
+            : 'The source is no longer a verified capped thread in this project or could not be checked. Nothing sent.');
+          error.refused = true;
+          throw error;
+        }
+        payload.kind = 'handoff';
+        payload.project = continuation.project;
+        payload.body = 'Continues ' + continuation.id + '\n\n' + payload.body;
+      }
       const result = await api(submittedNew ? '/api/open' : '/api/post', payload);
       if (submittedNew) { createdThread = {id:result.thread,project:result.project,title:payload.title}; $('#createdTarget').hidden = false; $('#createdTarget').textContent = 'Open created thread ' + result.thread + ' (' + result.project + ')'; }
       drafts.delete(submittedKey);
-      if (submittedNew) newProjectDirty = false;
+      if (submittedNew) { newProjectDirty = false; continuation = null; }
       // Clear only the composer that supplied this request. Navigation stays independent.
       if (renderedKey === submittedKey) {
         if (submittedNew) {
@@ -922,7 +972,18 @@ function wire(t, keepReply) {
       $('#sendResult').textContent = outcome;
     }
   });
-  $('#cancel')?.addEventListener('click', () => { if (!inFlight.has(newDraftKey)) { drafts.delete(newDraftKey); newProjectDirty = false; renderedKey = null; } composeOpen = false; render(); });
+  $('#cancel')?.addEventListener('click', () => {
+    if (inFlight.has(newDraftKey)) return;
+    const source = continuation?.id;
+    drafts.delete(newDraftKey);
+    newProjectDirty = false;
+    continuation = null;
+    renderedKey = null;
+    composeOpen = false;
+    render();
+    if (source && source === renderedKey && $('#continueThread')) revealFocused($('#continueThread'));
+    else jumpConversation();
+  });
   $('#project')?.addEventListener('input', () => { newProjectDirty = true; });
   document.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
     const action = b.dataset.act;
@@ -988,7 +1049,7 @@ $('#createdTarget').onclick = async () => {
 };
 $('#exportDrafts').onclick = () => {
   saveDraft();
-  const output = [...drafts.entries()].filter(([,d]) => ['title','body','re','wo','project'].some(k => String(d.values[k] || '').trim())).map(([key,d]) => ({composer:key,pending:inFlight.has(key),...d.values,error:d.error}));
+  const output = [...drafts.entries()].filter(([,d]) => ['title','body','re','wo','project'].some(k => String(d.values[k] || '').trim())).map(([key,d]) => ({composer:key,pending:inFlight.has(key),...d.values,...(key === newDraftKey && continuation ? {continues:continuation.id} : {}),error:d.error}));
   const field = $('#draftExport'); field.hidden = false; field.value = output.length ? JSON.stringify(output,null,2) : 'No in-memory unsent drafts.'; field.focus(); field.select();
 };
 document.addEventListener('focusin',freshness); document.addEventListener('focusout',() => setTimeout(freshness,0));
