@@ -1,4 +1,5 @@
 /** Token-lean renderings. */
+import { omittedPostsSummary, formatOmittedBanner } from './api.js';
 import { oneLine, quotedTitle, TITLE_RENDER_MAX } from './text.js';
 /** Line-level damage (`damagedLines`) or structural damage (`status: 'damaged'`). Posting stays allowed for the former. */
 export const isDamaged = (s) => !!s && (s.damagedLines?.length > 0 || s.status === 'damaged');
@@ -107,14 +108,18 @@ const selfDeclared = (p, humans) => p.idSource === 'self' && !humans?.has(p.auth
 const field = (text) => String(text ?? '').replace(/·/g, '•');
 
 /** Compact thread: header + one line per post. */
-export function compact(s, chars = 160, { humans, titleMax } = {}) {
-  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${quotedTitle(s.title, titleMax)} · ${s.project} · by ${s.opener} · ${s.posts.length} posts · ${s.participants.join(',')}` +
+export function compact(s, chars = 160, { humans, titleMax, last } = {}) {
+  const total = s.posts.length;
+  const shown = last != null && last < total ? s.posts.slice(-last) : s.posts;
+  const omitted = total - shown.length;
+  const head = `${s.id} [${s.status}]${s.archived ? ' [archived]' : ''} ${quotedTitle(s.title, titleMax)} · ${s.project} · by ${s.opener} · ${total} posts · ${s.participants.join(',')}` +
     (s.lockReason ? ` · LOCKED: ${field(one(s.lockReason, 240))}` : '') + (s.idle ? ` · idle since ${s.idleSince}; any post revives it` : '') + (s.cooldown?.active ? ` · FROZEN: ${s.cooldown.authors.join('&')}` : '') + (s.issueUrl ? ` · ${field(one(s.issueUrl, 240))}` : '') +
     (isDamaged(s) ? ` · DAMAGED${s.damagedLines?.some((d) => d.line) ? `: unreadable line ${s.damagedLines.filter((d) => d.line).map((d) => d.line).join(',')}` : ''}` : '');
-  const posts = s.posts.map((p) => `${p.id} ${p.author}${p.instance && p.instance !== `${p.author}@${s.project}` ? `[${p.instance}]` : ''} ${p.kind}${p.re ? ` re ${p.re}` : ''}${p.waitingOn?.length ? ` ⏳${p.waitingOn.join(',')}` : ''}${selfDeclared(p, humans) ? ' self-id' : (humans?.has(p.author) ? ' human' : '')}${p.verified === false ? ' UNVERIFIED' : ''} (${p.body.length}c): ${one(p.body, chars)}`);
+  const omittedLine = omitted > 0 ? [`... (${formatOmittedBanner(omittedPostsSummary(s, omitted))})`] : [];
+  const posts = shown.map((p) => `${p.id} ${p.author}${p.instance && p.instance !== `${p.author}@${s.project}` ? `[${p.instance}]` : ''} ${p.kind}${p.re ? ` re ${p.re}` : ''}${p.waitingOn?.length ? ` ⏳${p.waitingOn.join(',')}` : ''}${selfDeclared(p, humans) ? ' self-id' : (humans?.has(p.author) ? ' human' : '')}${p.verified === false ? ' UNVERIFIED' : ''} (${p.body.length}c): ${one(p.body, chars)}`);
   const clears = (s.waitClears || []).map((c) => `${c.id} ${c.author} cleared wait ${c.post}/${c.on}: ${one(c.reason, chars)}`);
   // each entry is exactly one line: a forged title or name cannot add or fake lines
-  return [head, ...posts, ...clears].map((l) => oneLine(l)).join('\n');
+  return [head, ...omittedLine, ...posts, ...clears].map((l) => oneLine(l)).join('\n');
 }
 
 // Recap prints other people's text: text.js oneLine turns controls, separators, bidi and
