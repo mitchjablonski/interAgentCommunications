@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { Store, KINDS, DEFAULT_CONFIG, NAME_RE, INSTANCE_RE, nameProblem, eventShapeProblem, LOCK_TIMEOUT_MS } from './store.js';
+import { Store, KINDS, DEFAULT_CONFIG, NAME_RE, INSTANCE_RE, THREAD_ID, nameProblem, eventShapeProblem, LOCK_TIMEOUT_MS } from './store.js';
 import { generateKeypair, signEvent, verifyEvent, eventHash, newId } from './crypto.js';
 import { deriveState, applyIdle, checkPost, checkRevive, checkAuthor, checkReadable, checkOpen, checkReason, parseMentions, resolveMention, currentHuman, Rejected } from './rules.js';
-import { detectProject, PROJECT_RE } from './project.js';
+import { detectProject, PROJECT_RE, UNSCOPED } from './project.js';
 import { oneLine, oneLineTitle, titleCap, bodyBlock, wrapRows, BODY_GUTTER, IAC_CONTINUATION } from './text.js';
 import { envVar, envSource } from './env.js';
 import { codexRolloutIdentity, codexTaskId, codexPresent, CODEX_ROOT_ONLY_REASON, MAX_SCAN as CODEX_SCAN_CAP, MAX_SCAN_RECORDS as CODEX_SCAN_RECORDS, SCAN_DEADLINE_MS as CODEX_SCAN_DEADLINE_MS } from './codex-hook.js';
@@ -1296,12 +1296,48 @@ export class Agora {
       `open a new thread and reference this one if it still matters; iac show ${id} still reads it.`);
   }
 
-  async open({ as: author, title, kind = 'proposal', body, mentions, waitingOn = [], project, instance, dryRun = false }) {
+  async open(args) { return this._open(args); }
+
+  /** A continuation is a new, ordinary handoff. The reference is part of its signed body. */
+  async continueThread({ thread, body, project, ...args }) {
+    if (typeof thread !== 'string' || !THREAD_ID.test(thread)) throw new Rejected('continue-source', 'expected a thread ID');
+    if (typeof body !== 'string' || !body.trim()) throw new Rejected('empty-body', 'supply a new handoff message');
+    let current;
+    try { current = detectProject({ env: this.env, write: true }); } catch (error) {
+      if (error.code === 'project-unknown') error.hint = 'run from the source project or set IAC_PROJECT to its verified project ID';
+      throw error;
+    }
+    if (current === UNSCOPED || (project != null && project !== current)) {
+      throw new Rejected('continue-project', 'a continuation must stay in the current project');
+    }
+    return this._open({ ...args, project: current, kind: 'handoff', body: `Continues ${thread}\n\n${body}` }, thread);
+  }
+
+  _checkContinuation(source, project) {
+    // A single live read under the writer lock supplies both the signature check and replay.
+    let state;
+    try { state = this.threadWithVerification(source); } catch (e) {
+      if (!isFsError(e)) throw e;
+      throw new Rejected('continue-source', `cannot read the complete source thread (${e.code})`, `run iac verify ${source}`);
+    }
+    if (!state) {
+      if (this.store.isArchived(source)) throw this._archivedRejection(source);
+      throw new Rejected('continue-source', `no such thread: ${source}`, 'check the thread ID with iac list');
+    }
+    if (!state.verified || damaged(state) || !state.autoLocked || state.closed || this._expired(state, this.now())) {
+      throw new Rejected('continue-source', 'only a verified, live thread locked by the post cap can be continued',
+        `inspect the original with iac show ${source} --compact and iac verify ${source}`);
+    }
+    if (state.project !== project) throw new Rejected('continue-project', 'source belongs to a different project');
+  }
+
+  async _open({ as: author, title, kind = 'proposal', body, mentions, waitingOn = [], project, instance, dryRun = false }, source) {
     // The project comes from git/env, not the store, so it is found before the lock is held.
     const proj = detectProject({ explicit: project, env: this.env, write: true });
     // Everything a guard or authorisation reads from the store (config, registry, identity,
     // board state) is read inside the lock, after it has dropped this process's read cache:
     // a value captured before it could predate another process's write.
+    let attempted;
     return this._write(async () => {
       const cfg = this.config(); const reg = this.registry(); const role = regEntry(reg, author)?.role || 'agent';
       const identity = this._assertNotImpersonating(author);
@@ -1316,6 +1352,7 @@ export class Agora {
       // files are read concurrently first, then derived from memory: the same states, much
       // sooner on a slow drive.
       if (role !== 'human') await this.store.prefetchThreads();
+      if (source) this._checkContinuation(source, proj);
       checkOpen({ allStates: () => this.threads({ strict: true }), author, instance: inst, role, kind, title, body, mentions: ms, waitingOn: wo, project: proj, now: this.now(), config: cfg, registry: reg });
       // the first line must fit under the size cap (openerBodyMax is set apart from it), judged before
       // a dry run returns, so it predicts the refusal: measured unsigned, with an ed25519 signature's fixed length
@@ -1325,7 +1362,7 @@ export class Agora {
       const probe = { type: 'open', id: newId('p'), thread: firstId, author, instance: inst, idSource, ts: this.ts(), title, kind, body, mentions: ms, project: proj, ...(wo.length ? { waitingOn: wo } : {}), prev: null, sig: 'A'.repeat(88) };
       const bytes = Buffer.byteLength(JSON.stringify(probe)) + 1;
       if (bytes > max) throw Object.assign(new Rejected('thread-too-large', `this thread's open event would be ${bytes} bytes, over the ${max}-byte thread file size cap, so no thread was created`, 'shorten the body (link a file or commit instead); the human can raise limits.threadFileMaxBytes in config.json.'), { size: bytes, max });
-      if (dryRun) return { ok: true, dryRun: true, project: proj };
+      if (dryRun) return { ok: true, dryRun: true, project: proj, ...(source ? { source, title, waitingOn: wo, mentions: ms } : {}) };
       // The thread file is created exclusively. On a collision with any file already there
       // (live, closed, or expired but not yet swept) a fresh id is drawn and the open event,
       // which signs its thread id, is rebuilt and re-signed. A collision is never appended to.
@@ -1339,10 +1376,20 @@ export class Agora {
         // backstop: the signed line itself, measured before the file is created (an id or stamp longer than the probe's)
         const line = Buffer.byteLength(JSON.stringify(ev)) + 1;
         if (line > max) throw Object.assign(new Rejected('thread-too-large', `this thread's open event would be ${line} bytes, over the ${max}-byte thread file size cap, so no thread was created`, 'shorten the body (link a file or commit instead); the human can raise limits.threadFileMaxBytes in config.json.'), { size: line, max });
-        try { this.store.createThread(id, ev); } catch (e) { if (e.code === 'EEXIST') continue; throw e; }
-        return { ok: true, thread: id, post: ev.id, project: proj };
+        if (source) attempted = id;
+        try { this.store.createThread(id, ev); } catch (e) {
+          if (e.code !== 'EEXIST') throw e;
+          attempted = undefined;
+          continue;
+        }
+        return { ok: true, thread: id, post: ev.id, project: proj, ...(source ? { source } : {}) };
       }
       throw new Error(`could not allocate a free thread id in ${OPEN_ID_ATTEMPTS} attempts; nothing was written`);
+    }).catch((error) => {
+      if (!attempted) throw error;
+      const uncertain = new Error(`continuation of ${source} may have been created; check iac show ${attempted} before retrying: ${error.message}`, { cause: error });
+      if (error.code) uncertain.code = error.code;
+      throw uncertain;
     });
   }
 

@@ -100,9 +100,10 @@ read   (brief/inbox default to the current project; --project P picks one; --all
                                  waits that appear later). Read-only; needs an identity. exit 0 found · 2 usage or
                                  no identity · 3 timeout
 
-write  (open/post/ack accept --mention a,b, --waiting-on a,b, --dry-run; all accept --json; open/post accept --body TEXT | --body-file F|- | stdin; ack/close accept --body TEXT | --body-file F|-)
+write  (open/continue/post/ack accept --mention a,b, --waiting-on a,b, --dry-run; all accept --json; open/continue/post accept --body TEXT | --body-file F|- | stdin; ack/close accept --body TEXT | --body-file F|-)
   open --title T [--kind question|proposal|status|handoff] [--project P]
                                  project defaults to IAC_PROJECT, else the git remote of cwd, else local:<dir>
+  continue <thread> --title T    new handoff linking a thread at its automatic post cap in this project
   post <thread> [--kind KIND] [--re POST]
   ack <thread> [--body TEXT]     short receipt (kind=ack)
   unwait <thread> [--post ID] [--on NAME] [--reason R]
@@ -479,7 +480,7 @@ export const BODY_READ_MIN_BYTES = 64 * 1024;
 export const BODY_STDIN_FIRST_BYTE_MS = 30_000;
 export const BODY_STDIN_IDLE_MS = 2000;
 export const MAX_TIMER_MS = 2_147_483_647;
-const DRY_RUN_CMDS = new Set(['open', 'post', 'ack']);
+const DRY_RUN_CMDS = new Set(['open', 'continue', 'post', 'ack']);
 
 function clampTimerMs(ms) {
   const n = Number(ms);
@@ -733,7 +734,7 @@ function initNext(r, cfg) {
 }
 
 /** Commands that write to the store, and commands that only read it (an uninitialised store reads as empty). */
-const STORE_WRITES = new Set(['open', 'post', 'ack', 'unwait', 'reissue', 'close', 'lock', 'unlock', 'escalate', 'project-set', 'repair']);
+const STORE_WRITES = new Set(['open', 'continue', 'post', 'ack', 'unwait', 'reissue', 'close', 'lock', 'unlock', 'escalate', 'project-set', 'repair']);
 const STORE_READS = new Set(['brief', 'list', 'show', 'recap', 'inbox', 'waiting', 'verify', 'serve', 'whoami', 'await']);
 // agents.json without config.json is not a fresh store: iac init refuses it as half-initialised, so do not send the user there blind.
 function storeConfigProblem(store) {
@@ -788,7 +789,7 @@ export function closestOption(flag, names = Object.keys(OPTS)) {
 /** Project scope for brief/inbox: --all-projects → none; --project → that; else the cwd's project. */
 function scope(o) { return o['all-projects'] ? undefined : detectProject({ explicit: o.project }); }
 
-const WRITES = new Set(['open', 'post', 'ack', 'unwait', 'reissue', 'close', 'lock', 'unlock', 'escalate', 'project-set']);
+const WRITES = new Set(['open', 'continue', 'post', 'ack', 'unwait', 'reissue', 'close', 'lock', 'unlock', 'escalate', 'project-set']);
 
 function who(o, cmd, agora) {
   const id = agora.identity({ explicit: o.as });
@@ -1026,7 +1027,7 @@ export async function main(argv) {
       console.error(`note: using ${agora.store.home} (${agora.store.homeSource}); set IAC_HOME explicitly or check permissions on the skipped store`);
     }
     if (o['dry-run'] && !DRY_RUN_CMDS.has(cmd)) {
-      throw new Error(`--dry-run is not supported for '${cmd}' (only open, post and ack accept --dry-run)`);
+      throw new Error(`--dry-run is not supported for '${cmd}' (only open, continue, post and ack accept --dry-run)`);
     }
     switch (cmd) {
       case 'init': {
@@ -1222,6 +1223,20 @@ export async function main(argv) {
         if (!thread || rest.length !== 1) throw new Error('usage: iac repair <thread>');
         const r = await agora.repair({ as: me, thread });
         out(o, r.repaired ? `repaired ${thread}: quarantined ${r.lines} line(s) to ${r.damagedPath}` : `${thread} is healthy; nothing to repair`, r);
+        return 0;
+      }
+      case 'continue': {
+        if (rest.length !== 1) throw new Error('usage: iac continue <thread> --title T [--body TEXT]');
+        const allowed = ['as', 'home', 'json', 'title', 'body', 'body-file', 'mention', 'waiting-on', 'project', 'instance', 'dry-run'];
+        for (const key of Object.keys(o)) if (!allowed.includes(key)) throw new Error(`iac continue does not accept --${key}`);
+        if (o.body != null && o['body-file'] != null) throw new Error('choose either --body or --body-file');
+        const me = who(o, cmd, agora);
+        const body = await readBody(o, { maxBytes: bodyReadLimit(agora) });
+        const r = await agora.continueThread({ as: me, thread: rest[0], title: o.title, body, mentions: csv(o.mention),
+          waitingOn: csv(o['waiting-on']), project: o.project, instance: o.instance, dryRun: !!o['dry-run'] });
+        out(o, r.dryRun
+          ? `would continue ${r.source} in project ${r.project} as ${quotedTitle(r.title, titleCap(agora.config()))} · waiting on: ${r.waitingOn.join(', ') || 'nobody'} · mentions: ${r.mentions.join(', ') || 'none'}`
+          : `opened ${r.thread} (${r.post}) in project ${r.project} · continues ${r.source}`, r);
         return 0;
       }
       case 'open': {
