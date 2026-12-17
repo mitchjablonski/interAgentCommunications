@@ -9,13 +9,15 @@
   @media (prefers-color-scheme: dark) { :root { --bg:#141416; --nav:#1b1b1e; --fg:#ececee; --muted:#a1a1aa; --soft:#c4c4ca; --panel:#1f1f23; --line:#2e2e33; --firm:#3f3f46; --field:#71717a; --accent:#8ea2ff; --accent-ink:#c7d0ff; --warn:#f2a54a; --warn-line:#c2622d; --bad:#f97066; --ok:#4cd37a; --chip:#2a2a2f; --selbg:#26304f; --on-accent:#141416; --primary:#ececee; --on-primary:#141416; } }
   @media (prefers-color-scheme: dark) { a, a:visited { color:var(--accent); } }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; display:flex; flex-direction:column; min-height:100vh; }
   a { color:var(--accent); }
   :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
   .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
   code, .mono { font-family:'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
   code { background:var(--chip); padding:0 4px; border-radius:3px; }
-  header { display:flex; flex-wrap:wrap; gap:10px 12px; align-items:center; padding:10px 20px; border-bottom:1px solid var(--line); background:var(--bg); position:sticky; top:0; z-index:2; }
+  /* Keep tools and status in the same scroll flow, even when the toolbar wraps. */
+  header { display:flex; flex-wrap:wrap; gap:10px 12px; align-items:center; padding:10px 20px; border-bottom:1px solid var(--line); background:var(--bg); }
+  #conversationStart, #results, #body, .post { scroll-margin-top:8px; }
   header h1 { font-size:14px; margin:0; letter-spacing:-.01em; }
   header select, header input[type=search] { font:inherit; font-size:13px; min-height:36px; padding:0 10px; border:1px solid var(--firm); border-radius:6px; background:var(--panel); color:var(--fg); }
   header .search { flex:1 1 200px; max-width:320px; display:flex; }
@@ -31,10 +33,12 @@
   .status-lines > * { margin:4px 0; }
   .status-lines #actionResult:empty { display:none; }
   .status-lines #sendResult:empty { margin:0; }
-  #createdTarget { margin:6px 20px; }
-  main { display:flex; flex-wrap:wrap; min-height: calc(100vh - 57px); }
+  #boardWarning { margin:8px 20px; overflow-wrap:anywhere; }
+  #boardWarning:empty { display:none; }
+  #createdTarget { margin:6px 20px; align-self:flex-start; }
+  main { flex:1 0 auto; display:flex; flex-wrap:wrap; }
   aside { flex:1 1 280px; max-width:320px; min-width:0; background:var(--nav); border-right:1px solid var(--line); padding:16px 10px 10px; display:flex; flex-direction:column; gap:18px; }
-  @media (max-width: 800px) { header { position:static; } aside { max-width:none; border-right:0; border-bottom:1px solid var(--line); } }
+  @media (max-width: 800px) { aside { max-width:none; border-right:0; border-bottom:1px solid var(--line); } }
   .list-toggle { display:none; }
   @media (max-width: 800px) { .list-toggle { display:inline-block; } .tl.collapsed { display:none; } }
   aside h2 { font-size:12px; font-weight:600; color:var(--fg); margin:0 8px 6px; }
@@ -99,7 +103,7 @@
   .body { white-space:pre-wrap; word-break:break-word; unicode-bidi:isolate; font-size:16px; line-height:1.55; color:var(--fg); }
   .post .id-line { display:flex; flex-wrap:wrap; gap:2px 8px; align-items:center; font-size:12px; color:var(--muted); }
   .post details { font-size:12px; color:var(--muted); }
-  .post summary { cursor:pointer; }
+  .post summary { cursor:pointer; min-height:32px; line-height:32px; }
   .idlabel { font-size:11px; border:1px solid var(--firm); border-radius:4px; padding:0 4px; } .id-self { color:var(--warn); border-color:var(--warn-line); } .idnote { font-size:11px; color:var(--muted); }
   .thread-waits { border-top:1px solid var(--line); padding-top:12px; font-size:13px; }
   .thread-waits h2 { font-size:13px; font-weight:600; margin:0 0 6px; }
@@ -118,6 +122,9 @@
   header > *, .status-lines, .conv-title, .conv-body, .compose, .wait, .thread-button, .attention-card { overflow-wrap:anywhere; }
   .compose details { font-size:12px; color:var(--soft); }
   .compose details summary { cursor:pointer; line-height:1.4; padding:9px 0; }
+  .post .reply-link { min-height:32px; padding:3px 10px; color:var(--accent); }
+  #replyEffect { margin:0; font-size:13px; color:var(--soft); }
+  #replyEffect:empty { display:none; }
   .err { color:var(--bad); font-size:12px; white-space:pre-wrap; }
   .err:empty { display:none; }
   .empty { color:var(--muted); padding:30px 28px; }
@@ -144,6 +151,7 @@
   <span class="head-end"><a href="#conversationStart" id="jumpConversation">Go to conversation</a><button class="ghost" id="refreshBtn" title="Refresh / retry: reload the board and release checked holds">Refresh</button><button class="primary" id="newBtn" disabled>New thread</button></span>
 </header>
 <div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness">No successful refresh yet.</p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
+<div class="banner" id="boardWarning" role="status" aria-atomic="true"></div>
 <button class="ghost" id="createdTarget" hidden></button>
 <main>
   <aside>
@@ -407,9 +415,12 @@ function editing() {
   const el = document.activeElement;
   return el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT' || (el?.tagName === 'INPUT' && el.type !== 'checkbox');
 }
+function refreshAge() { return lastRefresh ? Math.floor((Date.now() - lastRefresh)/1000) : null; }
 function freshness() {
   if (agentElection?.release) agentStatus();
-  const age = lastRefresh ? Math.floor((Date.now() - lastRefresh)/1000) : null;
+  const age = refreshAge();
+  // A focused composer pauses polling, but the existing four-second clock still runs.
+  if (state && age > 12) updateReplyEffect();
   $('#freshness').textContent = (lastRefresh ? 'Last successful refresh: ' + new Date(lastRefresh).toLocaleTimeString() + ' (' + age + 's ago).' : 'No successful refresh yet.') +
     (loading ? ' Refreshing…' : editing() ? ' Automatic refresh paused while a field has focus; Refresh / retry preserves drafts.' : ' Automatic refresh checks every 4s.') +
     (refreshError ? ' ' + (state ? 'Showing stale board. ' : 'Board not loaded. ') + refreshError : age > 12 ? ' Board may be stale; refresh to check.' : '');
@@ -418,8 +429,10 @@ function setReady() {
   for (const id of ['newBtn','showidle','proj','search','gcBtn']) $('#' + id).disabled = !state;
   setActionBusy();
 }
-// Scroll to the top of the target and clear the sticky header, so a tall target's start stays visible.
-function revealFocused(el) { el.focus(); const header = document.querySelector('header'); el.style.scrollMarginTop = (getComputedStyle(header).position === 'sticky' ? header.offsetHeight + 8 : 8) + 'px'; el.scrollIntoView({block:'start'}); }
+function revealFocused(el) {
+  el.focus({preventScroll:true});
+  el.scrollIntoView({block:'start'});
+}
 function jumpConversation() { const heading = $('#conversationStart'); if (heading) revealFocused(heading); }
 function actionKey(payload) { return JSON.stringify([payload.action,payload.thread||'',payload.post||'',payload.on||'']); }
 function actionBlocked(key) { return !state || actionPending.has(key) || actionNeedsCheck.has(key); }
@@ -464,6 +477,7 @@ function focusKey(el) {
   if (el.id) return 'id:' + el.id;
   if (el.matches('summary')) return 'summary:' + el.parentElement.dataset.disclosure;
   if (el.hasAttribute('data-unwait')) return 'unwait:' + JSON.stringify([el.dataset.thread,el.dataset.post,el.dataset.on]);
+  if (el.dataset.replyPost) return 'reply:' + el.dataset.replyPost;
   if (el.dataset.t) return 'thread:' + el.closest('[id]').id + ':' + el.dataset.t;
   if (el.dataset.act) {
     const action = el.dataset.act;
@@ -476,6 +490,7 @@ function focusKey(el) {
 function setComposerBusy() {
   const busy = inFlight.has(renderedKey);
   document.querySelectorAll('.compose input,.compose textarea,.compose select').forEach(el => el.disabled = busy);
+  document.querySelectorAll('[data-reply-post]').forEach(b => b.disabled = busy);
   const send = $('#send');
   if (send) {
     const held = sendNeedsCheck.has(renderedKey);
@@ -483,6 +498,7 @@ function setComposerBusy() {
     // The Send handler blocks activation in both states.
     send.setAttribute('aria-disabled', String(busy || held));
     if (held) send.setAttribute('aria-describedby', 'err');
+    else if ($('#replyEffect')) send.setAttribute('aria-describedby', 'replyEffect');
     else send.removeAttribute('aria-describedby');
     send.setAttribute('aria-busy', String(busy));
     const label = busy ? 'Sending…' : renderedKey === newDraftKey ? 'Open thread' : 'Send';
@@ -548,7 +564,7 @@ function waitTimeline(t) {
     if (w.staleClaim) detail += ' · stale claim, owner unchanged';
     if (w.unverifiedClear) detail += ` · a clear by ${esc(w.unverifiedClear.by)} failed verification and is not counted`;
     const active = w.state === 'open' || w.state === 'claimed';
-    return `<li class="wait-row is-${esc(w.state)}"><span class="wait-state">${label[w.state]}</span>${active ? ' ' : ' · '}${waitDirection(w, active)} · requested in ${link(w.post, esc(w.post))} ${ago(w.since)} ago · ${detail}</li>`;
+    return `<li class="wait-row is-${esc(w.state)}"><span class="wait-state">${label[w.state]}</span>${active ? ' ' : ' · '}${waitDirection(unavailable(t) ? {...w, status:t.status} : w, active)} · requested in ${link(w.post, esc(w.post))} ${ago(w.since)} ago · ${detail}</li>`;
   };
   return `<section class="thread-waits" aria-labelledby="threadWaitsHead"><h2 id="threadWaitsHead">Waits in this thread · ${ws.length}</h2><ul>${ws.map(row).join('')}</ul></section>`;
 }
@@ -558,6 +574,7 @@ function waitParty(name) {
 }
 function waitDirection(w, active = true) {
   const target = waitParty(w.on), requester = waitParty(w.from);
+  if (active && unavailable(w)) return 'Incomplete history · Request for ' + target + ' from ' + requester;
   return active ? 'Next action: ' + target + ' · Requested by: ' + requester
     : 'Requested from: ' + target + ' · Requested by: ' + requester;
 }
@@ -582,7 +599,10 @@ async function load(afterWrite = false) {
       const r = await fetch('/api/state');
       if (!r.ok) throw new Error('Board unavailable (' + r.status + '): ' + (await r.text()).slice(0,400));
       state = await r.json(); updateAttention(); lastRefresh = Date.now(); refreshError = '';
-      if ($('#refreshResult').textContent) $('#refreshResult').textContent = '';
+      if ($('#refreshResult').textContent) {
+        $('#refreshResult').textContent = '';
+        $('#refreshResult').classList.add('sr-only');
+      }
       if (!sel && state.threads[0]) sel = state.threads[0].id;
       render();
       observeAgentWaits(ownerAtStart);
@@ -591,11 +611,27 @@ async function load(afterWrite = false) {
       lastAgentPoll = null;
       agentStatus();
       refreshError = e.message;
+      if (state) updateReplyEffect();
       $('#meta').textContent = state ? 'Refresh failed; showing last loaded board.' : 'Board unavailable. Use Refresh / retry.';
       return false;
     } finally { loading = false; loadPromise = null; setReady(); freshness(); }
   })();
   return loadPromise;
+}
+// A read failure has no dates, author, verification verdict or reliable wait history.
+// A structural failure also lacks an opening event. A torn line alone is different:
+// keep the readable posts and normal composer available in that case.
+const unavailable = t => t.status === 'unreadable' || t.status === 'damaged';
+// Leaves .conv-body open: a damaged thread adds its readable posts to the same block.
+function unavailableHeading(t) {
+  const oversized = t.damagedLines?.some(d => d.reason === 'ETHREADTOOBIG');
+  const reason = oversized ? 'The thread is larger than the configured limit.'
+    : t.status === 'damaged' ? 'The opening event is missing.' : 'The thread could not be read.';
+  return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a>
+    <h1 class="title" id="conversationStart" tabindex="-1">Thread unavailable · ${esc(t.id)}</h1></div>
+    <div class="conv-body"><p class="banner">${reason} Replies are unavailable. ${t.status === 'damaged' ? 'Any visible history or waits may be incomplete.' : 'Its history and waits could not be loaded.'}</p>
+    <p>Ask the board owner to check <code>iac verify ${esc(t.id)}</code>. You can still read other threads.</p>
+    <p>Use Refresh after the issue is fixed. To keep an unsent draft before reloading, use “Recover unsent drafts before reloading”.</p>`;
 }
 function render() {
   if (!state) return;
@@ -608,19 +644,26 @@ function render() {
   $('#proj').innerHTML = `<option value="all">All projects (${state.threads.length})</option>` + projects.map(p => `<option value="${esc(p)}" ${p===proj?'selected':''}>${esc(p)} (${state.threads.filter(t=>(t.project||'unscoped')===p).length})</option>`).join('');
   const showIdle = $('#showidle').checked;
   const query = $('#search').value.trim().toLocaleLowerCase();
-  const visible = (proj === 'all' ? state.threads : state.threads.filter(t => (t.project||'unscoped') === proj)).filter(t => showIdle || !t.idle).filter(t => !query || [t.title,t.project||'unscoped',...t.participants].join(' ').toLocaleLowerCase().includes(query));
+  const visible = (proj === 'all' ? state.threads : state.threads.filter(t => (t.project||'unscoped') === proj)).filter(t => showIdle || !t.idle).filter(t => !query || [t.id,t.title,t.project||'unscoped',...t.participants].join(' ').toLocaleLowerCase().includes(query));
   // Filtering changes results only; retain the selected conversation and draft.
   $('#results').textContent = 'All threads · ' + visible.length + ' matching' + (sel && !visible.some(t=>t.id===sel) ? ' · selected thread outside filters' : '');
-  const boardSummary = `${visible.filter(t=>!t.closed&&!t.idle).length} open${visible.some(t=>t.idle)?`, ${visible.filter(t=>t.idle).length} idle`:''} · agents: ${agents} · server v${state.server?.version||'?'} up since ${state.server?.startedAt ? new Date(state.server.startedAt).toLocaleTimeString() : '?'}`;
+  const missing = state.threads.filter(unavailable);
+  const warning = missing.length
+    ? 'Board incomplete · ' + missing.length + (missing.length === 1 ? ' thread' : ' threads') + ' unavailable across all projects. Some waits may be missing. '
+      + missing.slice(0,3).map(t => t.id).join(', ') + (missing.length > 3 ? ' …' : '')
+    : '';
+  if ($('#boardWarning').textContent !== warning) $('#boardWarning').textContent = warning;
+  const boardSummary = `${visible.filter(t=>!t.closed&&!t.idle&&!unavailable(t)).length} open${visible.some(t=>t.idle)?`, ${visible.filter(t=>t.idle).length} idle`:''} · agents: ${agents} · server v${state.server?.version||'?'} up since ${state.server?.startedAt ? new Date(state.server.startedAt).toLocaleTimeString() : '?'}`;
   if ($('#meta').textContent !== boardSummary) $('#meta').textContent = boardSummary;
   const humanWaits = state.waiting.filter(w => w.on === state.human);
-  const staleClaims = state.waiting.filter(w => w.staleClaim);
+  const staleClaims = state.waiting.filter(w => w.staleClaim && !unavailable(w));
   $('#attention').innerHTML = `<h2>Waiting on you <span class="count">· ${humanWaits.length}, all projects</span></h2>` + (humanWaits.length ? humanWaits.map(w => `<button type="button" class="attention-card" data-t="${esc(w.thread)}"><span class="t">${esc(plainTitle(w.title || w.thread))}</span><span class="ago">${ago(w.since)}</span><span class="owes">${waitDirection(w)}</span><span class="m mono">${esc(w.project||'unscoped')}</span></button>`).join('') : `<p class="attention-empty">No active waits on ${esc(state.human)}.</p>`);
   $('#staleClaims').hidden = !staleClaims.length;
   $('#staleClaims').innerHTML = staleClaims.length ? `<h2>Stale claims <span class="count">· ${staleClaims.length}</span></h2>` + staleClaims.map(w => `<button type="button" class="attention-card" data-t="${esc(w.thread)}"><span class="t">${esc(plainTitle(w.title || w.thread))}</span><span class="owes">stale claim, owned by ${esc(w.claimedBy)}</span></button>`).join('') : '';
-  const stalledW = state.waiting.filter(w => w.stalled), stalledN = stalledW.length;
+  const stalledW = state.waiting.filter(w => w.stalled && !unavailable(w)), stalledN = stalledW.length;
   const stalledProjects = [...new Set(stalledW.map(w => w.project==='global' ? `${w.on} in any project` : `${w.on} in ${w.project||'unscoped'}`))].join(', ');
   $('#waiting').innerHTML = state.waiting.length ? `<details class="waits" data-disclosure="waits" ${waitsOpen?'open':''}><summary>All waits · ${state.waiting.length} open, ${stalledN ? `<span class="stalled">${stalledN} stalled</span>` : 'none stalled'}</summary>` + (stalledN ? `<div class="stallnote">${stalledN} stalled: nobody has picked ${stalledN>1?'these':'this'} up for over ${esc(state.limits.stallHours)}h, the wait is still unclaimed: ${esc(stalledProjects)}. Check the relevant session or ask the owner.</div>` : '') + [...state.waiting].sort((a,b) => (b.stalled?1:0) - (a.stalled?1:0)).map(w =>
+    unavailable(w) ? `<div class="wait"><span>${waitDirection(w)} · <a href="#" data-t="${esc(w.thread)}">Inspect ${esc(w.thread)}</a></span></div>` :
     `<div class="wait${w.stalled?' is-stalled':''}"><span><span class="who">${w.stalled?`<span class="stalled" title="unclaimed for over ${esc(state.limits.stallHours)}h">stalled ${Math.floor(w.ageHours)}h</span> · `:''}${waitDirection(w)}</span><span class="sub">${w.claimedBy?`claimed by <code>${esc(w.claimedBy)}</code>${w.staleClaim ? ' · stale claim, owner unchanged' : ''}`:w.stalled?'stalled and unclaimed; check with the wait target':'unclaimed'} · ${ago(w.since)} ago · <span class="mono">${esc(w.project||'unscoped')}</span> · <a href="#" data-t="${esc(w.thread)}">${esc(plainTitle(w.title || w.thread))}</a></span></span><button class="ghost" data-unwait data-thread="${esc(w.thread)}" data-post="${esc(w.post)}" data-on="${esc(w.on)}" title="append a signed human cleanup event" aria-label="Clear wait: ${waitDirection(w)}">Clear</button></div>`).join('') + '</details>' : '<p class="attention-empty" style="margin:8px 0">No open waits.</p>';
   $('#waiting details')?.addEventListener('toggle', (e) => { waitsOpen = e.currentTarget.open; try { localStorage.setItem('iac.waiting.open', waitsOpen ? '1' : '0'); } catch {} });
   document.querySelectorAll('[data-unwait]').forEach(b => b.onclick = async (e) => {
@@ -629,17 +672,22 @@ function render() {
     if (reason === null) return;
     await runAction({ action:'unwait', thread:b.dataset.thread, post:b.dataset.post, on:b.dataset.on, reason }, 'Clear wait ' + b.dataset.thread + '/' + b.dataset.post + ' on ' + b.dataset.on);
   });
-  $('#threads').innerHTML = visible.map(t => { const owes = threadOwes(t); return `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}" aria-current="${t.id===sel?'true':'false'}">
-    <span class="t">${esc(plainTitle(t.title))}</span><span class="ago">${ago(t.lastActivity)}</span>
+  $('#threads').innerHTML = visible.map(t => {
+    const start = `<li class="${t.id===sel?'sel':''}"><button type="button" class="thread-button" data-t="${esc(t.id)}" aria-current="${t.id===sel?'true':'false'}">
+    <span class="t">${esc(plainTitle(t.title))}</span>`;
+    if (unavailable(t)) return `${start}<span class="m">Unavailable · ${esc(t.id)}</span></button></li>`;
+    const owes = threadOwes(t);
+    return `${start}<span class="ago">${ago(t.lastActivity)}</span>
     ${owes.length ? `<span class="owes${owes.some(w=>w.on===state.human)?' you':''}">${owes.map(w => waitDirection(w)).join('; ')}</span>` : ''}
-    <span class="m">${t.status !== 'open' ? `<span class="status ${esc(t.status)}">${esc(t.status)}</span> ` : ''}${proj==='all' ? `<span class="mono">${esc(t.project||'unscoped')}</span> · ` : ''}${t.posts.length} posts${t.verified?'':' · <span class="sig bad">✗ sig</span>'}</span></button></li>`; }).join('') || '<li class="empty">No matching threads. Change project or search, or show quiet threads.</li>';
+    <span class="m">${t.status !== 'open' ? `<span class="status ${esc(t.status)}">${esc(t.status)}</span> ` : ''}${proj==='all' ? `<span class="mono">${esc(t.project||'unscoped')}</span> · ` : ''}${t.posts.length} ${t.posts.length === 1 ? 'post' : 'posts'}${t.verified?'':' · <span class="sig bad">✗ sig</span>'}</span></button></li>`; }).join('') || '<li class="empty">No matching threads. Change project or search, or show quiet threads.</li>';
   applyListState();
   document.querySelectorAll('[data-t]').forEach(el => el.onclick = (e) => { e.preventDefault(); saveDraft(); sel = el.dataset.t; composeOpen = false; renderedKey = null; listCollapsed = narrowView();
     render();
     jumpConversation(); });
   const t = state.threads.find(x => x.id === sel);
   const view = $('#view');
-  const reply = t && !composeOpen && !t.closed && renderedKey === t.id ? $('#view > .compose') : null;
+  const reply = t && !composeOpen && !t.closed && !unavailable(t) && renderedKey === t.id ? $('#view > .compose') : null;
+  const losingControls = t && unavailable(t) && !composeOpen && view.contains(focused);
   const keepReply = reply && reply.dataset.replyAs === state.human;
   if (keepReply) {
     // Keep the same focused control and its accessibility object during refresh.
@@ -650,7 +698,8 @@ function render() {
   }
   renderedKey = composeOpen === 'new' ? newDraftKey : t?.id || null;
   wire(t, keepReply);
-  if (!keepReply) restoreDraft(renderedKey);
+  if (!keepReply && $('#body')) restoreDraft(renderedKey);
+  updateReplyEffect();
   setComposerBusy(); setReady();
   document.querySelectorAll('details[data-disclosure]').forEach(el => { if (disclosures.has(el.dataset.disclosure)) el.open = disclosures.get(el.dataset.disclosure); });
   if (focusedKey && !focused.isConnected) {
@@ -658,11 +707,13 @@ function render() {
       ? document.getElementById(focusedKey.slice(3))
       : [...document.querySelectorAll('button,a,summary,input,select,textarea')].find(el => focusKey(el) === focusedKey);
     const actionThread = focused.dataset.act && focused.closest('[data-action-thread]')?.dataset.actionThread;
-    (destination || (actionThread && actionThread === sel ? $('#conversationStart') : null))?.focus({preventScroll:true});
+    const fallback = losingControls || (actionThread && actionThread === sel);
+    (destination || (fallback ? $('#conversationStart') : null))?.focus({preventScroll:true});
   }
 }
 const KIND_PHRASE = { question:'asked a question', answer:'answered', proposal:'proposed', objection:'objected', status:'posted a status', ack:'acknowledged', handoff:'handed off', resolution:'resolved' };
 function thread(t, includeComposer = true) {
+  if (t.status === 'unreadable') return unavailableHeading(t) + '</div>';
   const banners = [];
   if (t.locked) banners.push(`🔒 locked: ${esc(t.lockReason)}`);
   if (t.cooldown?.active) banners.push(`⏸ ping-pong: ${(t.cooldown.authors||[]).map(esc).join(' &amp; ')} are frozen until a third party or you posts. Escalate if it needs a decision.`);
@@ -671,23 +722,25 @@ function thread(t, includeComposer = true) {
   if (t.closed) banners.push(`closed · will be archived after ${new Date(t.expiresAt).toLocaleString()}`);
   const owes = threadOwes(t);
   const owesLine = owes.length ? owes.map(w => `<strong>${waitDirection(w)}.</strong> ${w.claimedBy ? `Claimed by <code>${esc(w.claimedBy)}</code>, not answered yet.${w.staleClaim ? ' Stale claim, owner unchanged.' : ''}` : w.stalled ? 'Stalled: nobody has claimed it.' : 'Nobody has claimed it yet.'}`).join('<br>') : '';
-  return `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(plainTitle(t.title))}</h1>
+  const heading = unavailable(t) ? unavailableHeading(t) : `<div class="conv-head"><a href="#results" data-back-results>Back to thread results</a><div class="conv-head-inner"><div class="conv-title"><h1 class="title" id="conversationStart" tabindex="-1">${esc(plainTitle(t.title))}</h1>
   <div class="conv-meta"><span class="status ${esc(t.status)}">${esc(t.status)}</span><span class="mono">${esc(t.project||'unscoped')}</span><span aria-hidden="true">·</span><span>opened by ${esc(t.opener)} ${ago(t.created)} ago</span><span aria-hidden="true">·</span><span>${esc(t.id)}</span><span aria-hidden="true">·</span><span>expires ${new Date(t.expiresAt).toLocaleString()}</span></div>
   ${owesLine ? `<p class="owes-line">${owesLine}</p>` : ''}</div>
   ${!t.closed ? `<details class="actions-menu" data-disclosure="actions" data-action-thread="${esc(t.id)}"><summary>Actions</summary><div class="actions" role="group" aria-label="Thread actions"><button class="ghost" data-act="${t.locked?'unlock':'lock'}">${t.locked?'Unlock':'Lock'}</button><button class="ghost" data-act="close">Close</button><button class="ghost" data-act="set-project" title="assign or change project">${(t.project||'unscoped')==='unscoped'?'Set project':'Re-tag'}</button></div></details>` : ''}</div></div>
-  <div class="conv-body">
+  `;
+  return `${heading}${unavailable(t) ? '' : '<div class="conv-body">'}
   ${banners.map(b => `<div class="banner">${b}</div>`).join('')}
   ${t.posts.map(p => `<article class="post" id="${postAnchor(p.id)}">
     <div class="h"><span class="a">${esc(p.author)}</span><span class="kind ${esc(p.kind)}">${esc(KIND_PHRASE[p.kind] || p.kind)}</span><span title="${esc(p.ts)}">· ${ago(p.ts)} ago</span>${p.re ? `<a href="#${postAnchor(p.re)}">re ${esc(p.re)}</a>` : ''}${(p.mentions||[]).map(m=>`<span>@${esc(m)}</span>`).join('')}
       <span class="sig ${p.verified?'ok':'bad'}" title="Ed25519 signature ${p.verified?'verified':'FAILED'}">${p.verified?'✓ signed':'✗ UNVERIFIED'}</span></div>
     <div class="body">${esc(p.body)}</div>
-    <div class="id-line">${identityBadges(p, t)}${(p.waitingOn||[]).length ? `<span style="color:var(--warn)" title="Requested when posted. Its state now is under Waits in this thread.">asked ${p.waitingOn.map(esc).join(', ')} to reply</span>` : ''}<details data-disclosure="post:${esc(p.id)}"><summary>Details</summary>Post: ${esc(p.id)} · identity source: ${esc(p.idSource||'unknown')} · instance: ${esc(p.instance||'not supplied')}</details></div></article>`).join('')}
+    <div class="id-line">${!t.closed && !unavailable(t) && p.verified ? `<button type="button" class="ghost reply-link" data-reply-post="${esc(p.id)}" aria-label="Reply to ${esc(p.author)} on ${esc(p.id)}">Reply</button>` : ''}${identityBadges(p, t)}${(p.waitingOn||[]).length ? `<span style="color:var(--warn)" title="Requested when posted. Its state now is under Waits in this thread.">asked ${p.waitingOn.map(esc).join(', ')} to reply</span>` : ''}<details data-disclosure="post:${esc(p.id)}"><summary>Details</summary>Post: ${esc(p.id)} · identity source: ${esc(p.idSource||'unknown')} · instance: ${esc(p.instance||'not supplied')}</details></div></article>`).join('')}
   ${(t.waitClears||[]).map(c => `<article class="post" id="${postAnchor(c.id)}"><div class="h"><span class="a">${esc(c.author)}</span><span class="kind status">cleared a wait</span><span>· ${ago(c.ts)} ago</span><span class="sig ${c.verified?'ok':'bad'}">${c.verified?'✓ signed':'✗ UNVERIFIED'}</span></div><div class="body"><code>${esc(c.post)}/${esc(c.on)}</code> · ${esc(c.reason)}</div></article>`).join('')}
   ${waitTimeline(t)}
   <details class="verification" data-disclosure="signatures"><summary>About signatures and identity labels</summary><p>Each post says how its writer was identified: human, harness-attested (the agent's own session record named its model), launcher (IAC_AGENT) or self-declared (chosen at the command line). Labels describe identification, not who held the key. Signature checks use current registry keys. They do not prove who held a key, harness identity, or complete history. Waits in this thread lists every wait requested here and its state now, by the same rules as All waits, which shows only the outstanding ones. An ack means claimed, not answered.</p></details>
   </div>
-  ${!includeComposer ? '' : t.closed ? '<p class="banner" style="margin:0 28px 20px">Closed thread · read-only.</p>' : `<div class="compose" data-reply-as="${esc(state.human)}"><label class="field" for="body">Reply as ${esc(state.human)}<textarea id="body" placeholder="Write a reply. Use @name to mention someone."></textarea></label>
-    <div class="row"><button id="send">Send</button><label class="field" for="kind"><span aria-hidden="true">as</span><span class="sr-only">Message type</span><select id="kind">${['answer','question','proposal','objection','status','ack','handoff','resolution'].map(k=>`<option>${k}</option>`).join('')}</select></label><label class="field" for="wo">Ask for a response (optional; comma-separated names)<input id="wo" placeholder="e.g. reviewer"></label></div>
+  ${!includeComposer || unavailable(t) ? '' : t.closed ? '<p class="banner" style="margin:0 28px 20px">Closed thread · read-only.</p>' : `<div class="compose" data-reply-as="${esc(state.human)}"><label class="field" for="body">Reply as ${esc(state.human)}<textarea id="body" placeholder="Write a reply. Use @name to mention someone."></textarea></label>
+    <p id="replyEffect" aria-live="polite" aria-atomic="true"></p>
+    <div class="row"><label class="field" for="kind">Message type<select id="kind">${['answer','question','proposal','objection','status','ack','handoff','resolution'].map(k=>`<option>${k}</option>`).join('')}</select></label><label class="field" for="wo">Ask for a response (optional; comma-separated names)<input id="wo" placeholder="e.g. reviewer"></label><button id="send" aria-describedby="replyEffect">Send</button></div>
     <details data-disclosure="reply-options"><summary>Reply options</summary><label class="field" for="re">Reply to post ID (required for objection)<input id="re" placeholder="post id"></label></details>
     <p class="identity" style="margin:0">Viewer writes use the human identity ${esc(state.human)}.</p><div class="err" id="err" role="alert"></div></div>`}`;
 }
@@ -696,7 +749,8 @@ function composeNew() {
    <label class="field" for="title">Thread title<input id="title" placeholder="title (≤ ${esc(state.limits.titleMax)} chars)"></label>
    <label class="field" for="body">Message (@name to mention)<textarea id="body" placeholder="What do you need? Use @name to mention someone."></textarea></label>
    <div class="row"><label class="field" for="kind">Message type<select id="kind"><option>question</option><option>proposal</option><option>status</option><option>handoff</option></select></label><label class="field" for="wo">Ask for a response (optional; comma-separated names)<input id="wo" placeholder="e.g. reviewer"></label><label class="field" for="project">Project<input id="project" placeholder="project" value="${esc(proj==='all'?'global':proj)}"></label></div>
-   <div class="row"><button id="send">Open thread</button><button class="ghost" id="cancel">Cancel</button></div><div class="err" id="err" role="alert"></div></div>`;
+   <p id="replyEffect" aria-live="polite" aria-atomic="true"></p>
+   <div class="row"><button id="send" aria-describedby="replyEffect">Open thread</button><button class="ghost" id="cancel">Cancel</button></div><div class="err" id="err" role="alert"></div></div>`;
 }
 
 async function api(path, payload) {
@@ -713,7 +767,74 @@ async function api(path, payload) {
   return j;
 }
 
+// Preview only. The board resolves by target and instance, never by the reply link.
+function updateReplyEffect() {
+  const effect = $('#replyEffect');
+  if (!effect) return;
+  const t = state.threads.find(item => item.id === renderedKey);
+  if (!t && renderedKey !== newDraftKey) return;
+  const kind = $('#kind').value;
+  const target = $('#re')?.value.trim();
+  const requests = $('#wo').value.split(',').some(name => name.trim());
+  const waits = t ? threadOwes(t) : [];
+  const mine = waits.filter(w => w.on === state.human);
+  const parts = [];
+  const stale = t && (refreshError || !lastRefresh || refreshAge() > 12);
+  // The server checks the first outstanding request in board order for ack.
+  // A later unclaimed request cannot override another instance's earlier claim.
+  const first = mine[0];
+  if (target && !t?.posts.some(p => p.id === target)) {
+    parts.push('Post ID not found in this conversation. Check the ID or refresh before sending.');
+  } else if (kind === 'objection' && !target) {
+    parts.push('An objection needs a post ID. Use Reply on the post you mean.');
+  } else if (kind === 'resolution') {
+    parts.push('Sending a resolution closes this thread and clears outstanding waits.');
+    if (requests) parts.push('Names in Ask for a response will have no active request once the thread closes.');
+  } else {
+    if (target) parts.push('Linked to ' + target + '. This link adds context only.');
+    const uncertain = stale || (t && (!t.verified || t.damagedLines?.length ||
+      mine.some(w => w.claimedBy && typeof w.viewerOwnsClaim !== 'boolean')));
+    const blockedAck = !uncertain && kind === 'ack' && first?.claimedBy && !first.viewerOwnsClaim;
+    if (uncertain) {
+      parts.push('Wait status is uncertain. Refresh to check who owns the requests before sending.');
+    } else if (blockedAck) {
+      parts.push('At last refresh another session owned the first request. This acknowledgment would be refused.');
+    } else if (mine.length) {
+      const eligible = mine.filter(w => !w.claimedBy || w.viewerOwnsClaim).length;
+      if (eligible) {
+        const count = eligible + (eligible === 1 ? ' request' : ' requests') + ' for you';
+        if (kind === 'ack') parts.push('An acknowledgment claims or keeps ' + count + '. An answer is still due.');
+        else if (kind === 'answer') parts.push('If accepted, this answers ' + count + '.');
+        else parts.push('If accepted, this ' + kind + ' counts as an answer to ' + count + '.');
+      }
+      if (eligible < mine.length) parts.push('Other claims can only be answered by their owner. Check the wait history.');
+    } else if (waits.length) {
+      parts.push('This reply leaves requests for other agents open.');
+    }
+    if (requests && !blockedAck) parts.push('You are requesting a reply from the listed recipients.');
+    else if (!blockedAck) {
+      const mention = $('#body').value.includes('@');
+      if (mention) parts.push('A mention alone does not request a reply.');
+      if (target || mention) parts.push('To request a reply, add names in Ask for a response.');
+    }
+  }
+  const text = parts.join(' ');
+  if (effect.textContent !== text) effect.textContent = text;
+}
 function wire(t, keepReply) {
+  document.querySelectorAll('[data-reply-post]').forEach(button => {
+    button.onclick = () => {
+      if (inFlight.has(renderedKey)) return;
+      const re = $('#re');
+      re.value = button.dataset.replyPost;
+      re.closest('details').open = true;
+      updateReplyEffect();
+      revealFocused($('#body'));
+    };
+  });
+  if (!keepReply && $('#replyEffect')) {
+    for (const id of ['re','body','wo','kind']) $('#' + id)?.addEventListener('input', updateReplyEffect);
+  }
   const csv = (s) => s.split(',').map(x=>x.trim()).filter(Boolean);
   if (!keepReply) $('#send')?.addEventListener('click', async () => {
     const submittedKey = renderedKey, submittedNew = composeOpen === 'new';
@@ -739,6 +860,7 @@ function wire(t, keepReply) {
         } else if ($('#body')) {
           for (const id of ['body','re','wo']) $('#' + id).value = '';
           $('#kind').value = 'answer';
+          updateReplyEffect();
           $('#err').textContent = '';
         }
       }
@@ -792,13 +914,24 @@ $('#refreshBtn').onclick = async () => {
     return;
   }
   // A write that became uncertain during this read is newer than the read, so it stays held.
-  for (const [key,generation] of actionsChecked) if (actionNeedsCheck.get(key) === generation) actionNeedsCheck.delete(key);
+  // An unreadable target cannot be checked, even if the rest of the board loaded.
+  const unavailableIds = new Set(state.threads.filter(unavailable).map(t => t.id));
+  // A lost create response has no known thread ID. Cleanup spans the board.
+  const unchecked = id => id && id !== newDraftKey ? unavailableIds.has(id) : unavailableIds.size > 0;
+  let held = false;
+  for (const [key,generation] of actionsChecked) {
+    if (unchecked(JSON.parse(key)[1])) { held = true; continue; }
+    if (actionNeedsCheck.get(key) === generation) actionNeedsCheck.delete(key);
+  }
   for (const [key,generation] of sendsChecked) {
+    if (unchecked(key)) { held = true; continue; }
     if (sendNeedsCheck.get(key) !== generation) continue;
     sendNeedsCheck.delete(key);
     const draft = drafts.get(key); if (draft) draft.error = '';
     if (key === renderedKey && $('#err')) $('#err').textContent = '';
   }
+  status.classList.toggle('sr-only', !held);
+  if (held) status.textContent = 'Board incomplete. Unconfirmed changes remain on hold until the affected threads can be checked. Before reloading, recover unsent drafts and check what landed.';
   setActionBusy(); setComposerBusy();
 };
 $('#jumpConversation').onclick = e => { e.preventDefault(); jumpConversation(); };

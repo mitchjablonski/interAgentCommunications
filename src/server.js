@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Rejected } from './api.js';
+import { Rejected, resolveInstance } from './api.js';
 
 const HTML = path.join(path.dirname(fileURLToPath(import.meta.url)), 'viewer.html');
 
@@ -98,8 +98,19 @@ export function serve(agora, port) {
         if (!agora.store.threadListingAvailable()) return json(res, 503, { error: 'Thread list unavailable. Retry refresh.' });
         const threads = agora.threadsWithVerification()
           .sort((a, b) => Date.parse(b.lastActivity) - Date.parse(a.lastActivity));
+        const waiting = agora.waitingBoard();
+        // Compare with the same human instance used by post(). Do not expose an
+        // additional instance label or imply that a write would be accepted.
+        for (const w of waiting) {
+          if (w.on !== human || !w.claimedBy) continue;
+          try {
+            w.viewerOwnsClaim = w.claimedBy === resolveInstance({ agent: human, project: w.project, env: agora.env });
+          } catch (error) {
+            if (error.code !== 'bad-instance') throw error; // Unknown ownership is still readable.
+          }
+        }
         return json(res, 200, { human, registry: Object.fromEntries(Object.entries(agora.registry()).map(([k, v]) => [k, { role: v.role }])),
-          limits: agora.config().limits, threads, waiting: agora.waitingBoard(), now: agora.ts(), server: { version, startedAt, home: agora.store.home } });
+          limits: agora.config().limits, threads, waiting, now: agora.ts(), server: { version, startedAt, home: agora.store.home } });
       }
       if (req.method === 'POST' && url.pathname === '/api/open') {
         const b = texts(await body(req), ['title', 'body'], ['kind', 'project']);
