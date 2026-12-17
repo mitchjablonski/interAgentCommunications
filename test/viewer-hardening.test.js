@@ -47,10 +47,6 @@ test('viewer: failed directory reads cannot establish an empty notification base
   const { a } = fresh(t);
   const { base } = await started(t, a);
   const read = () => fetch(base + '/api/state');
-  const empty = await read();
-  assert.equal(empty.status, 200);
-  assert.deepEqual((await empty.json()).threads, []);
-  const wait = await a.open({ as: 'sol', title: 'Review', body: 'Please review.', kind: 'question', waitingOn: ['fable'] });
   const original = fs.readdirSync;
   let failure, reads = 0;
   try {
@@ -61,9 +57,18 @@ test('viewer: failed directory reads cannot establish an empty notification base
       }
       return original.call(this, dir, ...args);
     };
+    const empty = await read();
+    assert.equal(empty.status, 200);
+    const initial = await empty.json();
+    assert.deepEqual(initial.threads, []);
+    assert.deepEqual(initial.waiting, []);
+    assert.equal(reads, 1, 'an empty board also shares one listing across the entire response');
+    const wait = await a.open({ as: 'sol', title: 'Review', body: 'Please review.', kind: 'question', waitingOn: ['fable'] });
     for (failure of ['EACCES', 'EPERM', 'EBUSY', 'ENOENT']) {
+      reads = 0;
       const unavailable = await read();
       assert.equal(unavailable.status, 503, failure);
+      assert.equal(reads, 1, 'a failed listing ends the request');
       assert.deepEqual(await unavailable.json(), { error: 'Thread list unavailable. Retry refresh.' });
       assert.deepEqual(a.store.threadIds(), []);
       assert.deepEqual(a.store.threadNames(), []);
@@ -159,11 +164,8 @@ test('viewer: Origin pins (null, userinfo trick, cross-origin GET) are refused',
   assert.equal(a.threads().length, 0);
 });
 
-/**
- * Run the page's own script in a VM with an inert DOM, then render a thread with its own thread().
- * Everything the script touches at load is a stub; only the pure render path is real.
- */
-function pageRenderer(html) {
+/** Run the served page script with an inert DOM and no background timers. */
+function pageContext(html, overrides = {}) {
   const src = html.slice(html.indexOf('>', html.indexOf('<script')) + 1, html.lastIndexOf('</script>'));
   const stub = new Proxy(function () {}, {
     get: (_, k) => (k === Symbol.toPrimitive ? () => '' : k === 'then' ? undefined : stub),
@@ -173,11 +175,61 @@ function pageRenderer(html) {
     document: stub, window: stub, localStorage: stub, navigator: stub, Notification: stub, location: stub, history: stub,
     matchMedia: () => stub, getComputedStyle: () => stub, requestAnimationFrame: () => 0,
     setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {}, clearInterval: () => {},
-    fetch: () => new Promise(() => {}), console, URL, Date, Intl, Math, JSON,
+    fetch: () => new Promise(() => {}), console, URL, Date, Intl, Math, JSON, ...overrides,
   });
-  vm.runInContext(`${src}\n;globalThis.__render = (s, t) => { state = s; return thread(t); };`, ctx);
-  return ctx.__render;
+  vm.runInContext(src, ctx);
+  return ctx;
 }
+
+function pageRenderer(html) {
+  return vm.runInContext('(s, t) => { state = s; return thread(t); }', pageContext(html));
+}
+
+test('viewer: a missing listing resets agent alerts until the first successful refresh', async (t) => {
+  const { a, home } = fresh(t);
+  const { base } = await started(t, a);
+  const shown = [], statuses = [];
+  class Notification {
+    static permission = 'granted';
+    static requestPermission() { throw new Error('already granted'); }
+    constructor(_title, options) { shown.push(options.tag); }
+  }
+  const ctx = pageContext(await (await fetch(base + '/')).text(), {
+    window: { isSecureContext: true, location: new URL(base), Notification,
+      addEventListener() {}, matchMedia: () => ({ addEventListener() {} }) },
+    localStorage: { getItem: key => ['iac.notifications.enabled', 'iac.notifications.agents'].includes(key) ? '1' : null },
+    navigator: { locks: { request: (_name, _options, acquired) => acquired() } },
+    AbortController,
+    fetch: async url => {
+      assert.equal(url, '/api/state');
+      const response = await fetch(base + url);
+      statuses.push(response.status);
+      return response;
+    },
+  });
+  // The initial load is awaiting fetch. Skip layout only, keeping the real
+  // poll, single-tab listener, verification and notification paths intact.
+  const first = vm.runInContext('render = () => {}; loadPromise', ctx);
+  const refresh = () => vm.runInContext('load()', ctx);
+  assert.equal(await first, true);
+  assert.deepEqual(statuses, [200]);
+  assert.deepEqual(shown, []);
+
+  const dir = path.join(home, 'threads');
+  fs.rmdirSync(dir); // Empty directory in this test's synthetic store.
+  assert.equal(await refresh(), false);
+  assert.deepEqual(statuses, [200, 503]);
+  fs.mkdirSync(dir);
+  await a.open({ as: 'sol', title: 'During outage', body: 'Review this.', waitingOn: ['fable'] });
+  assert.equal(await refresh(), true);
+  assert.deepEqual(shown, [], 'the first successful poll must silently observe existing requests');
+  await a.open({ as: 'fable', title: 'After recovery', body: 'New request.', waitingOn: ['sol'] });
+  assert.equal(await refresh(), true);
+  assert.deepEqual(shown, ['iac-agent-request']);
+  assert.equal(await refresh(), true);
+  assert.deepEqual(shown, ['iac-agent-request'], 'unchanged requests stay silent');
+  assert.deepEqual(statuses, [200, 503, 200, 200, 200]);
+});
 
 test('viewer: forged post fields and a javascript: issueUrl render as text, not markup', async (t) => {
   const { a } = fresh(t);
