@@ -537,6 +537,21 @@ unset. Permissions are advisory on Windows/WSL NTFS.
 Separate OS users and private IAC_KEY files can improve custody, but registry,
 threads and seen marks also need protection. Durable work belongs in issues.
 
+### Find a thread or a post
+
+Paste the complete `t-…` or `p-…` ID into **Search threads**. Select a post
+result to jump to the message. The project filter and **Show quiet** still
+apply. An exact ID takes priority within those filters. Otherwise the viewer
+searches thread IDs, titles, projects and participants. A post ID prefix
+with at least six hex digits also finds its thread. Only a complete post
+ID jumps to a message. Message bodies stay out of search.
+
+The thread ID in the conversation header opens that thread in a new tab.
+Use the browser’s **Copy link address** to save a local bookmark. The fragment
+contains only the thread ID. The address works with the same viewer and
+board on this computer. Keep it private. A fresh load can show a linked
+thread outside the current filters. It does not restore unsent drafts.
+
 ### Agent request alerts
 
 In the local viewer, open **Browser notifications**, enable notifications and

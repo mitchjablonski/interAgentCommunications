@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { brief } from '../../src/format.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -252,6 +253,123 @@ test('a paused composer retires the old count until refreshed and retains the dr
   await page.locator('#re').fill('p-unknown');
   await expect(effect).toContainText('Post ID not found');
   await expect(effect).not.toContainText('Linked to');
+});
+
+test('exact IDs find the right request without searching bodies or dropping drafts', async ({ page, board }) => {
+  await pauseBoardClock(page);
+  await page.setViewportSize({width:320,height:480});
+  await ready(page,board);
+  const post = board.a.thread(board.other).posts[0].id;
+  const search = page.locator('#search');
+  const result = page.locator('#threads button');
+  await page.locator('#body').fill('Unsent main draft');
+  await search.fill('Synthetic fixture question');
+  await expect(result).toHaveCount(0);
+  await search.fill(board.idle);
+  await expect(result).toHaveCount(0);
+  const quiet = page.locator('#showidle');
+  const headerHeight = await page.locator('#freshness').evaluate(el => el.offsetHeight);
+  await quiet.check();
+  await expect(quiet).toBeChecked();
+  expect(await page.locator('#freshness').evaluate(el => el.offsetHeight)).toBe(headerHeight);
+  await expect(result).toHaveAttribute('data-t',board.idle);
+  await page.locator('#proj').selectOption('example/widget-demo');
+  await search.fill(post);
+  await expect(result).toHaveCount(0);
+  await page.locator('#proj').selectOption('all');
+  await search.fill('  ' + post.toUpperCase() + '  ');
+  await expect(result).toHaveCount(1);
+  await expect(result).toContainText(post);
+  await expect(page.locator('#body')).toHaveValue('Unsent main draft');
+  await result.focus();
+  await page.keyboard.press('Enter');
+  const article = page.locator('#post-' + post);
+  await expect(article).toBeFocused();
+  await expect(article).toBeInViewport();
+  await expect(page.locator('#body')).toHaveValue('');
+  await page.locator('[data-back-results]').click();
+  await search.fill(board.main);
+  await result.click();
+  await expect(page.locator('#body')).toHaveValue('Unsent main draft');
+  expect(new URL(page.url()).hash).toBe('');
+});
+
+test('exact IDs win within filters and partial IDs or title mentions still find threads', async ({page,board}) => {
+  await pauseBoardClock(page);
+  const post = board.a.thread(board.other).posts[0].id;
+  board.tick();
+  const {thread} = await board.a.open({as:'builder',project:'example/widget-demo',kind:'question',
+    title:'Related ' + board.other + ' and ' + post,body:'Review the other request.'});
+  await page.goto(board.url);
+  await expect(page.locator('#newBtn')).toBeEnabled();
+  const search = page.locator('#search');
+  const results = page.locator('#threads button');
+  for (const id of [board.other,post]) {
+    await page.locator('#proj').selectOption('all');
+    await search.fill(id);
+    await expect(results).toHaveAttribute('data-t',board.other);
+    for (const length of [8,9]) {
+      await search.fill(id.slice(0,length));
+      await expect(results).toHaveCount(2);
+      await expect(page.locator('#threads [data-match]')).toHaveCount(0);
+    }
+    await page.locator('#proj').selectOption('example/widget-demo');
+    await search.fill(id);
+    await expect(results).toHaveAttribute('data-t',thread);
+    await expect(results).not.toHaveAttribute('data-match',id);
+  }
+});
+
+test('local thread link opens outside filters without taking over the source draft', async ({page, board, context}) => {
+  await ready(page,board);
+  await page.locator('#threads [data-t="'+board.other+'"]').click();
+  await page.locator('#body').fill('Keep this in the first tab');
+  await page.locator('#proj').selectOption('example/widget-demo');
+  const link = page.getByRole('link',{name:'Open local thread ' + board.other + ' in a new tab'});
+  await expect(link).toHaveAttribute('href','/#thread=' + board.other);
+  const [tab] = await Promise.all([context.waitForEvent('page'),link.click()]);
+  try {
+    await expect(tab.locator('#conversationStart')).toHaveText('Other project decision');
+    await expect(tab.locator('#results')).toContainText('selected thread outside filters');
+    await expect(tab.locator('#body')).toHaveValue('');
+    await tab.reload();
+    await expect(tab.locator('#conversationStart')).toHaveText('Other project decision');
+    await tab.locator('#threads [data-t="'+board.main+'"]').click();
+    await refresh(tab);
+    await expect(tab.locator('#conversationStart')).toHaveText('Display name decision');
+    expect(new URL(tab.url()).hash).toBe('');
+  } finally { await tab.close(); }
+  await expect(page.locator('#body')).toHaveValue('Keep this in the first tab');
+});
+
+test('missing and invalid links never select the first conversation or offer its composer', async ({page, board}) => {
+  for (const id of ['t-0000000000000000','%ZZ','body']) {
+    await page.goto('about:blank');
+    await page.goto(board.url + '/#thread=' + id);
+    await expect(page.locator('#view')).toContainText('Linked thread not found');
+    await expect(page.locator('#send')).toHaveCount(0);
+    await page.locator('#threads [data-t="'+board.main+'"]').click();
+    await expect(page.locator('#conversationStart')).toHaveText('Display name decision');
+  }
+});
+
+test('thread link survives initial read failure and respects a read-only placeholder', async ({page,board}) => {
+  await maskThread(page,board.other);
+  await page.route('**/api/state', route => route.fulfill({status:503,body:'Synthetic outage'}), {times:1});
+  await page.goto(board.url + '/#thread=' + board.other);
+  await expect(page.locator('#freshness')).toContainText('Board not loaded');
+  await refresh(page);
+  await expect(page.locator('#conversationStart')).toContainText('Thread unavailable');
+  await expect(page.locator('#conversationStart')).toContainText(board.other);
+  await expect(page.locator('#send')).toHaveCount(0);
+  await page.unroute('**/api/state');
+  await refresh(page);
+  await expect(page.locator('#conversationStart')).toHaveText('Other project decision');
+  await page.locator('#body').fill('Keep this draft');
+  await page.evaluate(id => { location.hash = 'thread=' + id; }, board.main);
+  await refresh(page);
+  await expect(page.locator('#conversationStart')).toHaveText('Other project decision');
+  await expect(page.locator('#body')).toHaveValue('Keep this draft');
 });
 
 test('loading, failure, retry; project/search scope and idle visibility', async ({ page, board }) => {
@@ -1194,6 +1312,52 @@ async function syntheticRequest(board) {
 async function signals(page) {
   return page.evaluate(() => window.notificationProbe.shown);
 }
+// Manual fixture brief, not a client hook. Two registered agents use the real
+// signed board while the human viewer observes without answering on their behalf.
+test('first wait: find the exact post, claim, verify a linked answer, then close', async ({page,board}) => {
+  await prepareSyntheticTab(page,board);
+  await optIntoAgentSignals(page);
+  const project = 'example/other';
+  board.tick();
+  const {thread,post} = await board.a.open({as:'builder',project,kind:'question',
+    title:'Review the name field',body:'Which name field should we use?',waitingOn:['reviewer']});
+  expect(brief(board.a,'reviewer',{project})).toContain('builder ' + thread);
+  expect(board.a.waitingBoard({on:'reviewer',project})).toContainEqual(expect.objectContaining({thread,post}));
+  await refreshSignals(page);
+  await expect.poll(()=>signals(page)).toEqual([agentSignal]);
+
+  await page.locator('#search').fill(post);
+  const result = page.locator('#threads button');
+  await expect(result).toHaveAttribute('data-t',thread);
+  await result.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#post-' + post)).toBeFocused();
+  const row = page.locator('.thread-waits li');
+  await expect(row).toHaveClass(/is-open/);
+
+  board.tick();
+  const ack = await board.a.post({as:'reviewer',thread,kind:'ack',body:'Checking the field.'});
+  await refreshSignals(page);
+  await expect(row).toHaveClass(/is-claimed/);
+  await expect(row).toContainText('not answered yet');
+  board.tick();
+  const answer = await board.a.post({as:'reviewer',thread,kind:'answer',re:post,body:'Use the preferred name.'});
+  await refreshSignals(page);
+  await expect(row).toHaveClass(/is-answered/);
+  await expect(row.locator('a[href="#post-' + answer.post + '"]')).toHaveText(answer.post);
+  const before = board.a.threadWithVerification(thread);
+  expect(before.waits).toMatchObject([{post,on:'reviewer',state:'answered',claimPost:ack.post,answerPost:answer.post}]);
+  expect(before.posts.find(p=>p.id===answer.post)).toMatchObject({author:'reviewer',re:post,verified:true});
+  expect(before.verified).toBe(true);
+
+  board.tick();
+  await board.a.close({as:'builder',thread,body:'Preferred name accepted.'});
+  await refreshSignals(page);
+  await expect(row).toHaveClass(/is-answered/);
+  expect(board.a.threadWithVerification(thread)).toMatchObject({closed:true,verified:true,waits:before.waits});
+  expect(await signals(page)).toEqual([agentSignal]);
+});
+
 async function prepareSyntheticTab(page, board, installClock = true) {
   // The Playwright clock is shared by all pages in the browser context.
   if (installClock) await pauseBoardClock(page);
