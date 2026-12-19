@@ -54,12 +54,12 @@ export function loadConfig(file = DEFAULT_CONFIG) {
   return validateConfig(normalizeConfig(JSON.parse(fs.readFileSync(file, 'utf8'))));
 }
 
-// Preserves `#` inside terms; skips only blank lines and full-line `#` comments.
+const normalizedTermChars = (t) => [...String(t).normalize('NFKC').toLowerCase()].filter((c) => /[\p{L}\p{N}]/u.test(c));
+const isValidTerm = (t, min = 3) => normalizedTermChars(t).length >= min;
+
+// Preserves `#` inside terms; skips blank lines and full-line `#` comments. loadRuntimeTerms drops and counts terms that are too short.
 export function parseTermsText(text) {
-  return text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length >= 3 && !line.startsWith('#'));
+  return text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#'));
 }
 
 export function loadRuntimeTerms(config, {
@@ -71,24 +71,24 @@ export function loadRuntimeTerms(config, {
   defaultTermsFile = DEFAULT_TERMS_FILE,
 } = {}) {
   const extra = [];
-  const bounded = [...config.boundedTerms];
-  for (const t of flags) {
-    const trimmed = String(t).trim();
-    if (trimmed.length >= 3) extra.push(trimmed);
-  }
-  if (env.IAC_PRIVATE_TERMS) {
-    for (const part of String(env.IAC_PRIVATE_TERMS).split(',')) {
-      const trimmed = part.trim();
-      if (trimmed.length >= 3) extra.push(trimmed);
+  let ignoredTermCount = 0;
+  const addTerms = (terms) => {
+    for (const t of terms) {
+      const trimmed = String(t).trim();
+      if (isValidTerm(trimmed, 3)) extra.push(trimmed);
+      else if (trimmed) ignoredTermCount++;
     }
-  }
+  };
+  const bounded = [...config.boundedTerms];
+  addTerms(flags);
+  if (env.IAC_PRIVATE_TERMS) addTerms(String(env.IAC_PRIVATE_TERMS).split(','));
   if (useTermsFile) {
     const explicitFile = env.IAC_PRIVATE_TERMS_FILE;
     if (explicitFile) {
       if (!fs.existsSync(explicitFile)) throw new Error(`IAC_PRIVATE_TERMS_FILE does not exist: ${explicitFile}`);
-      extra.push(...parseTermsText(fs.readFileSync(explicitFile, 'utf8')));
+      addTerms(parseTermsText(fs.readFileSync(explicitFile, 'utf8')));
     } else if (defaultTermsFile && fs.existsSync(defaultTermsFile)) {
-      extra.push(...parseTermsText(fs.readFileSync(defaultTermsFile, 'utf8')));
+      addTerms(parseTermsText(fs.readFileSync(defaultTermsFile, 'utf8')));
     }
   }
   let gitEmailCount = 0;
@@ -96,16 +96,17 @@ export function loadRuntimeTerms(config, {
     let email = '';
     try { email = execFileSync('git', ['config', 'user.email'], { cwd: gitCwd, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); } catch { /* unset */ }
     const local = email.split('@')[0];
-    const ok = email.includes('@') && local.length >= 4 && !/noreply/i.test(email)
+    const ok = email.includes('@') && isValidTerm(local, 4) && !/noreply/i.test(email)
       && !config.allowedEmails.some((e) => e.toLowerCase() === email.toLowerCase());
     if (ok) { bounded.push(local); gitEmailCount = 1; }
   }
-  const merged = [...new Set([...config.privateTerms, ...extra])];
-  const mergedBounded = [...new Set(bounded)];
+  const merged = [...new Set([...config.privateTerms, ...extra])].filter((t) => isValidTerm(t, 3));
+  const mergedBounded = [...new Set(bounded)].filter((t) => isValidTerm(t, 3));
   return {
     config: { ...config, privateTerms: merged, boundedTerms: mergedBounded },
     runtimeCount: extra.length + gitEmailCount,
     explicitTermCount: merged.length,
+    ignoredTermCount,
   };
 }
 
@@ -159,7 +160,12 @@ export function decode(buf) {
 
 // ---- privacy rules -----------------------------------------------------------
 
-const ZW = /[\u200b-\u200d\u2060\ufeff\u00ad]/g;
+// Characters that show nothing: zero-width, direction controls, soft hyphen, fillers and tag characters.
+const ZW = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+// Accents and other marks shared between scripts. Marks that belong to one script (such as Hindi vowel signs) are
+// part of the word and stay; so do the Japanese voicing marks.
+const SHARED_MARKS = /(?![\u3099\u309a])[\p{Script=Inherited}]/gu;
+const foldMarks = (s) => s.replace(ZW, '').normalize('NFKD').replace(SHARED_MARKS, '').normalize('NFC');
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function entropy(s) {
@@ -177,16 +183,17 @@ export function normalize(line) {
   s = s.replace(/&#x([0-9a-f]{1,6});?/gi, (_, h) => String.fromCodePoint(Math.min(parseInt(h, 16), 0x10ffff)))
     .replace(/&#(\d{1,7});?/g, (_, d) => String.fromCodePoint(Math.min(Number(d), 0x10ffff)))
     .replace(/&commat;/gi, '@').replace(/&period;/gi, '.').replace(/&sol;/gi, '/').replace(/&bsol;/gi, '\\');
-  s = s.replace(/\s*[[({<]\s*at\s*[\])}>]\s*/gi, '@').replace(/\s*[[({<]\s*dot\s*[\])}>]\s*/gi, '.');
-  if (/\S\s+at\s+\S/i.test(s) && /\S\s+dot\s+\S/i.test(s)) s = s.replace(/\s+at\s+/gi, '@').replace(/\s+dot\s+/gi, '.');
+  // (?<!\s) starts only at the beginning of a whitespace run, which keeps long runs linear.
+  s = s.replace(/(?:(?<!\s)\s+)?[[({<]\s*at\s*[\])}>]\s*/gi, '@').replace(/(?:(?<!\s)\s+)?[[({<]\s*dot\s*[\])}>]\s*/gi, '.');
+  if (/\S\s+at\s+\S/i.test(s) && /\S\s+dot\s+\S/i.test(s)) s = s.replace(/(?<!\s)\s+at\s+/gi, '@').replace(/(?<!\s)\s+dot\s+/gi, '.');
   return s;
 }
 
-const SEP = '[\\s._\\-/()+:\\u200b-\\u200d\\u2060\\ufeff]*';
+const SEP = '[\\s._\\-/\\\\()+:\\u200b-\\u200d\\u2060\\ufeff]*';
 const TERM_WORD_EXEMPTIONS = new Map([['rlf', '(?!(?<=(?<![\\p{L}\\p{N}])c)r[\\s/_\\-]?lf(?![\\p{L}\\p{N}]))']]);
 
 export function termPattern(term, { bounded = false } = {}) {
-  const chars = [...term.toLowerCase()].filter((c) => /[\p{L}\p{N}]/u.test(c));
+  const chars = [...foldMarks(String(term).toLowerCase())].filter((c) => /[\p{L}\p{N}\p{M}]/u.test(c));
   if (!chars.length) return '';
   const body = (TERM_WORD_EXEMPTIONS.get(chars.join('')) ?? '') + chars.map(escapeRe).join(SEP);
   return bounded ? `(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])` : body;
@@ -199,6 +206,17 @@ export function deepLinkPattern(slug) {
   return new RegExp(`(?:(?:www\\.)?github\\.com|raw\\.githubusercontent\\.com)/${repo}/[^\\s'"\`<>)\\]]+|api\\.github\\.com/repos/${repo}\\b[^\\s'"\`<>)\\]]*|(?<![\\w.-])repos/${repo}/[^\\s'"\`<>)\\]]+|(?<![\\w.-])${repo}/(?:${pages})\\b[^\\s'"\`<>)\\]]*`, 'gi');
 }
 
+const SECRET_NAME = '\\b(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token)\\b["\']?\\s*[:=]\\s*';
+const realSecret = (value) => !/^[$<{%]|^(?:true|false|null|undefined|process\.|env\.)/i.test(value);
+
+// Where an unquoted assignment that ends the line could start: before the last token, its separator and its name.
+function lastAssignment(text) {
+  let i = text.length;
+  const back = (re, max = Infinity) => { for (let n = 0; n < max && i > 0 && re.test(text[i - 1]); n++) i--; };
+  back(/\s/); back(/[^\s"'`,;(){}[\]]/); back(/\s/); back(/[:=]/, 1); back(/\s/); back(/["']/, 1); back(/[\w-]/, 20);
+  return i;
+}
+
 const USER_SEG = '([^\\\\/\\s\'"`$)\\]}<>,;:*?|]+)';
 
 function rules(config) {
@@ -207,28 +225,32 @@ function rules(config) {
   const domainOk = (d) => config.allowedEmailDomains.some((a) => d === a || d.endsWith(`.${a}`));
   const placeholders = new Set(config.placeholderUsers.map((u) => u.toLowerCase()));
   const realUser = (m, g1) => !placeholders.has(g1.toLowerCase());
-  const terms = [
+  const terms = [...new Set([
     ...config.privateTerms.filter(Boolean).map((t) => termPattern(t, { bounded: false })),
     ...config.boundedTerms.filter(Boolean).map((t) => termPattern(t, { bounded: true })),
-  ].filter(Boolean);
+  ].filter(Boolean))];
+  // Keep every pattern linear on long lines: a pattern must not rescan one long run from each of its characters.
+  // Emails longer than 64 characters before the @ still match, from their last 64.
   const list = [
-    { id: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
+    { id: 'email', re: /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
       keep: (m) => { const e = m.toLowerCase(); return !allowedEmails.has(e) && !domainOk(e.split('@')[1]); } },
     ...(deepLink ? [{ id: 'repo-deep-link', re: deepLink }] : []),
     { id: 'session-link', re: /claude\.ai\/(?:code\/session_|chat\/|share\/|(?:project|code)\/[0-9a-f]{8}-)[\w-]*|(?:chatgpt\.com|chat\.openai\.com)\/(?:c|share|codex\/tasks)\/[\w-]*/gi },
     { id: 'transcript-path', re: /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl\b/gi },
-    { id: 'user-path', re: new RegExp(`(?:[\\\\/]+mnt[\\\\/]+[a-z]|\\b[a-z]:)?[\\\\/]+(?:Users|home|Documents and Settings)[\\\\/]+${USER_SEG}`, 'gi'), keep: realUser },
+    { id: 'user-path', re: new RegExp(`(?:(?<![\\\\/])[\\\\/]+mnt[\\\\/]+[a-z]|\\b[a-z]:)?(?<![\\\\/])[\\\\/]+(?:Users|home|Documents and Settings)[\\\\/]+${USER_SEG}`, 'gi'), keep: realUser },
     { id: 'user-path', re: /-(?:mnt-[a-z]-Users|home|Users)-([A-Za-z0-9._]+)(?=-)/gi, keep: realUser },
     { id: 'user-path', re: /(?<![\w~])~([A-Za-z][\w.-]*)(?=[\\/])/g, keep: realUser },
-    { id: 'private-key', re: /BEGIN[ A-Z0-9]*PRIVATE KEY(?: BLOCK)?/gi },
+    { id: 'private-key', re: /BEGIN(?:(?!BEGIN)[ A-Z0-9])*PRIVATE KEY(?: BLOCK)?/gi },
     { id: 'secret-token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_-]{35})/g },
     { id: 'secret-assignment',
-      re: /\b(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b["']?\s*[:=]\s*(?:(["'`])([^"'`\s]{4,})\1|([^\s"'`,;(){}[\]]{6,})\s*$)/gi,
-      keep: (m, q, quoted, bare) => { const v = quoted || bare || ''; return !/^[$<{%]|^(?:true|false|null|undefined|process\.|env\.)/i.test(v); } },
+      re: new RegExp(`${SECRET_NAME}(["'\`])([^"'\`\\s]{4,})\\1`, 'gi'), keep: (m, q, value) => realSecret(value) },
+    // An unquoted value must reach the end of the line, so only the last token can match.
+    { id: 'secret-assignment', from: lastAssignment,
+      re: new RegExp(`${SECRET_NAME}([^\\s"'\`,;(){}[\\]]{6,})\\s*$`, 'gi'), keep: (m, value) => realSecret(value) },
     { id: 'high-entropy', re: /[A-Za-z0-9+/_=-]{32,}/g, contentOnly: true,
       keep: (m) => !/^[0-9a-f]+$/i.test(m) && /[a-z]/.test(m) && /[A-Z]/.test(m) && /[0-9]/.test(m) && entropy(m) >= 4.5 },
     { id: 'issue-ref', contentOnly: true,
-      re: /github\.com\/[^\s/]+\/[^\s/]+\/(?:issues|pulls?)\/\d+|(?:\.\.?\/)+(?:issues|pulls?)\/\d+|\bPR-\d{1,6}\b|\b[\w.-]+\/[\w.-]+#\d{1,6}\b|\b(?:issues?|PRs?|pulls?|pull requests?)\s*#\s*\d{1,6}\b|\b(?:PR|pull request|issue)s? \d{1,5}\b|\bGH-\d{1,6}\b|(?<![&\w/])#\d{1,5}\b/gi },
+      re: /github\.com\/[^\s/]+\/[^\s/]+\/(?:issues|pulls?)\/\d+|\.\.?\/(?:issues|pulls?)\/\d+|\bPR-\d{1,6}\b|(?:(?<![\w.-])|(?<=#\d{1,6}))(?=[.-]*\w)[\w.-]+\/[\w.-]+#\d{1,6}\b|\b(?:issues?|PRs?|pulls?|pull requests?)\s*#\s*\d{1,6}\b|\b(?:PR|pull request|issue)s? \d{1,5}\b|\bGH-\d{1,6}\b|(?<![&\w/])#\d{1,5}\b/gi },
   ];
   if (terms.length) list.push({ id: 'private-term', re: new RegExp(terms.join('|'), 'giu') });
   return list;
@@ -249,7 +271,7 @@ function matchAll(text, rs, { content = true } = {}) {
   const byRule = new Map();
   for (const r of rs) {
     if (r.contentOnly && !content) continue;
-    r.re.lastIndex = 0;
+    r.re.lastIndex = r.from ? r.from(text) : 0;
     for (const m of text.matchAll(r.re)) {
       if (r.keep && !r.keep(m[0], ...m.slice(1))) continue;
       if (!byRule.has(r.id)) byRule.set(r.id, []);
@@ -259,10 +281,14 @@ function matchAll(text, rs, { content = true } = {}) {
   return [...byRule.values()].flatMap(dedupe);
 }
 
+const isTermRule = (r) => r.id === 'private-term';
+
 function matchVariants(text, rs, opts) {
   const seen = new Set(); const out = [];
-  for (const variant of [text, normalize(text)]) {
-    for (const h of matchAll(variant, rs, opts)) {
+  const plain = normalize(text);
+  // Only private terms ignore accents: dropping them elsewhere would move word boundaries that other rules rely on.
+  for (const [variant, use] of [[text, rs], [plain, rs], [foldMarks(plain), rs.filter(isTermRule)]]) {
+    for (const h of matchAll(variant, use, opts)) {
       const key = `${h.rule}\0${h.start}\0${h.match.toLowerCase()}`;
       const loose = `${h.rule}\0${normalize(h.match).toLowerCase()}`;
       if (seen.has(key) || (variant !== text && seen.has(loose))) continue;
@@ -286,11 +312,12 @@ export function scanText(file, text, config, { allowContent = true } = {}) {
   });
   const joinable = rs.filter((r) => JOINABLE.has(r.id));
   const seen = new Set();
-  for (const variantLines of [lines, lines.map(normalize)]) {
+  const plain = lines.map(normalize);
+  for (const [variantLines, use] of [[lines, joinable], [plain, joinable], [plain.map(foldMarks), joinable.filter(isTermRule)]]) {
     const starts = []; let joined = '';
     for (const line of variantLines) { starts.push(joined.length); joined += line.replace(LEAD, '').trimEnd(); }
     const lineAt = (off) => { let lo = 0; let hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) lo = mid; else hi = mid - 1; } return lo; };
-    for (const h of matchAll(joined, joinable, { content: allowContent })) {
+    for (const h of matchAll(joined, use, { content: allowContent })) {
       const a = lineAt(h.start); const b = lineAt(h.end - 1);
       if (a === b) continue;
       const head = joined.slice(h.start, starts[a + 1]);
@@ -368,7 +395,13 @@ function finalizeTreeScan(entries, readBlob, config) {
 // ---- Git tree, range, tag & pre-push scanning -------------------------------
 
 function gitBuf(cwd, args, input) {
-  return execFileSync('git', args, { cwd, input, maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] });
+  return execFileSync('git', args, {
+    cwd,
+    input,
+    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 }
 
 function hasObject(cwd, spec) {
@@ -438,7 +471,7 @@ export function parsePrePushLines(stdinText) {
 }
 
 export function queryRemoteCommitTips(repo, remoteTarget) {
-  const raw = gitBuf(repo, ['ls-remote', remoteTarget]).toString('utf8');
+  const raw = gitBuf(repo, ['ls-remote', '--', remoteTarget]).toString('utf8');
   const tips = new Set();
   for (const line of raw.split(/\r?\n/)) {
     const m = /^([0-9a-f]{40})\s+/.exec(line.trim());
@@ -477,15 +510,163 @@ function scanObjectMetadata(label, raw, config, where) {
   const hits = [];
   raw.split(/\r?\n/).forEach((line, i) => {
     for (const h of matchVariants(line, rs, { content: true })) {
-      hits.push({ rule: h.rule, file: label, line: i + 1, match: h.match, where });
+      hits.push({ rule: h.rule, file: label, path: '', line: i + 1, match: h.match, where });
     }
   });
   return hits;
 }
 
+const IDENTITY_LINE_RE = /^(?:author|committer) [^<>]*<[^<>\s]+> \d+ [+-]\d{4}$/;
+const MERGETAG_TAGGER_RE = /^ tagger [^<>]*<[^<>\s]+> \d+ [+-]\d{4}$/;
+const SIG_BEGIN_RE = /^-----BEGIN (PGP|SSH|X509) SIGNATURE-----$/;
+const SIG_END_RE = /^-----END (PGP|SSH|X509) SIGNATURE-----$/;
+
+function classifySigPayloadLine(sigBlock, sigLine) {
+  if (!sigBlock?.active || sigBlock.ended || sigBlock.sawCrc || sigLine == null) return false;
+  if (/^[A-Za-z0-9+/]{60,76}$/.test(sigLine) && entropy(sigLine) >= 4.0 && !sigBlock.sawShortTail) {
+    sigBlock.sawFull = true;
+    sigBlock.totalBase64Len += sigLine.length;
+    return true;
+  }
+  if (sigBlock.sawFull && !sigBlock.sawShortTail && sigLine.length >= 2 && sigLine.length <= 76 &&
+      /^[A-Za-z0-9+/]+={0,2}$/.test(sigLine) && (sigBlock.totalBase64Len + sigLine.length) % 4 === 0 &&
+      (sigLine.length < 16 || entropy(sigLine) >= 3.2)) {
+    sigBlock.sawShortTail = true;
+    sigBlock.totalBase64Len += sigLine.length;
+    return true;
+  }
+  if (sigBlock.kind === 'PGP' && sigBlock.sawFull && /^=[A-Za-z0-9+/]{4}$/.test(sigLine)) {
+    sigBlock.sawCrc = true;
+    return true;
+  }
+  return false;
+}
+
 export function scanCommitMetadata(repo, sha, config) {
-  const raw = gitBuf(repo, ['show', '-s', '--format=%an <%ae>%n%cn <%ce>%n%B', sha]).toString('utf8');
-  return scanObjectMetadata(`commit:${sha.slice(0, 12)}`, raw, config, 'commit');
+  const raw = gitBuf(repo, ['cat-file', 'commit', sha]).toString('utf8');
+  const metaConfig = { ...config, allow: [] };
+  const rs = rules(metaConfig).filter((r) => r.id !== 'high-entropy' && r.id !== 'issue-ref');
+  const sigConfig = {
+    ...metaConfig,
+    privateTerms: metaConfig.privateTerms.filter((t) => normalizedTermChars(t).length >= 6),
+    boundedTerms: metaConfig.boundedTerms.filter((t) => normalizedTermChars(t).length >= 6),
+  };
+  const rsSigPayload = rules(sigConfig).filter((r) => r.id !== 'high-entropy' && r.id !== 'issue-ref');
+  const hits = [];
+  const seen = new Set();
+  const seenSigHeaders = new Set();
+  const recordHit = (rule, lineNo, match, where) => {
+    const key = `${rule}\0${where}\0${normalize(match).toLowerCase()}`;
+    seen.add(key);
+    hits.push({ rule, file: `commit:${sha.slice(0, 12)}`, path: '', line: lineNo, match, where });
+  };
+
+  let inHeaders = true;
+  let currentHeader = '';
+  let inMergetagHeaders = false;
+  let sigBlock = null;
+  raw.split(/\r?\n/).forEach((line, i) => {
+    if (inHeaders && line === '') {
+      inHeaders = false;
+      currentHeader = '';
+      inMergetagHeaders = false;
+      sigBlock = null;
+      return;
+    }
+    let lineRules = rs;
+    if (inHeaders) {
+      if (/^[^\s]/.test(line)) {
+        currentHeader = line.split(' ', 1)[0];
+        inMergetagHeaders = currentHeader === 'mergetag';
+        if (/^(?:tree|parent) [0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(line) ||
+            /^mergetag object [0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(line)) {
+          sigBlock = null;
+          return;
+        }
+        if ((currentHeader === 'gpgsig' || currentHeader === 'gpgsig-sha256') && !seenSigHeaders.has(currentHeader)) {
+          seenSigHeaders.add(currentHeader);
+          const rest = line.slice(currentHeader.length + 1);
+          const beginMatch = SIG_BEGIN_RE.exec(rest);
+          sigBlock = {
+            kind: beginMatch?.[1] || '',
+            active: !!beginMatch,
+            ended: false,
+            sawFull: false,
+            sawShortTail: false,
+            sawCrc: false,
+            totalBase64Len: 0,
+            duplicate: false,
+          };
+          if (sigBlock.active) return;
+        } else if (currentHeader === 'gpgsig' || currentHeader === 'gpgsig-sha256') {
+          sigBlock = { duplicate: true };
+        } else {
+          sigBlock = null;
+        }
+      } else if (line.startsWith(' ')) {
+        const sub = line.slice(1);
+        if (currentHeader === 'mergetag') {
+          if (inMergetagHeaders && sub === '') {
+            inMergetagHeaders = false;
+            sigBlock = null;
+            return;
+          }
+          if (!inMergetagHeaders) {
+            const beginMatch = !sigBlock ? SIG_BEGIN_RE.exec(sub) : null;
+            if (beginMatch) {
+              sigBlock = { kind: beginMatch[1], active: true, ended: false, sawFull: false, sawShortTail: false, sawCrc: false, totalBase64Len: 0 };
+              return;
+            }
+            const endMatch = sigBlock?.active && !sigBlock.ended ? SIG_END_RE.exec(sub) : null;
+            if (endMatch && endMatch[1] === sigBlock.kind) {
+              sigBlock.active = false;
+              sigBlock.ended = true;
+              return;
+            }
+            if (classifySigPayloadLine(sigBlock, sub)) lineRules = rsSigPayload;
+          }
+        } else if (currentHeader === 'gpgsig' || currentHeader === 'gpgsig-sha256') {
+          if (sigBlock && !sigBlock.duplicate) {
+            const beginMatch = !sigBlock.active && !sigBlock.ended ? SIG_BEGIN_RE.exec(sub) : null;
+            if (beginMatch) {
+              sigBlock.kind = beginMatch[1];
+              sigBlock.active = true;
+              return;
+            }
+            const endMatch = sigBlock.active && !sigBlock.ended ? SIG_END_RE.exec(sub) : null;
+            if (endMatch && endMatch[1] === sigBlock.kind) {
+              sigBlock.active = false;
+              sigBlock.ended = true;
+              return;
+            }
+            if (classifySigPayloadLine(sigBlock, sub)) lineRules = rsSigPayload;
+          }
+        }
+      }
+    }
+    const where = !inHeaders ? 'commit'
+      : IDENTITY_LINE_RE.test(line) || (currentHeader === 'mergetag' && inMergetagHeaders && MERGETAG_TAGGER_RE.test(line))
+        ? 'commit-identity'
+        : 'commit-header';
+    for (const h of matchVariants(line, lineRules, { content: true })) {
+      recordHit(h.rule, i + 1, h.match, where);
+    }
+  });
+
+  // Pass 2: Force UTF-8 output regardless of repo/user i18n.logOutputEncoding so non-UTF-8 commits
+  // (e.g. `encoding ISO-2022-JP` / ISO-8859-1) are always decoded cleanly. Keep Pass 1 raw scan too.
+  // Known limit: commit bodies in encodings Git/iconv cannot cleanly convert or containing NUL bytes
+  // (e.g. UTF-16/UTF-32/UTF-7/EBCDIC) are not decoded here (same limit as main).
+  const decoded = gitBuf(repo, ['show', '-s', '--encoding=UTF-8', '--format=%an <%ae>%n%cn <%ce>%n%B', sha]).toString('utf8');
+  decoded.split(/\r?\n/).forEach((line, i) => {
+    const where = i < 2 ? 'commit-identity' : 'commit';
+    for (const h of matchVariants(line, rs, { content: true })) {
+      const key = `${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`;
+      if (seen.has(key)) continue;
+      recordHit(h.rule, i + 1, h.match, where);
+    }
+  });
+  return hits;
 }
 
 function scanCommitsAndTrees(repo, commits, tipSha, refLabel, config, { oidCache, scannedTrees, scannedMeta, allHits, staleSeen, binarySeen }) {
@@ -498,6 +679,7 @@ function scanCommitsAndTrees(repo, commits, tipSha, refLabel, config, { oidCache
         allHits.push({
           ...h,
           file: sha === tipSha ? h.file : `commit:${sha.slice(0, 12)}:${h.file}`,
+          path: h.file,
           commit: sha,
           ref: refLabel,
         });
@@ -553,7 +735,7 @@ export function runPrePush(repo, stdinText, config, { remoteName, remoteUrl } = 
 
     for (const refStr of new Set([localRef, remoteRef].filter((r) => r && r !== '(delete)'))) {
       const refLabel = refStr.startsWith('refs/tags/') ? 'ref:tag' : refStr.startsWith('refs/heads/') ? 'ref:branch' : 'ref';
-      allHits.push(...scanPath(refStr, metaConfig, { label: refLabel, where: 'ref' }));
+      allHits.push(...scanPath(refStr, metaConfig, { label: refLabel, where: 'ref' }).map((h) => ({ ...h, path: '' })));
     }
 
     let curOid = localSha;
@@ -579,7 +761,7 @@ export function runPrePush(repo, stdinText, config, { remoteName, remoteUrl } = 
     } else if (curType === 'tree') {
       const treeRes = scanGitTree(repo, curOid, metaConfig, { oidCache: state.oidCache });
       for (const h of treeRes.hits) {
-        allHits.push({ ...h, file: `tree:${curOid.slice(0, 12)}:${h.file}`, commit: curOid, ref: localRef });
+        allHits.push({ ...h, file: `tree:${curOid.slice(0, 12)}:${h.file}`, path: h.file, commit: curOid, ref: localRef });
       }
       for (const b of treeRes.binary) binarySeen.set(`${b.file}\0${b.sha256}`, b);
     } else if (curType === 'blob') {
@@ -588,12 +770,12 @@ export function runPrePush(repo, stdinText, config, { remoteName, remoteUrl } = 
       const d = decode(buf);
       if (d) {
         for (const h of scanText(label, d.text, metaConfig)) {
-          allHits.push({ ...h, commit: curOid, ref: localRef });
+          allHits.push({ ...h, path: '', commit: curOid, ref: localRef });
         }
       } else {
         const digest = sha256(buf);
-        binarySeen.set(`${label}\0${digest}`, { file: label, sha256: digest });
-        allHits.push({ rule: 'binary-not-allowed', file: label, line: 0, match: digest, where: 'blob', commit: curOid, ref: localRef });
+        binarySeen.set(`${label}\0${digest}`, { file: label, path: '', sha256: digest });
+        allHits.push({ rule: 'binary-not-allowed', file: label, path: '', line: 0, match: digest, where: 'blob', commit: curOid, ref: localRef });
       }
     } else {
       throw new Error(`unsupported git object type ${curType} for ${curOid}`);
@@ -602,9 +784,27 @@ export function runPrePush(repo, stdinText, config, { remoteName, remoteUrl } = 
   return { hits: allHits, stale: staleSeen, binary: [...binarySeen.values()] };
 }
 
+// A file name can itself be the finding. Hides each folder or file name that contains one, or the whole path when a
+// match spans names. Control and invisible characters print as `?`, so a name cannot forge a line of output.
+export function maskPath(rel, config) {
+  const hits = scanPath(rel, config);
+  let shown = rel;
+  if (hits.some((h) => /[\\/]/.test(h.match))) shown = '[hidden path]';
+  else if (hits.length) {
+    shown = rel.split('/').map((seg) => (scanPath(seg, config).length ? '[hidden]' : seg)).join('/');
+    if (scanPath(shown, config).length) shown = '[hidden path]';
+  }
+  return shown.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+}
+
+// `path` is the part of `file` that came from the repository; the rest is our own label, such as `commit:<id>:`.
+export function shownFile({ file, path: rel = file }, config) {
+  return file.slice(0, file.length - rel.length) + (rel && maskPath(rel, config));
+}
+
 // Prints location and rule ID ONLY; never echoes matched text or surrounding lines.
-export function formatHits(hits) {
-  return hits.map((h) => `${h.file}:${h.line}: [${h.rule}]`).join('\n');
+export function formatHits(hits, show = (h) => h.file) {
+  return hits.map((h) => `${show(h)}:${h.line}: [${h.rule}]`).join('\n');
 }
 
 export function formatRedacted({ hits, stale }) {
@@ -620,16 +820,20 @@ export function formatRedacted({ hits, stale }) {
 // ---- CLI ---------------------------------------------------------------------
 
 async function main(argv) {
-  const [cmd, ...rest] = argv;
-  const opt = (name) => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : undefined; };
-  const has = (flag) => rest.includes(flag);
-  const flags = rest.flatMap((a, i) => (a === '--private-term' && rest[i + 1] ? [rest[i + 1]] : []));
+  const [cmd, ...rawRest] = argv;
+  const dashDash = rawRest.indexOf('--');
+  const optArgs = dashDash >= 0 ? rawRest.slice(0, dashDash) : rawRest;
+  const tailPos = dashDash >= 0 ? rawRest.slice(dashDash + 1) : [];
+  const opt = (name) => { const i = optArgs.indexOf(name); return i >= 0 ? optArgs[i + 1] : undefined; };
+  const has = (flag) => optArgs.includes(flag);
+  const flags = optArgs.flatMap((a, i) => (a === '--private-term' && optArgs[i + 1] ? [optArgs[i + 1]] : []));
   const positional = [];
-  for (let i = 0; i < rest.length; i++) {
-    if (['--config', '--private-term', '--ref', '--base', '--head'].includes(rest[i])) { i++; continue; }
-    if (rest[i].startsWith('--')) continue;
-    positional.push(rest[i]);
+  for (let i = 0; i < optArgs.length; i++) {
+    if (['--config', '--private-term', '--ref', '--base', '--head'].includes(optArgs[i])) { i++; continue; }
+    if (optArgs[i].startsWith('--')) continue;
+    positional.push(optArgs[i]);
   }
+  positional.push(...tailPos);
 
   if (cmd === 'install-hook') {
     const repo = positional[0] ? path.resolve(positional[0]) : process.cwd();
@@ -651,12 +855,16 @@ async function main(argv) {
 
   const base = loadConfig(opt('--config') || DEFAULT_CONFIG);
   const gitCwd = positional[0] && cmd !== 'pre-push' ? path.resolve(positional[0]) : process.cwd();
-  const { config, runtimeCount, explicitTermCount } = loadRuntimeTerms(base, {
+  const { config, runtimeCount, explicitTermCount, ignoredTermCount } = loadRuntimeTerms(base, {
     flags,
     gitCwd,
     useGitEmail: !has('--no-git-email'),
     useTermsFile: !has('--no-terms-file'),
   });
+  // Count only: never print the term itself.
+  if (ignoredTermCount) {
+    console.error(`warning: ${ignoredTermCount} private term(s) ignored and NOT checked: a term needs at least 3 letters or digits`);
+  }
   if (has('--require-terms') && explicitTermCount === 0) {
     console.error('privacy-scan error: --require-terms set but zero private terms were supplied via file, IAC_PRIVATE_TERMS, or --private-term');
     return 2;
@@ -668,9 +876,15 @@ async function main(argv) {
   }
   const redact = has('--redact');
   const warnCommitEmails = has('--warn-commit-emails');
+  const shown = new Map();
+  const show = (h) => {
+    const key = `${h.path ?? h.file}\0${h.file}`;
+    if (!shown.has(key)) shown.set(key, shownFile(h, config));
+    return shown.get(key);
+  };
   const report = (res, label = 'privacy scan clean') => {
     const { hits, stale, binary } = res;
-    const isWarn = (h) => warnCommitEmails && h.rule === 'email' && h.where === 'commit';
+    const isWarn = (h) => warnCommitEmails && h.rule === 'email' && h.where === 'commit-identity';
     const warnings = hits.filter(isWarn);
     const blocking = hits.filter((h) => !isWarn(h));
     if (redact) {
@@ -679,10 +893,11 @@ async function main(argv) {
       console.error(label);
       return 0;
     }
-    if (binary.length) console.error(`binary files:\n${binary.map((b) => `  ${b.file} ${b.sha256}`).join('\n')}`);
-    for (const w of warnings) console.error(`warning: ${w.file}:${w.line}: [${w.rule}]`);
-    if (stale.length) console.error(`stale allow entries (match nothing; remove them):\n${stale.map((a) => `  ${a.rule} ${a.file} ${a.match ?? a.sha256 ?? a.matchSha256 ?? ''}`).join('\n')}`);
-    if (blocking.length) console.log(formatHits(blocking));
+    if (binary.length) console.error(`binary files:\n${binary.map((b) => `  ${show(b)} ${b.sha256}`).join('\n')}`);
+    for (const w of warnings) console.error(`warning: ${show(w)}:${w.line}: [${w.rule}]`);
+    if (stale.length) console.error(`stale allow entries (match nothing; remove them):\n${stale.map((a) => `  ${a.rule} ${show({ file: a.file })} ${(a.rule === 'private-term' ? undefined : a.match) ?? a.sha256 ?? a.matchSha256 ?? ''}`).join('\n')}`);
+    if (blocking.length) console.log(formatHits(blocking, show));
+    if ([...shown.values()].some((name) => name.includes('[hidden'))) console.error('note: [hidden] replaces a file or folder name that is itself a finding; compare with `git ls-files`');
     if (blocking.length || stale.length) { console.error(`\n${blocking.length} finding(s), ${stale.length} stale allow entr${stale.length === 1 ? 'y' : 'ies'}`); return 1; }
     console.error(label);
     return 0;
