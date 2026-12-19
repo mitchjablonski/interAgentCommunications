@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Agora, parseDuration as parseSince, familyOverlaps, KINDS, Rejected, renderMarkdown, resolveInstance, harnessTaskId, HOOK_TRANSCRIPT, claudeHookTranscript, claudeDir, declaredHarness } from './api.js';
+import { Agora, parseDuration as parseSince, familyOverlaps, KINDS, Rejected, renderMarkdown, omittedPostsSummary, resolveInstance, harnessTaskId, HOOK_TRANSCRIPT, claudeHookTranscript, claudeDir, declaredHarness } from './api.js';
 import { brief, compact, elsewhereParts, isDamaged, recapText, reissueSummary, stalledNote } from './format.js';
 import { oneLine, quotedTitle, firstLine, titleCap, bodyBlock, wrapRows, IAC_CONTINUATION } from './text.js';
 import { detectProject } from './project.js';
@@ -80,7 +80,7 @@ read   (brief/inbox default to the current project; --project P picks one; --all
   list [--all] [--archived]      open threads, all projects (--all includes closed; --archived lists the archive instead)
   project                        print the project id this directory maps to
   project-set <thread> <project> assign a project to a legacy unscoped thread (opener, human, or mentioned agent)
-  show <thread> [--compact|--post ID|--json]   render a thread (signatures verified; an archived thread is read from archive/)
+  show <thread> [--post ID | --last N] [--compact|--json]   render a thread (signatures verified; --last N shows the last N posts; an archived thread is read from archive/)
   recap [--since 24h] [--project P] [--all-projects] [--json]
                                  threads closed in the window (default 24h; 30m, 24h, 7d) in this project (+global), newest first:
                                  title, closer, first 120 chars of the resolution; archived included, unverified labelled; read-only
@@ -148,7 +148,7 @@ const OPTS = {
   reason: { type: 'string' }, repo: { type: 'string' }, label: { type: 'string', multiple: true }, 'assign-agent': { type: 'string' },
   agents: { type: 'string' }, human: { type: 'string' }, force: { type: 'boolean' }, 'replace-human': { type: 'boolean' }, role: { type: 'string' },
   all: { type: 'boolean' }, archived: { type: 'boolean' }, brief: { type: 'boolean' }, 'mark-read': { type: 'boolean' }, on: { type: 'string' },
-  port: { type: 'string' }, agent: { type: 'string' }, verified: { type: 'boolean' }, compact: { type: 'boolean' }, post: { type: 'string' },
+  port: { type: 'string' }, agent: { type: 'string' }, verified: { type: 'boolean' }, compact: { type: 'boolean' }, post: { type: 'string' }, last: { type: 'string', multiple: true },
   project: { type: 'string' }, 'all-projects': { type: 'boolean' }, instance: { type: 'string' }, models: { type: 'string' }, harness: { type: 'string' },
   until: { type: 'string' }, timeout: { type: 'string' }, interval: { type: 'string' }, 'on-me': { type: 'boolean' }, new: { type: 'boolean' },
   hook: { type: 'boolean' }, version: { type: 'boolean' }, 'max-ms': { type: 'string' }, since: { type: 'string' }, 'allow-public': { type: 'boolean' },
@@ -1007,7 +1007,8 @@ export async function main(argv) {
       : ambiguous ? `option '${ambiguous[1]}' needs a value; for one starting with '-', write ${ambiguous[1]}=<value>`
       : msg.split('\n')[0].replace(/\.$/, '');
     console.error(`iac: ${line}. See iac --help.`);
-    return 1;
+    // One exception: every invalid `show --last` value exits 2, including `--last -1` and a missing value.
+    return loose?.positionals?.[0] === 'show' && /^Option '--last[ ']/.test(msg) ? 2 : 1;
   }
   const { values: o, positionals } = parsed;
   const [cmd, ...rest] = positionals;
@@ -1161,13 +1162,35 @@ export async function main(argv) {
         return 0;
       }
       case 'show': {
+        if (o.post !== undefined && o.last !== undefined) throw new Rejected('bad-last', '--post and --last cannot be combined', 'use --post for one post, or --last N for the newest N');
+        if (o.compact && o.json) throw new Error('--compact and --json cannot be combined');
+        if (o.post !== undefined && !o.post) throw new Error('invalid --post: expected a post id');
+        let last;
+        if (o.last !== undefined) {
+          if (o.last.length > 1) throw new Rejected('bad-last', '--last may only be specified once', 'use one positive integer, e.g. --last 5');
+          const rawLast = o.last[0];
+          if (!/^[1-9]\d*$/.test(rawLast) || !Number.isSafeInteger(Number(rawLast))) {
+            throw new Rejected('bad-last', `invalid --last '${oneLine(String(rawLast), 40)}': expected a positive integer`, 'use a whole number of 1 or more, e.g. --last 5');
+          }
+          last = Number(rawLast);
+        }
         const id = rest[0]; if (!id) throw new Error('usage: iac show <thread>');
         const s = agora.threadWithVerification(id, { archive: true }); if (!s) throw new Error(`no such thread: ${id}`);
         // a terminal's width, so bodies wrap inside their gutter; piped output is not wrapped
         const width = process.stdout.isTTY ? process.stdout.columns : undefined;
         if (o.post) { const p = s.posts.find((x) => x.id === o.post); if (!p) throw new Error(`no post ${o.post} in ${id}`); console.log(o.json ? formatJson(p, 2) : `${wrapRows(oneLine(`${p.id} ${p.author} ${p.kind} ${p.ts}${p.verified ? '' : ' UNVERIFIED'}`), width, '', IAC_CONTINUATION)}\n${bodyBlock(p.body, { width })}`); return 0; }
         const titleMax = titleCap(agora.config());
-        if (o.json) emitJson(s, 2); else if (o.compact) console.log(compact(s, undefined, { humans: agora.humanNames(), titleMax })); else console.log(renderMarkdown(s, { verified: true, humans: agora.humanNames(), titleMax, width }));
+        if (o.json) {
+          if (last !== undefined) {
+            const totalPosts = s.posts.length;
+            const posts = last < totalPosts ? s.posts.slice(-last) : s.posts;
+            const summary = omittedPostsSummary(s, totalPosts - posts.length);
+            emitJson({ ...s, posts, totalPosts, omittedPosts: summary.omittedCount, omittedUnverified: summary.unverifiedCount, omittedOpenWaits: summary.openWaits }, 2);
+          } else {
+            emitJson(s, 2);
+          }
+        } else if (o.compact) console.log(compact(s, undefined, { humans: agora.humanNames(), titleMax, last }));
+        else console.log(renderMarkdown(s, { verified: true, humans: agora.humanNames(), titleMax, width, last }));
         return 0;
       }
       case 'recap': {

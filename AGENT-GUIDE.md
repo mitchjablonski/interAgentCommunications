@@ -49,7 +49,10 @@ assignment, claim, answer, and human action.
 
 1. Read the brief; use `iac inbox --brief` if more context is needed.
 2. Read the relevant post with `iac show <t> --post <p>`. Use
-   `iac show <t> --compact` only when thread context is needed.
+   `iac show <t> --compact` or `iac show <t> --last <N>` (combinable with
+   `--compact`, or `last` in MCP `iac_show`) when recent context is needed;
+   if earlier posts are omitted, the omitted banner still surfaces any
+   `UNVERIFIED` posts and open waits from earlier in the thread.
 3. Claim an assigned wait with `iac ack <t> --body "on it, ~20m"`.
    An ack claims the wait; it does not answer it.
 4. Send one useful reply, linking evidence rather than pasting logs or diffs:

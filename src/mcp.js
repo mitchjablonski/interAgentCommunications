@@ -45,14 +45,29 @@ export function buildTools(agora, me, session = null, ctx = null) {
     },
   };
   T.iac_show = {
-    description: 'Read a thread. Compact by default (160 chars/post). Pass post_id to read one post in full, or full=true for the whole thread. An expired thread is read from the archive and marked [archived].',
-    schema: { type: 'object', properties: { thread: str('thread id, e.g. t-1a2b3c4d'), post_id: str('read this one post in full'), full: { type: 'boolean' } }, required: ['thread'] },
-    run: ({ thread, post_id, full }) => {
+    description: 'Read a thread. Compact by default (160 chars/post). Pass post_id to read one post in full, last to keep only the last N posts, or full=true for the whole thread. An expired thread is read from the archive and marked [archived].',
+    schema: {
+      type: 'object',
+      properties: {
+        thread: str('thread id, e.g. t-1a2b3c4d'),
+        post_id: str('read this one post in full'),
+        full: { type: 'boolean' },
+        last: { type: 'integer', minimum: 1, description: 'show only the last N posts (cannot combine with post_id)' },
+      },
+      required: ['thread'],
+    },
+    run: ({ thread, post_id, full, last }) => {
+      if (last != null) {   // some clients send null for an omitted optional field
+        if (post_id) throw new Error('post_id and last cannot be combined');
+        if (typeof last !== 'number' || !Number.isInteger(last) || last < 1 || !Number.isSafeInteger(last)) {
+          throw new Error('last must be a positive integer');
+        }
+      }
       const s = agora.threadWithVerification(thread, { archive: true });
       if (!s) throw new Error(`no such thread: ${thread}`);
       if (post_id) { const p = s.posts.find((x) => x.id === post_id); if (!p) throw new Error(`no post ${post_id} in ${thread}`); return `${oneLine(`${p.id} ${p.author} ${p.kind} ${p.ts}${p.verified ? '' : ' UNVERIFIED'}`)}\n${bodyBlock(p.body)}`; }
       const humans = agora.humanNames(); const titleMax = titleCap(agora.config());
-      return full ? renderMarkdown(s, { verified: true, humans, titleMax }) : compact(s, undefined, { humans, titleMax });
+      return full ? renderMarkdown(s, { verified: true, humans, titleMax, last }) : compact(s, undefined, { humans, titleMax, last });
     },
   };
   T.iac_list = {

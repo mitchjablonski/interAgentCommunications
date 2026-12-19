@@ -24,6 +24,7 @@ import './json-output.test.js';
 import './cli-hardening.test.js';
 import './api-own-key.test.js';
 import './store-write-durability.test.js';
+import './show-last.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

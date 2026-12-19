@@ -2804,6 +2804,51 @@ function eventInstance(event, project) {
 
 // ---- rendering --------------------------------------------------------------
 
+export const MAX_OMITTED_BANNER_WAITS = 3;
+
+/**
+ * Summarize integrity failures and open waits hidden inside the first `omittedCount` posts
+ * so sliced thread views (`show --last N` / `--compact --last N` / MCP `iac_show`) still surface them.
+ */
+export function omittedPostsSummary(s, omittedCount) {
+  const omittedPosts = omittedCount > 0 ? s.posts.slice(0, omittedCount) : [];
+  const omittedIds = new Set(omittedPosts.map((p) => p.id));
+  const unverifiedCount = omittedPosts.filter((p) => p.verified === false).length;
+  const shownHasUnverified = s.posts.slice(omittedCount).some((p) => p.verified === false);
+  const hasThreadLevelFailure = (s.damagedLines?.length || 0) > 0 || (s.waitClears || []).some((c) => c.verified === false) || s.status === 'damaged';
+  const threadUnverified = unverifiedCount === 0 && s.verified === false && (!shownHasUnverified || hasThreadLevelFailure);
+  const openWaits = [];
+  if (!s.closed) {
+    for (const w of s.waits || []) {
+      if (omittedIds.has(w.post) && (w.state === 'open' || w.state === 'claimed' || w.state === 'expired')) {
+        openWaits.push({
+          post: w.post,
+          on: w.on,
+          claimedBy: w.claimedBy,
+          ...(w.state === 'expired' ? { expired: true } : {}),
+        });
+      }
+    }
+  }
+  return { omittedCount, unverifiedCount, threadUnverified, openWaits };
+}
+
+/** Single-line banner describing omitted posts, any hidden UNVERIFIED status, and open waits. */
+export function formatOmittedBanner(summary) {
+  const n = summary.omittedCount;
+  const parts = [`${n} earlier ${n === 1 ? 'post' : 'posts'} omitted`];
+  if (summary.unverifiedCount > 0) parts.push(`${summary.unverifiedCount} UNVERIFIED`);
+  else if (summary.threadUnverified) parts.push('thread UNVERIFIED');
+  if (summary.openWaits.length > 0) {
+    const shown = summary.openWaits
+      .slice(0, MAX_OMITTED_BANNER_WAITS)
+      .map((w) => `${w.post}→${w.on}${w.expired ? ' (expired)' : w.claimedBy ? ' (claimed)' : ''}`);
+    const more = summary.openWaits.length - shown.length;
+    parts.push(`open waits: ${shown.join(', ')}${more > 0 ? `, +${more} more` : ''}`);
+  }
+  return oneLine(parts.join(' · '));
+}
+
 /**
  * A thread for humans. Every body line starts with the `> ` gutter and every iac line starts at
  * column 0 without one, so a body cannot pass for iac status. With a terminal `width`, every line
@@ -2811,11 +2856,14 @@ function eventInstance(event, project) {
  * rows after the gutter. Widths are estimated per code point, erring wide; see `wrapRows` for
  * the limits (a terminal drawing ambiguous-width characters wide).
  */
-export function renderMarkdown(s, { forIssue = false, verified, humans, titleMax, width } = {}) {
+export function renderMarkdown(s, { forIssue = false, verified, humans, titleMax, width, last } = {}) {
   const lines = [];
+  const total = s.posts.length;
+  const shown = last != null && last < total ? s.posts.slice(-last) : s.posts;
+  const omitted = total - shown.length;
   // header and metadata lines are one line each whatever the thread file holds; bodies stay multi-line
   lines.push(oneLine(`# ${s.id} · ${oneLineTitle(s.title, titleMax)}   [${s.status}]${s.archived ? ' [archived]' : ''}`));
-  lines.push(oneLine(`project: ${s.project} · opener: ${s.opener} · created: ${s.created} · posts: ${s.posts.length} · participants: ${s.participants.join(', ')}`));
+  lines.push(oneLine(`project: ${s.project} · opener: ${s.opener} · created: ${s.created} · posts: ${total} · participants: ${s.participants.join(', ')}`));
   if (s.lockReason) lines.push(oneLine(`locked: ${s.lockReason}`));
   if (s.cooldown?.active) lines.push(oneLine(`frozen: ${s.cooldown.authors.join(' & ')} until a third party posts`));
   if (s.issueUrl) lines.push(oneLine(`issue: ${s.issueUrl}`));
@@ -2823,7 +2871,11 @@ export function renderMarkdown(s, { forIssue = false, verified, humans, titleMax
   if (s.idle) lines.push(`idle since ${s.idleSince}; any post revives it`);
   if (!forIssue) lines.push(`expires: ${s.expiresAt}`);
   lines.push('');
-  for (const p of s.posts) {
+  if (omitted > 0) {
+    lines.push(`_(${formatOmittedBanner(omittedPostsSummary(s, omitted))})_`);
+    lines.push('');
+  }
+  for (const p of shown) {
     const badge = verified ? (p.verified ? ' ✓' : ' ✗ UNVERIFIED') : '';
     const re = p.re ? ` · re ${p.re}` : '';
     const ms = p.mentions?.length ? ' · ' + p.mentions.map((m) => '@' + m).join(' ') : '';
