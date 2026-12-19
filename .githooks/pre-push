@@ -12,4 +12,4 @@ if ! command -v node >/dev/null 2>&1; then
   echo "pre-push privacy scan blocked: node (20+) not found on PATH" >&2
   exit 1
 fi
-exec node scripts/privacy-scan.mjs pre-push --require-terms "$@"
+exec node scripts/privacy-scan.mjs pre-push --require-terms -- "$@"
