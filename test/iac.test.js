@@ -31,6 +31,7 @@ import './mutation-gaps-hooks-project.test.js';
 import './mutation-gaps-store-text.test.js';
 import './body-dash.test.js';
 import './rate-clears-at.test.js';
+import './posts-left.test.js';
 import './docs-drift.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

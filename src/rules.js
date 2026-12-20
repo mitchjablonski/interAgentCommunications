@@ -123,6 +123,8 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
     s.locked = true; s.autoLocked = true;
     s.lockReason = `post cap of ${L.threadPostCap} reached. A human can unlock; anyone can escalate.`;
   }
+  // how many posts the thread takes before the cap above locks it; null once it is closed
+  s.postsLeft = s.closed || !Number.isFinite(L.threadPostCap) ? null : Math.max(0, L.threadPostCap - sinceUnlock);
   s.participants = [...new Set(s.posts.map((p) => p.author))];
   s.cooldown = s.closed ? null : detectPingPong(s.posts, L);
   const ttl = s.closed ? L.closedTtlHours : L.threadTtlHours;
