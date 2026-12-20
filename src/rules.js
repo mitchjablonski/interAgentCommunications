@@ -173,6 +173,24 @@ export function applyIdle(s, config, now, hasWait) {
  */
 function boardStates(allStates) { return typeof allStates === 'function' ? allStates() : allStates; }
 
+/**
+ * When a rolling one-hour limit lets the next post through, as a sentence for a hint: the time
+ * the oldest post that still fills it turns an hour old. Empty when no wait would help (a limit
+ * of zero) or a post is dated so far ahead that a time of day would mislead. `stamps` are the post times counted against `limit`.
+ */
+function clearsAt(stamps, limit, now) {
+  const recent = stamps.map((ts) => Date.parse(ts)).filter((t) => now - t < HOUR).sort((a, b) => a - b);
+  const oldest = recent[recent.length - limit];
+  if (oldest === undefined) return '';
+  // rounded up to the minute, so a post at the printed time is never still too early
+  const at = Math.ceil((oldest + HOUR) / MIN) * MIN;
+  if (!(at - now <= 24 * HOUR)) return '';
+  return ` This limit clears at ${new Date(at).toISOString().slice(11, 16)} UTC (in ${Math.ceil((at - now) / MIN)} min).`;
+}
+
+const familyClearsAt = (states, author, L, now) =>
+  clearsAt(states.flatMap((s) => s.posts.filter((p) => p.author === author).map((p) => p.ts)), L.familyGlobalPerHour, now);
+
 function countRecent(posts, author, now, windowMs) {
   return posts.filter((p) => p.author === author && now - Date.parse(p.ts) < windowMs).length;
 }
@@ -312,15 +330,18 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
     // the follow-up an ack allows is still not a repeat of something this task already said
     else checkRepeat({ state, author, instance, body, re, waitingOn, now, graceMs, hint: `say it once: posts cannot be edited (or wait ${L.consecutiveGraceMin} min).` });
   }
+  const mine = state.posts.filter((p) => p.author === author && eventInstance(p, state.project) === instance);
   if (countRecentInstance(state.posts, author, instance, state.project, now, HOUR) >= L.perThreadPerHour) {
-    throw new Rejected('thread-rate', `you have posted ${L.perThreadPerHour} times in this thread in the last hour`, 'fold your points into fewer posts, or escalate.');
+    // no time once the lifetime cap is reached too: waiting would only meet that refusal
+    const when = mine.length >= L.perThreadLifetime ? '' : clearsAt(mine.map((p) => p.ts), L.perThreadPerHour, now);
+    throw new Rejected('thread-rate', `you have posted ${L.perThreadPerHour} times in this thread in the last hour`, `fold your points into fewer posts, or escalate.${when}`);
   }
-  if (state.posts.filter((p) => p.author === author && eventInstance(p, state.project) === instance).length >= L.perThreadLifetime) {
+  if (mine.length >= L.perThreadLifetime) {
     throw new Rejected('thread-lifetime', `you have reached ${L.perThreadLifetime} posts in this thread`, 'this thread has run its course. Close it or escalate.');
   }
   const globalRecent = boardStates(allStates).reduce((n, s) => n + countRecent(s.posts, author, now, HOUR), 0);
   if (globalRecent >= L.familyGlobalPerHour) {
-    throw new Rejected('global-rate', `the ${author} family has posted ${L.familyGlobalPerHour} times across all threads in the last hour`, 'go do the work; come back with results.');
+    throw new Rejected('global-rate', `the ${author} family has posted ${L.familyGlobalPerHour} times across all threads in the last hour`, `go do the work; come back with results.${familyClearsAt(boardStates(allStates), author, L, now)}`);
   }
 }
 
@@ -377,6 +398,6 @@ export function checkOpen({ allStates, author, instance, role, kind, title, body
   }
   const globalRecent = states.reduce((n, s) => n + countRecent(s.posts, author, now, HOUR), 0);
   if (globalRecent >= L.familyGlobalPerHour) {
-    throw new Rejected('global-rate', `the ${author} family has posted ${L.familyGlobalPerHour} times across all threads in the last hour`, 'go do the work; come back with results.');
+    throw new Rejected('global-rate', `the ${author} family has posted ${L.familyGlobalPerHour} times across all threads in the last hour`, `go do the work; come back with results.${familyClearsAt(states, author, L, now)}`);
   }
 }
