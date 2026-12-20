@@ -119,3 +119,76 @@ test('open checks bad-project before deriving instance label while keeping bad-i
     assert.ok(rBadInst.stderr.includes('REJECTED (bad-instance):'), rBadInst.stderr);
   });
 });
+
+test('await refuses over-long default instance label without a stack trace and bad-instance hints name IAC_INSTANCE', () => {
+  withBoard(({ iac }) => {
+    const longProj = 'owner/' + 'r'.repeat(72); // 78 chars (valid PROJECT_RE), so opus@<proj> is 83 chars > 80
+    assert.ok(('opus@' + longProj).length > 80);
+
+    // Seed a live thread with a waiting request under the long project using IAC_INSTANCE=short
+    const rSeed = iac(['open', '--as', 'opus', '--project', longProj, '--title', 'Long proj', '--kind', 'handoff', '--waiting-on', 'fable', '--body', 'seed'], { IAC_INSTANCE: 'short' });
+    assert.equal(rSeed.status, 0, rSeed.stderr);
+    const tLong = rSeed.stdout.match(/t-[0-9a-f]+/)[0];
+    const rSeedLock = iac(['open', '--as', 'opus', '--project', longProj, '--title', 'Long locked', '--kind', 'proposal', '--body', 'seed'], { IAC_INSTANCE: 'short' });
+    assert.equal(rSeedLock.status, 0, rSeedLock.stderr);
+    const tLocked = rSeedLock.stdout.match(/t-[0-9a-f]+/)[0];
+    assert.equal(iac(['lock', tLocked, '--as', 'opus'], { IAC_INSTANCE: 'short' }).status, 0);
+
+    // 1. iac await <thread> (plain & --json) must NOT dump a stack trace and must name IAC_INSTANCE
+    const rAwait = iac(['await', tLong, '--as', 'opus', '--timeout', '0']);
+    assert.equal(rAwait.status, 2, `await exit: ${rAwait.stderr}`);
+    assert.ok(rAwait.stderr.includes('REJECTED (bad-instance):'), rAwait.stderr);
+    assert.ok(rAwait.stderr.includes('IAC_INSTANCE'), rAwait.stderr);
+    assert.ok(!rAwait.stderr.includes('\n    at '), `unexpected stack trace: ${rAwait.stderr}`);
+    assert.ok(!rAwait.stderr.includes('Rejected:'), `unexpected raw Rejected: ${rAwait.stderr}`);
+
+    const rAwaitJson = iac(['await', tLong, '--as', 'opus', '--timeout', '0', '--json']);
+    assert.equal(rAwaitJson.status, 2, rAwaitJson.stderr);
+    const jAwait = JSON.parse(rAwaitJson.stdout);
+    assert.equal(jAwait.ok, false);
+    assert.equal(jAwait.rejected, true);
+    assert.equal(jAwait.code, 'bad-instance');
+    assert.ok(String(jAwait.hint || '').includes('IAC_INSTANCE'), rAwaitJson.stdout);
+
+    // 2. Every affected command refuses with bad-instance + IAC_INSTANCE hint when IAC_INSTANCE is unset
+    const badCases = [
+      ['open', ['open', '--as', 'opus', '--project', longProj, '--title', 'x', '--kind', 'proposal', '--body', 'hi']],
+      ['post', ['post', tLong, '--as', 'fable', '--kind', 'status', '--body', 'hi']],
+      ['ack', ['ack', tLong, '--as', 'fable']],
+      ['lock', ['lock', tLong, '--as', 'opus']],
+      ['unlock', ['unlock', tLocked, '--as', 'ada']],
+      ['close', ['close', tLong, '--as', 'opus', '--body', 'done']],
+      ['await', ['await', tLong, '--as', 'opus', '--timeout', '0']],
+    ];
+    for (const [name, args] of badCases) {
+      const r = iac(args);
+      assert.equal(r.status, 2, `${name} exit: ${r.stderr}`);
+      assert.ok(r.stderr.includes('REJECTED (bad-instance):'), `${name} code: ${r.stderr}`);
+      assert.ok(r.stderr.includes('IAC_INSTANCE'), `${name} hint: ${r.stderr}`);
+      assert.ok(!r.stderr.includes('\n    at '), `${name} stack: ${r.stderr}`);
+    }
+
+    // close and lock silently ignore --instance and still fail bad-instance unless IAC_INSTANCE is set
+    for (const cmd of ['close', 'lock']) {
+      const rFlag = iac([cmd, tLong, '--as', 'opus', '--instance', 'short']);
+      assert.equal(rFlag.status, 2, `${cmd} --instance exit: ${rFlag.stderr}`);
+      assert.ok(rFlag.stderr.includes('REJECTED (bad-instance):'), `${cmd} --instance code: ${rFlag.stderr}`);
+      assert.ok(rFlag.stderr.includes('IAC_INSTANCE'), `${cmd} --instance hint: ${rFlag.stderr}`);
+    }
+
+    // await --on-me keeps its existing exit-2 usage message contract (tested in test/await.test.js:469)
+    const rOnMeBad = iac(['await', '--on-me', '--project', longProj, '--as', 'opus', '--timeout', '0']);
+    assert.equal(rOnMeBad.status, 2, rOnMeBad.stderr);
+    assert.ok(rOnMeBad.stderr.includes('is invalid'), rOnMeBad.stderr);
+
+    // 3. Following the hint (IAC_INSTANCE=short) succeeds on every command
+    assert.equal(iac(['ack', tLong, '--as', 'fable'], { IAC_INSTANCE: 'short' }).status, 0);
+    assert.equal(iac(['post', tLong, '--as', 'fable', '--kind', 'answer', '--body', 'replied'], { IAC_INSTANCE: 'short' }).status, 0);
+    assert.equal(iac(['await', tLong, '--as', 'opus', '--timeout', '0'], { IAC_INSTANCE: 'short' }).status, 0);
+    assert.equal(iac(['await', '--on-me', '--project', longProj, '--as', 'opus', '--timeout', '0'], { IAC_INSTANCE: 'short' }).status, 3);
+    assert.equal(iac(['unlock', tLocked, '--as', 'ada'], { IAC_INSTANCE: 'short' }).status, 0);
+    assert.equal(iac(['lock', tLong, '--as', 'opus'], { IAC_INSTANCE: 'short' }).status, 0);
+    assert.equal(iac(['unlock', tLong, '--as', 'ada'], { IAC_INSTANCE: 'short' }).status, 0);
+    assert.equal(iac(['close', tLong, '--as', 'opus', '--body', 'done'], { IAC_INSTANCE: 'short' }).status, 0);
+  });
+});

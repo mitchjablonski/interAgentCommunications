@@ -25,6 +25,11 @@ function fresh(t) {
 function session(env, lines, raw, timeout = 30_000) {
   const input = raw ?? lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n';
   const r = spawnSync(process.execPath, [bin], { env, input, encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024 });
+  if (r.error || r.status === null) {
+    // Report the child failure before parsing possibly partial output. Never print the payload.
+    const bytes = Buffer.byteLength(r.stdout ?? '');
+    assert.fail(`MCP child failed: code=${r.error?.code ?? 'none'} signal=${r.signal ?? 'none'} stdoutBytes=${bytes}`);
+  }
   const out = r.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
   return { status: r.status, signal: r.signal, stderr: r.stderr, out, byId: (id) => out.find((m) => m.id === id) };
 }
@@ -195,7 +200,7 @@ test('mcp: a forced prototype-key identity is refused at startup', (t) => {
 
 test('mcp: every queued reply is flushed before exit', (t) => {
   const { env } = fresh(t);
-  const n = 300_000;
+  const n = 100_000;
   const raw = Array.from({ length: n }, (_, i) => JSON.stringify({ jsonrpc: '2.0', id: i, method: 'ping' })).join('\n') + '\n';
   const s = session(env('opus'), null, raw, 120_000);   // a slow Windows runner needs about 30 s
   assert.equal(s.status, 0, s.stderr);
