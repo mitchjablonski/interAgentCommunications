@@ -243,15 +243,15 @@ test('CI OS coverage, viewer check, archive guards and secret-free privacy stay 
   const workflow = fs.readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const jobsSource = workflow.slice(workflow.indexOf('\njobs:\n') + '\njobs:\n'.length);
   const jobs = [...jobsSource.matchAll(/^  ([a-z][a-z-]*):\n([\s\S]*?)(?=^  [a-z][a-z-]*:\n|$(?![\s\S]))/gm)];
-  assert.deepEqual(jobs.map(([, name]) => name), ['ci-gate', 'linux', 'privacy-scan', 'viewer', 'windows'], 'stable result gate plus public coverage jobs');
+  assert.deepEqual(jobs.map(([, name]) => name), ['ci-gate', 'linux', 'privacy-scan', 'viewer', 'windows', 'macos'], 'stable result gate plus public coverage jobs');
   assert.doesNotMatch(workflow, /private\/ci\.sh|secrets\./);
-  for (const [osName, runner, versions] of [['linux', 'ubuntu-latest', ['20', '24']], ['windows', 'windows-latest', ['24']]]) {
+  for (const [osName, runner, versions] of [['linux', 'ubuntu-latest', ['20', '24']], ['windows', 'windows-latest', ['24']], ['macos', 'macos-latest', ['24']]]) {
     const body = jobs.find(([, name]) => name === osName)[2];
     assert.match(body, /^    if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft != true$/m, 'only draft PRs defer native jobs');
     assert.doesNotMatch(body, /^    (?:permissions|continue-on-error):/m, 'OS jobs retain workflow permissions and fail on errors');
     const conditions = body.match(/^      (?:- |  )if: .*$/gm) || [];
     assert.deepEqual(conditions.map((c) => c.trim()),
-      Array(osName === 'linux' ? 3 : 1).fill("if: steps.scope.outputs.docs_only != 'true'"), 'only the docs-only gate appears on OS steps');
+      Array({ linux: 3, windows: 1, macos: 2 }[osName]).fill("if: steps.scope.outputs.docs_only != 'true'"), 'only the docs-only gate appears on OS steps');
     assert.match(body, new RegExp(`^    runs-on: ${runner}$`, 'm'));
     assert.deepEqual([...body.matchAll(/node-version: '([^']+)'/g)].map(([, version]) => version), versions);
     assert.doesNotMatch(body, /continue-on-error:|always\(\)|\|\| true/, 'tooling failure fails its OS job');
@@ -302,16 +302,16 @@ test('CI ready docs-only PRs skip only test suites; privacy, viewer and native p
   const jobs = Object.fromEntries([...jobsSource.matchAll(/^  ([a-z][a-z-]*):\n([\s\S]*?)(?=^  [a-z][a-z-]*:\n|$(?![\s\S]))/gm)].map(([, n, b]) => [n, b]));
   const gate = "        if: steps.scope.outputs.docs_only != 'true'\n";
   const scope = /      - name: Change scope\n        id: scope\n        shell: bash\n        env:\n          EVENT: \$\{\{ github\.event_name \}\}\n          BASE: \$\{\{ github\.event\.pull_request\.base\.sha \}\}\n        run: \|\n/;
-  for (const name of ['linux', 'windows']) {
+  for (const name of ['linux', 'windows', 'macos']) {
     const body = jobs[name];
     assert.match(body, scope, `${name}: one exact scope step, PR-only, adds/modifications of root *.md or docs/ only`);
     assert.equal(body.split('id: scope').length, 2);
     // every test-suite run is gated; nothing else is
     assert.equal(body.split('      - run: npm test\n' + gate).length - 1, (body.match(/- run: npm test/g) || []).length);
-    assert.equal(body.split(gate).length - 1, name === 'linux' ? 3 : 1);
+    assert.equal(body.split(gate).length - 1, { linux: 3, windows: 1, macos: 2 }[name]);
     assert.ok(body.includes('      - name: Pack, install elsewhere, exercise the CLI\n'), `${name}: Pack step is not gated`);
   }
-  assert.ok(jobs.linux.includes('      - name: Concurrent writers keep the hash chain valid\n' + gate));
+  for (const name of ['linux', 'macos']) assert.ok(jobs[name].includes('      - name: Concurrent writers keep the hash chain valid\n' + gate + '        run: bash test/lock-stress.sh 8 5\n'));
   assert.match(jobs.linux, /      - name: Export-ignored and local files are absent from the archive\n        run: \|/);
   assert.match(jobs.linux, /      - name: private\/ absent in public tree\n        run: \|/);
   assert.doesNotMatch(jobs['privacy-scan'], /scope|docs_only/, 'the privacy scan never skips');
@@ -325,10 +325,10 @@ test('CI draft routing requires fresh ready native qualification', () => {
   assert.doesNotMatch(ci, /pull_request_target:|continue-on-error:/);
   const gate = ci.match(/^  ci-gate:\n([\s\S]*?)(?=^  linux:)/m)?.[1];
   assert.ok(gate);
-  assert.ok(gate.includes('    needs: [linux, windows, viewer, privacy-scan]'));
+  assert.ok(gate.includes('    needs: [linux, windows, macos, viewer, privacy-scan]'));
   assert.match(gate, /^    if: always\(\)$/m, 'gate evaluates after failed or skipped dependencies');
   assert.ok(gate.includes("DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}"));
-  for (const [key, job] of [['LINUX_RESULT', 'linux'], ['WINDOWS_RESULT', 'windows'], ['VIEWER_RESULT', 'viewer'], ['SCAN_RESULT', 'privacy-scan']]) {
+  for (const [key, job] of [['LINUX_RESULT', 'linux'], ['WINDOWS_RESULT', 'windows'], ['MACOS_RESULT', 'macos'], ['VIEWER_RESULT', 'viewer'], ['SCAN_RESULT', 'privacy-scan']]) {
     assert.ok(gate.includes(key + ': ${{ needs.' + job + '.result }}'));
   }
   const script = gate.slice(gate.indexOf('        run: |\n') + '        run: |\n'.length)
@@ -341,16 +341,17 @@ test('CI draft routing requires fresh ready native qualification', () => {
     'fi',
     'test "$LINUX_RESULT" = success',
     'test "$WINDOWS_RESULT" = success',
+    'test "$MACOS_RESULT" = success',
     'test "$VIEWER_RESULT" = success',
     'test "$SCAN_RESULT" = success',
   ].join('\n'), 'complete failure-propagating gate script');
-  const qualifies = ({ draft = false, linux = 'success', windows = 'success', viewer = 'success', scan = 'success' } = {}) =>
-    !draft && linux === 'success' && windows === 'success' && viewer === 'success' && scan === 'success';
+  const qualifies = ({ draft = false, linux = 'success', windows = 'success', macos = 'success', viewer = 'success', scan = 'success' } = {}) =>
+    !draft && linux === 'success' && windows === 'success' && macos === 'success' && viewer === 'success' && scan === 'success';
   assert.equal(qualifies(), true);
-  assert.equal(qualifies({ draft: true, linux: 'skipped', windows: 'skipped', viewer: 'skipped' }), false, 'passing draft privacy never qualifies');
+  assert.equal(qualifies({ draft: true, linux: 'skipped', windows: 'skipped', macos: 'skipped', viewer: 'skipped' }), false, 'passing draft privacy never qualifies');
   assert.equal(qualifies({ draft: true }), false, 'stale native success cannot qualify a draft');
   for (const result of ['failure', 'cancelled', 'skipped', '']) {
-    for (const job of ['linux', 'windows', 'viewer', 'scan']) assert.equal(qualifies({ [job]: result }), false);
+    for (const job of ['linux', 'windows', 'macos', 'viewer', 'scan']) assert.equal(qualifies({ [job]: result }), false);
   }
   const native = event => event.name !== 'pull_request' || event.draft !== true;
   const draft = { name: 'pull_request', draft: true, sha: 'same-sha' };
@@ -368,14 +369,14 @@ test('CI draft routing requires fresh ready native qualification', () => {
 test('CI pins reviewed actions and keeps privacy scan secret-free', () => {
   const workflow = fs.readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const actions = [...workflow.matchAll(/^[ \t]*(?:- )?uses: (\S+)/gm)].map(([, action]) => action);
-  assert.equal(actions.length, 9);
+  assert.equal(actions.length, 11);
   for (const action of actions) {
     assert.ok([
       'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
       'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
     ].includes(action), 'only reviewed pinned actions run');
   }
-  assert.equal((workflow.match(/package-manager-cache: false/g) || []).length, 5);
+  assert.equal((workflow.match(/package-manager-cache: false/g) || []).length, 6);
   assert.doesNotMatch(workflow, /secrets\./, 'PR-controlled workflow uses zero repository secrets');
   const scan = workflow.match(/^  privacy-scan:\n[\s\S]*?(?=^  viewer:)/m)?.[0];
   assert.ok(scan);

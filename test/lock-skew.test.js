@@ -182,6 +182,23 @@ test('lock skew: the beat sweep after taking the lock removes only evidence that
   assert.deepEqual(fs.readdirSync(h).filter((n) => n.startsWith('.lock')), []);
 });
 
+test('lock skew: on macOS a birth time moved back by our own heartbeat is still our dir; a later one is not', (t) => {
+  // On other platforms the birth time is moved by hand; on a Mac the lagging-holder tests above show the real effect.
+  for (const [platform, shift, released] of [['darwin', -SKEW, true], ['darwin', SKEW, false], ['linux', -SKEW, false], ['win32', -SKEW, false]]) {
+    const h = home(t); const A = mk(h); A._fs.platform = platform;
+    assert.equal(A._tryLock(Date.now()), true);
+    A._lockDirIdent.birthtimeMs -= shift;   // the dir's birth time now differs from the recorded one by `shift`
+    A._unlock();
+    assert.equal(fs.existsSync(lockDir(h)), !released, `${platform}, birth time ${shift < 0 ? 'earlier' : 'later'} than recorded`);
+  }
+  const h = home(t); const A = mk(h); A._fs.platform = 'darwin';
+  assert.equal(A._tryLock(Date.now()), true);
+  A._lockDirIdent.ino = -1;   // not +1: Windows file IDs are too large for that to change them
+  A._lockDirIdent.birthtimeMs += SKEW;
+  A._unlock();
+  assert.equal(fs.existsSync(lockDir(h)), true, 'another inode is never ours');
+});
+
 test('lock skew: the re-check refuses an entry of the same name in a replaced .lock dir', (t) => {
   const h = home(t);
   const A = mk(h); const B = mk(h);

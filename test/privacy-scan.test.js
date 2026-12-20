@@ -1075,15 +1075,15 @@ test('N2, N3, and allow budget: option termination after --, punctuation-only te
   }
 });
 
-test('public ci.yml structure requires 4-job ci-gate, keeps privacy secret-free, runs scan-range on PRs with full history, and avoids duplicate privacy run', () => {
+test('public ci.yml structure requires 5-job ci-gate, keeps privacy secret-free, runs scan-range on PRs with full history, and avoids duplicate privacy run', () => {
   const ci = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/g, '\n');
   const jobsSource = ci.slice(ci.indexOf('\njobs:\n') + '\njobs:\n'.length);
   const jobs = Object.fromEntries(
     [...jobsSource.matchAll(/^  ([a-z][a-z-]*):\n([\s\S]*?)(?=^  [a-z][a-z-]*:\n|$(?![\s\S]))/gm)].map(([, n, b]) => [n, b]),
   );
-  assert.deepEqual(Object.keys(jobs), ['ci-gate', 'linux', 'privacy-scan', 'viewer', 'windows']);
+  assert.deepEqual(Object.keys(jobs), ['ci-gate', 'linux', 'privacy-scan', 'viewer', 'windows', 'macos']);
   assert.doesNotMatch(ci, /pull_request_target:|continue-on-error:|secrets\.|private\/ci\.sh/);
-  assert.match(jobs['ci-gate'], /^\s+needs: \[linux, windows, viewer, privacy-scan\]/m);
+  assert.match(jobs['ci-gate'], /^\s+needs: \[linux, windows, macos, viewer, privacy-scan\]/m);
   assert.doesNotMatch(jobs['privacy-scan'], /^\s+if:/m);
   assert.match(ci, /\.githooks\/pre-push/);
   assert.match(jobs['privacy-scan'], /fetch-depth:\s*0/);

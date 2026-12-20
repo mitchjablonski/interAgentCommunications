@@ -39,6 +39,10 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 const LOADED = Symbol.for('iac.real-home-guard');
 if (globalThis[LOADED]) { module.exports = globalThis[LOADED]; return; }
 
+// The macOS temp dir is reached through a symlink (/var -> /private/var). Tests compare paths with their
+// real spelling, and the code under test refuses symlinked directories, so use the real one.
+if (process.platform === 'darwin') try { process.env.TMPDIR = fs.realpathSync(os.tmpdir()); } catch { /* keep it */ }
+
 const ROOTS_VAR = 'REAL_HOME_GUARD_ROOTS';
 const LOG_VAR = 'REAL_HOME_GUARD_LOG';
 const EXEMPT_VAR = 'REAL_HOME_GUARD_EXEMPT';

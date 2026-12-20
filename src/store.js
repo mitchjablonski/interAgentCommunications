@@ -1365,6 +1365,17 @@ export class Store {
   }
 
   /**
+   * Is `st` the directory object recorded in `ident`? On macOS, setting an mtime before the birth
+   * time moves the birth time back to it, so a heartbeat from a holder whose clock was set back
+   * changes the birth time of its own dir. A recreated dir there has a new inode and a later birth
+   * time, so an earlier one is still ours.
+   */
+  _sameLockDir(st, ident) {
+    if (st.ino !== ident.ino) return false;
+    return st.birthtimeMs === ident.birthtimeMs || (this._fs.platform === 'darwin' && st.birthtimeMs < ident.birthtimeMs);
+  }
+
+  /**
    * Remove `.lock` only if it is empty: false when it is gone or someone's entry is in it
    * (a new holder, or a taker about to yield), which makes it theirs. `ghosts` are entries
    * this caller has just unlinked; on Windows and drvfs one can linger in a listing for a
@@ -1390,7 +1401,7 @@ export class Store {
           if (this._transientLockError(e) && i < tries) { Atomics.wait(pause, 0, 0, 20); continue; }
           throw e;
         }
-        if (ident && (st.ino !== ident.ino || st.birthtimeMs !== ident.birthtimeMs)) return false;
+        if (ident && !this._sameLockDir(st, ident)) return false;
         if (stillStale && (this._lockNow() - st.mtimeMs <= LOCK_STALE_MS || (fsNow !== null && fsNow - st.mtimeMs <= LOCK_STALE_MS))) return false;
       }
       try { fs.rmdirSync(lockDir); return true; } catch (e) {
