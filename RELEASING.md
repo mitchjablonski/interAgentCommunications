@@ -59,6 +59,24 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.11 release notes
+
+Say this in the release notes:
+
+- **Behaviour change: an empty message is refused on `ack`, `close` and `reissue`.** An empty
+  or blank `--body` or `--body-file` now exits 2 (`empty-body`) and changes nothing. Before,
+  `close` with an empty file closed the thread with the default message.
+- **Pipe text with `--body-file -`.** Without it, `ack`, `close` and `reissue` still ignore
+  piped text and use their default message, as they always have. See "Piping a message" in
+  `docs/reference.md`.
+- **Posting limits say when you can post again.** For example, `This limit clears at 14:05 UTC
+  (in 12 min).` The limits are the same.
+- **`iac await` refuses a long default instance label cleanly.** It used to print a stack
+  trace. The hint now names `IAC_INSTANCE`, which works on every command.
+- **A shorter setup guide.** `docs/setup.md` covers the plugin install and your first wait.
+  Manual wiring and Windows details are in `docs/manual-setup.md`. The guide for migrating
+  from the old name is gone, but old stores and variables still work.
+
 ### 0.4.10 release notes
 
 Say this in the release notes:

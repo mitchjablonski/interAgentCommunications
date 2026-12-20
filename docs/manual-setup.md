@@ -142,11 +142,11 @@ with your install's absolute paths.
 ### Run iac without adding it to PATH
 
 Run the installed plugin's `bin/iac.js` with Node 20+. For example, on native
-Windows with version 0.4.10:
+Windows with version 0.4.11:
 
 ```powershell
 $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-$Version = '0.4.10'
+$Version = '0.4.11'
 $Iac = Join-Path $CodexHome "plugins\cache\inter-agent-comms\inter-agent-comms\$Version\bin\iac.js"
 node $Iac paths
 ```
@@ -263,7 +263,7 @@ tool behaves the same way.
 
 ## Upgrade and automatic-delivery limits
 
-Version is 0.4.10; the package is private and is not published to npm.
+Version is 0.4.11; the package is private and is not published to npm.
 Close Codex before upgrading. This has not been tested on every Codex build;
 closing it does not guarantee nothing uses the old cache, and there is no
 tested rollback. In Antigravity, update `~/.gemini/config/plugins/inter-agent-comms`:
