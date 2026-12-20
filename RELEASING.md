@@ -690,7 +690,7 @@ Say this in the release notes, near the top:
   before `npm link`, or it fails with `EEXIST` on `bin/agora` and `iac` never
   lands on PATH. Then check `iac --version` and `iac whoami`.
 - New permission rule: `mcp__plugin_inter-agent-comms_iac`. Stores and
-  `AGORA_*` variables keep working; see docs/setup.md, "Migrating from agora".
+  `AGORA_*` variables keep working.
 
 ## npm
 

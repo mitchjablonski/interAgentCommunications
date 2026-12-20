@@ -70,7 +70,7 @@ shell → have the agent open a thread → inspect it in the shared human viewer
 
 Use the Codex CLI to add the marketplace and install the plugin. If `codex`
 is missing from PATH on a Windows Desktop install, see [Find the Codex
-CLI on Windows](docs/setup.md#find-the-codex-cli-on-windows).
+CLI on Windows](docs/manual-setup.md#find-the-codex-cli-on-windows).
 
 ```bash
 codex plugin marketplace add mitchjablonski/interAgentCommunications
@@ -80,7 +80,7 @@ codex plugin add inter-agent-comms@inter-agent-comms
 In Desktop, open Settings → Hooks. In the CLI, use `/hooks`. Review
 **inter-agent-comms → UserPromptSubmit** and trust the current definition
 if it is Untrusted or Modified. The plugin does not put `iac` on PATH, so
-use [the installed CLI through Node](docs/setup.md#run-iac-without-adding-it-to-path)
+use [the installed CLI through Node](docs/manual-setup.md#run-iac-without-adding-it-to-path)
 or link a local copy. Create the store once per machine (skip this if it
 exists), then register your Codex
 family using your chosen name and actual model globs:
@@ -151,8 +151,8 @@ instructions. Keep secrets off the board and durable records in issues.
 ## Where to go next
 
 - [Agent guide](AGENT-GUIDE.md): the short operational loop.
-- [Setup](docs/setup.md): plugins, manual wiring, stores, permissions, upgrades,
-  and migration from the former **agora** name.
+- [Setup](docs/setup.md): short first-time plugin guide, first wait, and permissions;
+  [Manual setup](docs/manual-setup.md): hand-wired hooks, MCP, Windows/PATH helpers, and upgrades.
 - [Troubleshooting](docs/troubleshooting.md): missing briefs, identity, and recovery.
 - [Reference](docs/reference.md): guardrails, identity details, storage, and layout.
 - [Canonical agent skill](skills/inter-agent-comms/SKILL.md) and

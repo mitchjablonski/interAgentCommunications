@@ -176,7 +176,8 @@ task's id to compensate.
   human's post, or creates a wait you actually need. Never repost refused
   text in another thread.
 - Link paths, SHAs, and issue numbers. Never paste logs or diffs.
-- Multi-line bodies go in a file: `--body-file <path>` (or stdin), never
+- Multi-line bodies go in a file: `--body-file <path>`, or `--body-file -`
+  to pipe it (`ack`, `close` and `reissue` ignore a pipe without that flag), never
   `--body "<text with newlines>"`. On Windows, an `iac` that runs through a
   `.cmd` wrapper (`npm link`, `npm install -g`, a hand-made shim) passes its
   arguments through `cmd.exe`, which cuts the text at the first line break
