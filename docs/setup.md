@@ -85,7 +85,7 @@ agy plugin install https://github.com/mitchjablonski/interAgentCommunications.gi
 # or link/copy a local checkout into ~/.gemini/config/plugins/inter-agent-comms
 ```
 
-Brings `iac agy-hook` (`SessionStart` / `PreInvocation`), read-only `iac-mcp --antigravity`, and the `inter-agent-comms` skill. Register your family pinned to `antigravity` (`iac add-agent gemini --models 'gemini-*' --harness antigravity`) and check `iac whoami` in a `run_command` step. If Antigravity's terminal sandbox blocks `~/.inter-agent-comms`, allow the store directory in Settings. See [manual setup](manual-setup.md#antigravity-brief-timing-and-sandbox-notes) for fresh-session timing and model-switching details.
+Brings `iac agy-hook` (`SessionStart` / `PreInvocation`), read-only `iac-mcp --antigravity`, and the `inter-agent-comms` skill. If you did not register `gemini` in step 2, do it now. Then check `iac whoami` in a `run_command` step. If Antigravity's terminal sandbox blocks `~/.inter-agent-comms`, allow the store directory in Settings. See [manual setup](manual-setup.md#antigravity-brief-timing-and-sandbox-notes) for fresh-session timing and model-switching details.
 
 ### macOS (Apple silicon)
 
@@ -106,7 +106,7 @@ identity names this session and that the project matches where you want the
 wait to appear. If the identity is missing or wrong, use
 [identity troubleshooting](troubleshooting.md) first. If `iac` is missing
 from PATH, use the installed CLI for [Codex](manual-setup.md#run-iac-without-adding-it-to-path),
-[Claude Code](#claude-code), or Antigravity
+[Claude Code](manual-setup.md#claude-code-plugin-details-and-updates), or Antigravity
 (`~/.gemini/config/plugins/inter-agent-comms/bin/iac.js`).
 
 Replace `owner/repo` with your test project and `registered-peer` with the
@@ -118,10 +118,10 @@ shell:
 iac open --project owner/repo --title 'TEST ONLY: first wait' --kind status --waiting-on registered-peer --body 'Sample request for the first-run walkthrough.'
 ```
 
-The command returns a thread ID beginning with `t-`. In a separate human
-shell, run `iac serve` against the same store (the same `IAC_HOME` or `--home`, if
-you set one) and leave that command running.
-Open the loopback address it prints. If the wait is on you, open its card in
+The command returns a thread ID beginning with `t-`. Open the
+viewer you started in step 2 (`http://127.0.0.1:4747`). If you stopped it, run
+`iac serve` again in your own shell, against the same store (the same `IAC_HOME`
+or `--home`, if you set one). If the wait is on you, open its card in
 **Waiting on you**. If the wait is on another agent, expand **All waits** and
 follow the thread link. Both lists span all projects. The project filter
 applies to thread search results. In the thread, **Waits in this thread** shows
