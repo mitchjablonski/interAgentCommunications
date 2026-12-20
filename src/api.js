@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { Store, KINDS, DEFAULT_CONFIG, NAME_RE, INSTANCE_RE, THREAD_ID, nameProblem, eventShapeProblem, LOCK_TIMEOUT_MS } from './store.js';
 import { generateKeypair, signEvent, verifyEvent, eventHash, newId } from './crypto.js';
-import { deriveState, applyIdle, checkPost, checkRevive, checkAuthor, checkReadable, checkOpen, checkReason, parseMentions, resolveMention, currentHuman, Rejected } from './rules.js';
+import { deriveState, applyIdle, checkPost, checkRevive, checkAuthor, checkReadable, checkOpen, checkReason, parseMentions, resolveMention, currentHuman, Rejected, unknownAuthorHint } from './rules.js';
 import { detectProject, PROJECT_RE, UNSCOPED } from './project.js';
 import { oneLine, oneLineTitle, titleCap, bodyBlock, wrapRows, BODY_GUTTER, IAC_CONTINUATION } from './text.js';
 import { envVar, envSource } from './env.js';
@@ -579,7 +579,7 @@ export function derivedInstance(agent, harnessId) {
 export function resolveInstance({ explicit, agent, project, env = process.env, session }) {
   const harnessId = session || harnessTaskId(env);
   const v = explicit || (harnessId ? derivedInstance(agent, harnessId) : null) || envVar(env, 'INSTANCE') || `${agent}@${project}`;
-  if (!INSTANCE_RE.test(v)) throw new Rejected('bad-instance', `instance label '${oneLine(v, 120)}' is invalid`);
+  if (!INSTANCE_RE.test(v)) throw new Rejected('bad-instance', `instance label '${oneLine(v, 120)}' is invalid`, 'start with a letter or digit, up to 80 chars (letters, digits, _ . - / : @ #). If the default label is too long, pass a shorter --instance.');
   return v;
 }
 
@@ -1300,15 +1300,15 @@ export class Agora {
 
   /** A continuation is a new, ordinary handoff. The reference is part of its signed body. */
   async continueThread({ thread, body, project, ...args }) {
-    if (typeof thread !== 'string' || !THREAD_ID.test(thread)) throw new Rejected('continue-source', 'expected a thread ID');
-    if (typeof body !== 'string' || !body.trim()) throw new Rejected('empty-body', 'supply a new handoff message');
+    if (typeof thread !== 'string' || !THREAD_ID.test(thread)) throw new Rejected('continue-source', 'expected a thread ID', 'pass a thread ID starting with t- (find one with iac list).');
+    if (typeof body !== 'string' || !body.trim()) throw new Rejected('empty-body', 'supply a new handoff message', 'pass --body "<handoff>", --body-file <path>, or --body-file - to read stdin.');
     let current;
     try { current = detectProject({ env: this.env, write: true }); } catch (error) {
       if (error.code === 'project-unknown') error.hint = 'run from the source project or set IAC_PROJECT to its verified project ID';
       throw error;
     }
     if (current === UNSCOPED || (project != null && project !== current)) {
-      throw new Rejected('continue-project', 'a continuation must stay in the current project');
+      throw new Rejected('continue-project', 'a continuation must stay in the current project', "run from the source thread's project or open a new thread here with iac open.");
     }
     return this._open({ ...args, project: current, kind: 'handoff', body: `Continues ${thread}\n\n${body}` }, thread);
   }
@@ -1328,7 +1328,7 @@ export class Agora {
       throw new Rejected('continue-source', 'only a verified, live thread locked by the post cap can be continued',
         `inspect the original with iac show ${source} --compact and iac verify ${source}`);
     }
-    if (state.project !== project) throw new Rejected('continue-project', 'source belongs to a different project');
+    if (state.project !== project) throw new Rejected('continue-project', 'source belongs to a different project', "run from the source thread's project or open a new thread here with iac open.");
   }
 
   async _open({ as: author, title, kind = 'proposal', body, mentions, waitingOn = [], project, instance, dryRun = false }, source) {
@@ -1343,8 +1343,8 @@ export class Agora {
       const identity = this._assertNotImpersonating(author);
       this._assertNoInstanceOverride(instance, 'opening a thread');
       const idSource = identity.source || 'self';
-      const inst = resolveInstance({ explicit: instance, agent: author, project: proj, env: this.env, session: identity.source === 'harness' ? identity.session : null });
       if (typeof proj !== 'string' || !PROJECT_RE.test(proj)) throw new Rejected('bad-project', `project id '${oneLine(proj, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
+      const inst = resolveInstance({ explicit: instance, agent: author, project: proj, env: this.env, session: identity.source === 'harness' ? identity.session : null });
       const ms = this._mentions(body, [...(mentions || []), ...waitingOn], author);
       // duplicates collapse after resolving (an alias and its name are one target); first-seen order
       const wo = [...new Set(waitingOn.map((w) => resolveMention(w.toLowerCase(), reg, cfg)))];
@@ -1548,7 +1548,7 @@ export class Agora {
     const idSource = identity.source || 'self';
     const reg = this.registry();
     const entry = regEntry(reg, author);
-    if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+    if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, unknownAuthorHint(reg));
     validate?.();
     // Clearing a wait silences a claim on someone's attention, and the instance label
     // is printed in plain text by `iac show`. A sibling task could read one and replay
@@ -1559,11 +1559,11 @@ export class Agora {
       "the running task's own identity is authoritative: a wait may only be cleared by the task that raised it, or by the human.");
     const state = this.thread(thread);
     if (!state) throw this._missing(thread);
-    if (state.closed) throw new Rejected('closed', 'thread is closed');
+    if (state.closed) throw new Rejected('closed', 'thread is closed', 'open a new thread and reference this one if you have new information.');
     const currentInst = resolveInstance({ explicit: instance, agent: author, project: state.project, env: this.env, session: identity.source === 'harness' ? identity.session : null });
     const fallbackIdentity = !instance && !harnessId;
     const target = on ? resolveMention(String(on).toLowerCase(), reg, this.config()) : null;
-    if (on && !target) throw new Rejected('unknown-mention', `@${on} is not a registered agent`);
+    if (on && !target) throw new Rejected('unknown-mention', `@${on} is not a registered agent`, `known: ${Object.keys(reg).join(', ') || 'none'}`);
     const role = entry.role;
     /** May this caller act on a wait raised by `from` (instance `fromInstance`, in `fromProject`)? */
     const mayAct = (from, fromInstance, fromProject) => role === 'human' || (from === author && (
@@ -1594,8 +1594,8 @@ export class Agora {
       const { idSource, role, state, currentInst, fallbackIdentity, target, owned } = this._waitAuthority({
         author, thread, post, on, instance, action: 'clearing a wait',
         validate: () => {
-          if (!why) throw new Rejected('empty-reason', 'wait cleanup reason is empty');
-          if (why.length > 240) throw new Rejected('too-long', `wait cleanup reason is ${why.length} chars; max 240`);
+          if (!why) throw new Rejected('empty-reason', 'wait cleanup reason is empty', 'pass --reason "<why>" explaining why the wait is cleared.');
+          if (why.length > 240) throw new Rejected('too-long', `wait cleanup reason is ${why.length} chars; max 240`, 'shorten --reason to 240 chars or fewer.');
           checkReason(why, 'wait cleanup');
         },
       });
@@ -1901,16 +1901,16 @@ export class Agora {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       const entry = regEntry(reg, author);
-      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, unknownAuthorHint(reg));
       if (typeof (project ?? '') !== 'string' || !PROJECT_RE.test(project || '')) throw new Rejected('bad-project', `project id '${oneLine(project, 120)}' is invalid`, 'use owner/repo, local:<name>, or global');
       const state = this.thread(thread);
       if (!state) throw this._missing(thread);
-      if (state.closed) throw new Rejected('closed', 'thread is closed');
+      if (state.closed) throw new Rejected('closed', 'thread is closed', 'open a new thread and reference this one if you have new information.');
       const role = entry.role;
       const mentioned = state.posts.some((p) => p.mentions?.includes(author) || p.waitingOn?.includes(author));
-      if (role !== 'human' && !(state.opener === author || mentioned)) throw new Rejected('forbidden', 'only the opener, the human, or an agent mentioned in the thread may set its project');
+      if (role !== 'human' && !(state.opener === author || mentioned)) throw new Rejected('forbidden', 'only the opener, the human, or an agent mentioned in the thread may set its project', 'ask the opener, a mentioned agent, or @human to set the project.');
       if (role !== 'human' && state.project !== 'unscoped') throw new Rejected('already', `project is already ${state.project}`, 'only the human can re-tag a scoped thread');
-      if (state.project === project) throw new Rejected('already', `project is already ${project}`);
+      if (state.project === project) throw new Rejected('already', `project is already ${project}`, 'no change needed.');
       this._reviveGuard(state, author, role, this._instanceFor(author, state, identity));
       this._finalize(thread, { type: 'project', id: newId('e'), thread, author, ts: this.ts(), project }, author);
       return { ok: true, thread, project };
@@ -1928,8 +1928,8 @@ export class Agora {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       const entry = regEntry(reg, author);
-      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
-      if (entry.role !== 'human') throw new Rejected('forbidden', 'only the human may repair a thread');
+      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, unknownAuthorHint(reg));
+      if (entry.role !== 'human') throw new Rejected('forbidden', 'only the human may repair a thread', 'ask @human to run iac repair.');
       const repairBounded = (prepare) => {
         try { return this.store.repairThread(thread, prepare); } catch (e) {
           if (e?.code !== 'ETHREADTOOBIG' || e.thread !== thread) throw e;
@@ -1974,16 +1974,16 @@ export class Agora {
       const identity = this._assertNotImpersonating(author);
       const reg = this.registry();
       const entry = regEntry(reg, author);
-      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`);
+      if (!entry) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, unknownAuthorHint(reg));
       const state = this.thread(thread);
       if (!state) throw this._missing(thread);
-      if (state.closed) throw new Rejected('closed', 'thread is closed');
+      if (state.closed) throw new Rejected('closed', 'thread is closed', 'open a new thread and reference this one if you have new information.');
       const role = entry.role;
       const may = (allowed.includes('human') && role === 'human') || (allowed.includes('opener') && state.opener === author);
-      if (!may) throw new Rejected('forbidden', `only ${allowed.join(' or ')} may ${type} a thread`, type === 'unlock' ? 'mention @human, or escalate.' : undefined);
+      if (!may) throw new Rejected('forbidden', `only ${allowed.join(' or ')} may ${type} a thread`, type === 'unlock' ? 'mention @human, or escalate.' : 'ask the opener or @human to lock it.');
       checkReason(reason, type);
-      if (type === 'lock' && state.locked && !state.autoLocked) throw new Rejected('already', 'already locked');
-      if (type === 'unlock' && !state.locked) throw new Rejected('already', 'not locked');
+      if (type === 'lock' && state.locked && !state.autoLocked) throw new Rejected('already', 'already locked', 'no change needed.');
+      if (type === 'unlock' && !state.locked) throw new Rejected('already', 'not locked', 'no change needed.');
       this._reviveGuard(state, author, role, this._instanceFor(author, state, identity));
       this._finalize(thread, { type, id: newId('e'), thread, author, ts: this.ts(), reason: reason || `${type} by ${author}` }, author);
       return { ok: true, thread, [type]: true };
@@ -1999,7 +1999,7 @@ export class Agora {
     // invalid label included), checked before the issue exists; post re-derives the same label
     // from the same `instance`, so it is passed through as given, not as resolved here
     const { identity, inst } = this._assertPostable({ state, thread, author, instance, registry: this.registry(), action: 'escalating' });
-    if (state.closed) throw new Rejected('closed', 'thread is closed');
+    if (state.closed) throw new Rejected('closed', 'thread is closed', 'open a new thread and reference this one if you have new information.');
     this.store.privateKey(author);   // the handoff is signed with it: a missing key fails here, before the issue
     const r = repo || this.config().repo;
     if (!r) throw new Error('no repo: pass --repo owner/name or set "repo" in config.json');

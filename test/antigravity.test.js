@@ -11,7 +11,7 @@ import { codexRolloutIdentity, codexHookSessionDetail } from '../src/codex-hook.
 import { antigravityIdentity, antigravityHookSession, antigravityHookSessionDetail,
   antigravityTranscriptPath, findAntigravityTranscriptDetail, scanAntigravityTranscript,
 } from '../src/antigravity.js';
-import { agyHook } from '../src/cli.js';
+import { agyHook, renderPaths } from '../src/cli.js';
 import { doctor, renderDoctor } from '../src/doctor.js';
 import { resolveHomeWhy } from '../src/store.js';
 import { AGY_HOOK_RECEIPT_FILE, AGY_REASONS, HOOK_RECEIPT_FILE } from '../src/hook-receipt.js';
@@ -1487,7 +1487,7 @@ test('doctor path sanitiser, shadowed plugins, WSL -win Antigravity scan, thread
   const dupRep = doctor({ home, env: { ...CLEAN, HOME: dupHome, USERPROFILE: dupHome }, resolve: { homedir: dupHome, wslUsers: null }, cwd: dupHome, managedSettings: null });
   const dupPlug = dupRep.checks.find((c) => c.id === 'plugin-antigravity');
   assert.equal(dupPlug?.status, 'warn');
-  assert.match(dupPlug.message, new RegExp(`plugin ${pkgVer.replace(/\./g, '\\.')} \\(global scope\\)`));
+  assert.ok(dupPlug.message.includes(`plugin ${pkgVer} (global scope)`), dupPlug.message);
   assert.match(dupPlug.message, /1 duplicate copy/);
 
   fs.rmSync(dupOld, { recursive: true, force: true });
@@ -2003,4 +2003,21 @@ test('iac agy-hook first turn: no transcript yet fails closed as transcript-not-
   const out = await runHook(payload('PreInvocation'));
   assert.match(out.injectSteps[0].systemMessage.systemMessage, new RegExp(`waiting on gemini.*${opened.thread}`));
   assert.equal(JSON.parse(fs.readFileSync(receiptFile, 'utf8')).status, 'brief-emitted');
+});
+
+test('renderPaths: Antigravity Windows hook quoting escapes backslashes before quotes and trailing backslashes', () => {
+  const winCli = 'C:\\dir\\a\\"b\\';
+  const rendered = renderPaths({
+    cli: winCli, winCli,
+    mcp: 'C:\\dir\\iac-mcp.js', winMcp: 'C:\\dir\\iac-mcp.js',
+    skill: 'C:\\dir\\SKILL.md', winSkill: 'C:\\dir\\SKILL.md',
+    store: 'C:\\store', winStore: 'C:\\store',
+    root: 'C:\\dir', winRoot: 'C:\\dir',
+  });
+  const line = rendered.split('\n').find((l) => l.includes('"inter-agent-comms":{"SessionStart"'));
+  assert.ok(line, 'Antigravity manual hooks.json line present');
+  const parsed = JSON.parse(line.trim());
+  const cmd = parsed['inter-agent-comms'].SessionStart[0].command;
+  // Backslash before " is doubled and escaped (\\\"), and trailing backslash is doubled before closing quote (\\").
+  assert.equal(cmd, 'node "C:\\dir\\a\\\\\\"b\\\\" agy-hook');
 });
