@@ -112,7 +112,6 @@ function findBrokenDocLinks(root, relFiles) {
 function isAllowedHistoricalVersion(rel, line, ver) {
   if (ver === '0.160.1' && /Codex 0\.160\.1/.test(line)) return true;
   if (ver === '0.3.2' && /Since 0\.3\.2\b/.test(line)) return true;
-  if (ver === '0.3.0' && (/\b0\.3\.0 renames\b/.test(line) || /\bbefore 0\.3\.0\b/.test(line))) return true;
   if (ver === '0.4.3' && /\b0\.4\.3 (?:and|or) earlier\b/.test(line)) return true;
   if (rel === 'docs/troubleshooting.md' && (ver === '0.2.3' || ver === '0.3.2') && /^warn\s+(?:plugin-claude|hooks-claude)\s+/.test(line)) {
     return true;
