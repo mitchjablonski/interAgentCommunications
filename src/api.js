@@ -1501,6 +1501,7 @@ export class Agora {
     if (close) this._finalize(thread, close, author, { partial: true });
     for (const c of clears) this._finalize(thread, c, author, { partial: true });
     return { ok: true, thread, post: ev.id, closed: kind === 'resolution' || !!closeWith,
+      ...(close || state.postsLeft == null ? {} : { postsLeft: Math.max(0, state.postsLeft - 1), postLimit: cfg.limits.threadPostCap }),
       ...(withdraw.length ? { cleared: withdraw.map((w) => ({ post: w.post, on: w.on })) } : {}) };
   }
 

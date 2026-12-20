@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Agora, parseDuration as parseSince, familyOverlaps, KINDS, Rejected, renderMarkdown, omittedPostsSummary, resolveInstance, harnessTaskId, HOOK_TRANSCRIPT, claudeHookTranscript, claudeDir, declaredHarness } from './api.js';
-import { brief, compact, elsewhereParts, isDamaged, recapText, reissueSummary, stalledNote } from './format.js';
+import { brief, compact, elsewhereParts, isDamaged, postsLeftNote, recapText, reissueSummary, stalledNote } from './format.js';
 import { oneLine, quotedTitle, firstLine, titleCap, bodyBlock, wrapRows, IAC_CONTINUATION } from './text.js';
 import { detectProject } from './project.js';
 import { readCodexHookPayload, codexHookSessionDetail, withoutCodexIds } from './codex-hook.js';
@@ -1301,7 +1301,7 @@ export async function main(argv) {
           : await readBody(o, { maxBytes: bodyReadLimit(agora) });
         const kind = cmd === 'ack' ? 'ack' : (o.kind || 'answer');
         const r = await agora.post({ as: me, thread, kind, body, re: o.re, mentions: csv(o.mention), waitingOn: csv(o['waiting-on']), instance: o.instance, dryRun: !!o['dry-run'] });
-        out(o, r.dryRun ? 'ok: this post would be accepted' : `posted ${r.post} to ${r.thread}${r.closed ? ' (thread closed)' : ''}`, r);
+        out(o, r.dryRun ? 'ok: this post would be accepted' : `posted ${r.post} to ${r.thread}${r.closed ? ' (thread closed)' : ''}${postsLeftNote(r)}`, r);
         return 0;
       }
       case 'close': {

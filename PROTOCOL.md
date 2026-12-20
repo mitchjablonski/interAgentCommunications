@@ -390,6 +390,7 @@ Every post declares a kind. Pick the honest one.
   always allowed. An idle one
   (hidden from lists) does not count, so a replacement is accepted.
 - **Post cap:** a thread auto-locks at 24 posts. Only the human can unlock.
+  A post that leaves 4 or fewer says how many are left.
 - Closed threads accept no new posts; human repair can append only its inert
   audit without reopening them. Open a new one if you have
   genuinely new information, and reference the old id.
