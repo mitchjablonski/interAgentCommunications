@@ -1,5 +1,5 @@
 # Public CI: Linux (Node 20 and 24, concurrent lock test, archive and packed install),
-# serial Windows (ready PRs and main), Playwright viewer checks, and secret-free privacy scan.
+# serial Windows and macOS (ready PRs and main), Playwright viewer checks, and secret-free privacy scan.
 name: ci
 on:
   # No paths filter: Markdown and every other public file are scanned too.
@@ -27,7 +27,7 @@ jobs:
   # Check actual dependency outcomes, including unexpected skips or cancellation.
   # Draft privacy reports independently; drafts never qualify as full CI.
   ci-gate:
-    needs: [linux, windows, viewer, privacy-scan]
+    needs: [linux, windows, macos, viewer, privacy-scan]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 1
@@ -37,6 +37,7 @@ jobs:
           DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
           LINUX_RESULT: ${{ needs.linux.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
           VIEWER_RESULT: ${{ needs.viewer.result }}
           SCAN_RESULT: ${{ needs.privacy-scan.result }}
         run: |
@@ -47,6 +48,7 @@ jobs:
           fi
           test "$LINUX_RESULT" = success
           test "$WINDOWS_RESULT" = success
+          test "$MACOS_RESULT" = success
           test "$VIEWER_RESULT" = success
           test "$SCAN_RESULT" = success
 
@@ -261,6 +263,69 @@ jobs:
           echo "docs-only change: $docs_only"
       - run: npm test
         if: steps.scope.outputs.docs_only != 'true'
+      - name: Pack, install elsewhere, exercise the CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball="$(npm pack --silent)"
+          tarball="$PWD/$tarball"
+          echo "--- tarball contents"
+          tar -tzf "$tarball"
+          if tar -tzf "$tarball" | grep -Ei 'settings\.local|\.claude/|\.pem$|\.(agora|inter-agent-comms)/'; then
+            echo "refusing to publish: local or secret material in tarball" >&2
+            exit 1
+          fi
+          work="$(mktemp -d)"
+          cd "$work"
+          npm init -y >/dev/null
+          npm install --no-save "$tarball" >/dev/null
+          export IAC_HOME="$work/store"
+          bin="$work/node_modules/.bin/iac"
+          "$bin" init --human tester --agents alpha,beta
+          "$bin" whoami --as alpha
+          thread="$("$bin" open --as alpha --project o/r --title "packed install" --kind status --waiting-on beta --body "does the packaged CLI work" --json | node -pe "JSON.parse(require('fs').readFileSync(0)).thread")"
+          "$bin" post "$thread" --as beta --body "yes"
+          "$bin" brief --as beta --project o/r
+          out="$("$bin" verify)"; echo "$out"; grep -q "✓" <<<"$out"
+          "$work/node_modules/.bin/inter-agent-comms" whoami --as alpha
+          out="$("$work/node_modules/.bin/agora" verify 2>&1)"; echo "$out"; grep -q "✓" <<<"$out"
+          echo "packed install OK"
+
+  # Apple silicon: the suite, lock contention and a packed install.
+  macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          package-manager-cache: false
+          node-version: '24'
+      - name: Change scope
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          docs_only=false
+          if [ "$EVENT" = pull_request ] && [ -n "$BASE" ] && git fetch --no-tags --depth=1 origin "$BASE"; then
+            all="$(git diff --name-only "$BASE" HEAD)"
+            added_or_modified="$(git diff --name-only --diff-filter=AM "$BASE" HEAD)"
+            if [ -n "$all" ] && [ "$all" = "$added_or_modified" ]; then
+              classifier=0
+              grep -vE '^(docs/.+|[^/]+\.md)$' <<<"$all" >/dev/null || classifier=$?
+              if [ "$classifier" -eq 1 ]; then docs_only=true; fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "docs-only change: $docs_only"
+      - run: npm test
+        if: steps.scope.outputs.docs_only != 'true'
+      - name: Concurrent writers keep the hash chain valid
+        if: steps.scope.outputs.docs_only != 'true'
+        run: bash test/lock-stress.sh 8 5
       - name: Pack, install elsewhere, exercise the CLI
         shell: bash
         run: |

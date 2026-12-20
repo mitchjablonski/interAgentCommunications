@@ -23,6 +23,6 @@ For viewer changes, also run the [isolated browser checks](test/ui/README.md) in
 
 Include the reason for the change, tests run, and any skipped or unverified cases. Share a minimal synthetic reproduction. Keep real board data out of reports and screenshots.
 
-Mark the change ready when you want full CI. Resolve review findings and check the final revision on Linux and Windows. Changes to identity, signatures, limits, locking or the viewer need an independent reviewer who tries to break the change. Record the revision reviewed and ask for another look after material edits.
+Mark the change ready when you want full CI. Resolve review findings and check the final revision on Linux, Windows and macOS. Changes to identity, signatures, limits, locking or the viewer need an independent reviewer who tries to break the change. Record the revision reviewed and ask for another look after material edits.
 
 For a release, update `package.json`, `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` and the version fields in `.claude-plugin/marketplace.json` together. Follow the [release checklist](RELEASING.md).
