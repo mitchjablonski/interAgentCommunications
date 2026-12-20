@@ -613,6 +613,18 @@ export async function readBody(
   });
 }
 
+// ack, close and reissue have defaults, so their bare forms never touch stdin: an agent shell may
+// hold it open and silent, and in a shell loop it is the loop's own input. A source the caller
+// did select must hold text, so an empty file cannot turn into a default resolution.
+async function optionalBody(cmd, o, agora) {
+  if (o.body == null && o['body-file'] == null) {
+    return cmd === 'ack' ? 'ack' : undefined;
+  }
+  const body = await readBody(o, { maxBytes: bodyReadLimit(agora) });
+  if (!body.trim()) throw new Rejected('empty-body', 'body is empty', 'pass --body "<text>", --body-file <path>, or --body-file - to read stdin.');
+  return body;
+}
+
 /**
  * Codex hook contract: bounded input, no board writes, no stderr, and always exit zero.
  * `now`/`spawn`/`stdin`/`schedule` are test-only seams, as in hookBrief above.
@@ -1250,7 +1262,7 @@ export async function main(argv) {
         }
         return rs.every((r) => r?.ok) ? 0 : 2;
       }
-      case 'await': return awaitCommand(agora, o, rest);
+      case 'await': return await awaitCommand(agora, o, rest);
       case 'repair': {
         const me = who(o, cmd, agora); const thread = rest[0];
         if (!thread || rest.length !== 1) throw new Error('usage: iac repair <thread>');
@@ -1285,7 +1297,7 @@ export async function main(argv) {
         if (!thread) throw new Error(`usage: iac ${cmd} <thread> [--body TEXT]`);
         if (rest.length > 1) throw new Error(`unexpected extra argument(s) for iac ${cmd}; pass message text via --body or --body-file`);
         const body = cmd === 'ack'
-          ? (o.body != null || o['body-file'] != null ? await readBody(o, { maxBytes: bodyReadLimit(agora) }) : 'ack')
+          ? await optionalBody(cmd, o, agora)
           : await readBody(o, { maxBytes: bodyReadLimit(agora) });
         const kind = cmd === 'ack' ? 'ack' : (o.kind || 'answer');
         const r = await agora.post({ as: me, thread, kind, body, re: o.re, mentions: csv(o.mention), waitingOn: csv(o['waiting-on']), instance: o.instance, dryRun: !!o['dry-run'] });
@@ -1296,9 +1308,7 @@ export async function main(argv) {
         const me = who(o, cmd, agora); const thread = rest[0];
         if (!thread) throw new Error('usage: iac close <thread> [--body TEXT]');
         if (rest.length > 1) throw new Error('unexpected extra argument(s) for iac close; pass resolution text via --body or --body-file');
-        const body = (o.body != null || o['body-file'] != null)
-          ? ((await readBody(o, { maxBytes: bodyReadLimit(agora) })) || undefined)
-          : undefined;
+        const body = await optionalBody(cmd, o, agora);
         const r = await agora.close({ as: me, thread, body });
         out(o, `closed ${r.thread} with resolution ${r.post}${r.cleared?.length ? ` · withdrew ${r.cleared.length} wait(s): ${r.cleared.map((w) => `${w.post}/${w.on}`).join(', ')}` : ''}`, r);
         return 0;
@@ -1311,7 +1321,7 @@ export async function main(argv) {
       }
       case 'reissue': {
         const me = who(o, cmd, agora); const thread = rest[0]; if (!thread) throw new Error('usage: iac reissue <thread> [--post ID] [--on NAME] [--body TEXT]');
-        const body = o.body != null || o['body-file'] != null ? await readBody(o, { maxBytes: bodyReadLimit(agora) }) : undefined;
+        const body = await optionalBody(cmd, o, agora);
         const r = await agora.reissue({ as: me, thread, post: o.post, on: o.on, body, instance: o.instance });
         out(o, reissueSummary(r), r);
         // a partial result (renewed) is not a completed reissue: same exit code as reissue-partial

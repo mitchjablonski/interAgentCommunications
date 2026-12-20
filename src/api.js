@@ -579,7 +579,7 @@ export function derivedInstance(agent, harnessId) {
 export function resolveInstance({ explicit, agent, project, env = process.env, session }) {
   const harnessId = session || harnessTaskId(env);
   const v = explicit || (harnessId ? derivedInstance(agent, harnessId) : null) || envVar(env, 'INSTANCE') || `${agent}@${project}`;
-  if (!INSTANCE_RE.test(v)) throw new Rejected('bad-instance', `instance label '${oneLine(v, 120)}' is invalid`, 'start with a letter or digit, up to 80 chars (letters, digits, _ . - / : @ #). If the default label is too long, pass a shorter --instance.');
+  if (!INSTANCE_RE.test(v)) throw new Rejected('bad-instance', `instance label '${oneLine(v, 120)}' is invalid`, 'start with a letter or digit, up to 80 chars (letters, digits, _ . - / : @ #). If the default label is too long, set IAC_INSTANCE (or pass --instance where accepted).');
   return v;
 }
 

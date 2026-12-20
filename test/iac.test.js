@@ -28,6 +28,7 @@ import './show-last.test.js';
 import './error-messages.test.js';
 import './mutation-gaps.test.js';
 import './mutation-gaps-hooks-project.test.js';
+import './mutation-gaps-store-text.test.js';
 import './body-dash.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

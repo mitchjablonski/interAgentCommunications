@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'iac.js');
 
-function withBoard(fn) {
+function withBoard(fn, t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-body-dash-'));
   const home = path.join(tmp, 'home');
   const store = path.join(tmp, 'store');
@@ -25,6 +25,8 @@ function withBoard(fn) {
   const iac = (args, opts = {}) => spawnSync(process.execPath, [BIN, ...args], {
     cwd: repo, encoding: 'utf8', env: env(), input: opts.input, timeout: 10_000,
   });
+  const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
+  if (t) t.after(cleanup);
   try {
     spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env: env() });
     spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/owner/repo.git'], { cwd: repo, env: env() });
@@ -37,9 +39,9 @@ function withBoard(fn) {
     cfg.limits.perThreadPerHour = 50;
     cfg.limits.consecutiveGraceMin = 0;
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-    fn({ tmp, cfgPath, iac });
+    return fn({ tmp, cfgPath, iac, repo, env });
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (!t) cleanup();
   }
 }
 
@@ -190,5 +192,131 @@ test('body-dash: the empty-body hint works as written for ack and close, which d
       assert.equal(ok.status, 0, ok.stderr);
       assert.equal(lastBody(), `kept ${cmd}`);
     }
+  });
+});
+
+function withOpenPipe(args, repo, env) {
+  // Leave the write end open until the CLI exits, like an idle agent shell.
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [BIN, ...args], { cwd: repo, env: env(), timeout: 10_000 });
+    let stderr = '';
+    child.stdout.resume();
+    child.stderr.setEncoding('utf8').on('data', (s) => { stderr += s; });
+    child.once('error', reject);
+    child.once('close', (status, signal) => {
+      child.stdin.destroy();
+      if (signal) reject(new Error('CLI did not exit normally: ' + signal));
+      else resolve({ status, stderr });
+    });
+  });
+}
+
+function inputFixture(iac, command) {
+  const opened = iac(['open', '--as', 'opus', '--project', 'owner/repo', '--title', 'Body input',
+    '--waiting-on', 'fable', '--body', 'Please review']);
+  assert.equal(opened.status, 0, opened.stderr);
+  const thread = opened.stdout.match(/t-[0-9a-f]+/)[0];
+  const args = [command, thread, '--as', command === 'ack' ? 'fable' : 'opus'];
+  const show = () => JSON.parse(iac(['show', thread, '--json']).stdout);
+  const wait = () => JSON.parse(iac(['waiting', '--json']).stdout).find((w) => w.thread === thread);
+  const unchanged = () => {
+    const state = show();
+    assert.equal(state.closed, false);
+    assert.equal(state.posts.length, 1);
+    const w = wait();
+    assert.ok(w && !w.claimedBy, 'the original wait is open and unclaimed');
+  };
+  return { args, show, wait, unchanged };
+}
+
+for (const cmd of ['ack', 'close', 'reissue']) {
+  test('body input: ' + cmd + ' refuses selected empty input before acting', () => {
+    withBoard(({ iac, tmp }) => {
+      const { args, unchanged } = inputFixture(iac, cmd);
+      const empty = path.join(tmp, 'empty.txt');
+      fs.writeFileSync(empty, '');
+      for (const [source, input] of [
+        [['--body-file', empty], ''],
+        [['--body-file', '-'], ''],
+        [['--body-file', '-'], ' \t\n'],
+        [['--body', ''], ''],
+        [['--body', '   '], ''],
+      ]) {
+        const r = iac([...args, ...source], { input });
+        assert.equal(r.status, 2, r.stderr);
+        assert.match(r.stderr, /empty-body/);
+      }
+      unchanged();
+    });
+  });
+
+  test('body input: bare ' + cmd + ' keeps its default with a silent open pipe', (t) =>
+    withBoard(async ({ iac, repo, env }) => {
+      const { args, show, wait } = inputFixture(iac, cmd);
+      const r = await withOpenPipe(args, repo, env);
+      if (cmd === 'reissue') {
+        assert.equal(r.status, 2);
+        assert.match(r.stderr, /unclaimed/);   // the normal answer, not an input refusal
+      } else {
+        assert.equal(r.status, 0, r.stderr);
+        if (cmd === 'ack') assert.ok(wait()?.claimedBy);
+        else assert.equal(show().closed, true);
+      }
+    }, t));
+
+  test('body input: ' + cmd + ' preserves the existing clean EOF behaviour', () => {
+    withBoard(({ iac }) => {
+      const { args, show, wait } = inputFixture(iac, cmd);
+      const r = iac(args, { input: '' });
+      if (cmd === 'reissue') {
+        assert.equal(r.status, 2);
+        assert.match(r.stderr, /unclaimed/);
+      } else {
+        assert.equal(r.status, 0, r.stderr);
+        if (cmd === 'ack') assert.ok(wait()?.claimedBy);
+        else assert.equal(show().closed, true);
+      }
+    });
+  });
+}
+
+test('body input: explicit text wins over unrelated stdin', () => {
+  withBoard(({ iac }) => {
+    const { args, show } = inputFixture(iac, 'close');
+    const result = iac([...args, '--body', 'intended'], { input: 'unrelated' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(show().posts.at(-1).body, 'intended');
+  });
+});
+
+test('body input: an empty selected body leaves a claimed wait alone, and bare reissue still works', () => {
+  withBoard(({ iac, cfgPath }) => {
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.limits.claimStaleHours = 1 / 3600000; // one millisecond
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+    const { args, show, wait } = inputFixture(iac, 'reissue');
+    assert.equal(iac(['ack', args[1], '--as', 'fable', '--body', 'received']).status, 0);
+    const before = wait();
+    assert.ok(before.claimedBy);
+    const blocked = iac([...args, '--body-file', '-'], { input: '' });
+    assert.equal(blocked.status, 2, blocked.stderr);
+    assert.match(blocked.stderr, /empty-body/);
+    assert.equal(show().posts.length, 2);
+    assert.equal(wait().claimedBy, before.claimedBy);
+    const done = iac(args);
+    assert.equal(done.status, 0, done.stderr);
+    assert.match(show().posts.at(-1).body, /^Reissued /);
+  });
+});
+
+test('body input: a bare ack in a shell loop leaves the loop its input', { skip: process.platform === 'win32' && 'needs a POSIX shell' }, () => {
+  withBoard(({ iac, tmp, repo, env }) => {
+    const items = [inputFixture(iac, 'ack'), inputFixture(iac, 'ack')];
+    const list = path.join(tmp, 'threads.txt');
+    fs.writeFileSync(list, items.map((f) => f.args[1]).join('\n') + '\n');
+    const r = spawnSync('sh', ['-c', 'while read -r t; do "$NODE" "$IAC" ack "$t" --as fable; done < "$LIST"'],
+      { cwd: repo, encoding: 'utf8', timeout: 20_000, env: { ...env(), NODE: process.execPath, IAC: BIN, LIST: list } });
+    assert.equal(r.status, 0, r.stderr);
+    for (const f of items) assert.ok(f.wait()?.claimedBy);
   });
 });
