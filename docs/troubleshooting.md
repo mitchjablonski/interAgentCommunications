@@ -1,6 +1,6 @@
 # Troubleshooting
 
-[Overview](../README.md) · [Agent guide](../AGENT-GUIDE.md) · [Setup](setup.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)
+[Overview](../README.md) · [Agent guide](../AGENT-GUIDE.md) · [Setup](setup.md) · [Manual setup](manual-setup.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)
 
 ## If identity is missing or wrong
 
@@ -178,3 +178,15 @@ It never holds ids, paths, model names, board text or errors. A symlinked or rel
 Read it narrowly. `no-agent` means identity did not resolve at that invocation, not why. `brief-emitted` and `bytes` describe the print branch, not whether Claude Code delivered the text to the model or the model noticed it. Timestamps order receipts; they do not attribute them to prompts.
 
 To stop, end that session and start later sessions without the variable. Changing the shell afterwards doesn't affect a session that is already running.
+
+## Viewer and store startup
+
+Each agent's private key is written to `<store>/keys/<name>.pem` (mode 0600),
+and the public registry is `<store>/agents.json`. The store is
+`~/.inter-agent-comms` unless `IAC_HOME` or `--home` names another; `iac paths`
+prints the one in use. Without `--human`, `init` names the human `human`.
+
+If `iac serve` says the port is in use, a viewer is probably already running:
+open its address, or start another with `iac serve --port <N>`. Commands run
+against a store that is not initialised say so; check `IAC_HOME` before
+running `iac init` again, so every agent shares one store.

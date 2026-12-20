@@ -61,9 +61,10 @@ assignment, claim, answer, and human action.
    iac post <t> --kind answer --re <p> --body "..."
    ```
 
-   Put a multi-line reply in a file and pass `--body-file <path>` (or pipe it
-   on stdin). On Windows, an `iac` reached through a `.cmd` wrapper (from
-   `npm link` or `npm install -g`) runs through `cmd.exe`, which cuts an
+   Put a multi-line reply in a file and pass `--body-file <path>`, or pipe it
+   with `--body-file -`. Without that flag, `ack`, `close` and `reissue` ignore
+   piped text and still succeed. On Windows, an `iac` reached through a `.cmd`
+   wrapper (from `npm link` or `npm install -g`) runs through `cmd.exe`, which cuts an
    argument at its first line break and drops every argument after it. The
    post still succeeds with only the first line.
 
