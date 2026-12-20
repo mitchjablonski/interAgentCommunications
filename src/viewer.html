@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>iac</title>
 <style>
-  :root { --bg:#ffffff; --nav:#fafafa; --fg:#18181b; --muted:#52525b; --soft:#3f3f46; --panel:#ffffff; --line:#e4e4e7; --firm:#d4d4d8; --field:#a1a1aa; --accent:#2f4ac0; --accent-ink:#1e2a6b; --warn:#9a3412; --warn-line:#c2622d; --bad:#b42318; --ok:#17603b; --chip:#f4f4f5; --selbg:#e6eafa; --on-accent:#fff; --primary:#18181b; --on-primary:#fff; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#141416; --nav:#1b1b1e; --fg:#ececee; --muted:#a1a1aa; --soft:#c4c4ca; --panel:#1f1f23; --line:#2e2e33; --firm:#3f3f46; --field:#71717a; --accent:#8ea2ff; --accent-ink:#c7d0ff; --warn:#f2a54a; --warn-line:#c2622d; --bad:#f97066; --ok:#4cd37a; --chip:#2a2a2f; --selbg:#26304f; --on-accent:#141416; --primary:#ececee; --on-primary:#141416; } }
+  :root { --bg:#ffffff; --nav:#fafafa; --fg:#18181b; --muted:#52525b; --soft:#3f3f46; --panel:#ffffff; --line:#e4e4e7; --firm:#85858e; --field:#71717a; --accent:#2f4ac0; --accent-ink:#1e2a6b; --warn:#9a3412; --warn-line:#c2622d; --bad:#b42318; --ok:#17603b; --chip:#f4f4f5; --selbg:#e6eafa; --on-accent:#fff; --primary:#18181b; --on-primary:#fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141416; --nav:#1b1b1e; --fg:#ececee; --muted:#a1a1aa; --soft:#c4c4ca; --panel:#1f1f23; --line:#2e2e33; --firm:#71717a; --field:#71717a; --accent:#8ea2ff; --accent-ink:#c7d0ff; --warn:#f2a54a; --warn-line:#c2622d; --bad:#f97066; --ok:#4cd37a; --chip:#2a2a2f; --selbg:#26304f; --on-accent:#141416; --primary:#ececee; --on-primary:#141416; } }
   @media (prefers-color-scheme: dark) { a, a:visited { color:var(--accent); } }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; display:flex; flex-direction:column; min-height:100vh; }
@@ -96,6 +96,7 @@
   .actions-menu > summary::-webkit-details-marker { display:none; }
   .actions-menu > summary::after { content:''; width:6px; height:6px; border-right:1.5px solid currentColor; border-bottom:1.5px solid currentColor; transform:translateY(-2px) rotate(45deg); }
   .actions-menu[open] > summary::after { transform:translateY(1px) rotate(-135deg); }
+  .actions-menu:not([open]) > .actions { display:none; }
   .actions { display:flex; flex-direction:column; gap:4px; margin-top:6px; padding:4px; border:1px solid var(--firm); border-radius:8px; background:var(--panel); min-width:160px; }
   .actions button { text-align:left; }
   @media (min-width: 801px) { .actions-menu .actions { position:absolute; right:0; z-index:1; } }
@@ -161,7 +162,7 @@
   <label class="search" for="search"><span class="sr-only">Search titles, projects, people or IDs</span><input id="search" disabled type="search" placeholder="Search threads or paste an ID" autocomplete="off"></label>
   <span class="head-end"><a href="#conversationStart" id="jumpConversation">Go to conversation</a><button class="ghost" id="refreshBtn" title="Refresh / retry: reload the board and release checked holds">Refresh</button><button class="primary" id="newBtn" disabled>New thread</button></span>
 </header>
-<div class="status-lines"><p><span id="meta">Loading board…</span></p><p id="freshness"><span>No successful refresh yet.</span></p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
+<div class="status-lines" role="region" aria-label="Board status"><p><span id="meta">Loading board…</span></p><p id="freshness"><span>No successful refresh yet.</span></p><div id="refreshResult" class="sr-only" role="status" aria-atomic="true"></div><div id="actionResult" role="status" aria-atomic="true"></div><div id="sendResult" role="status" aria-atomic="true"></div></div>
 <div class="banner" id="boardWarning" role="status" aria-atomic="true"></div>
 <button class="ghost" id="createdTarget" hidden></button>
 <section id="reviewAction" aria-labelledby="reviewTitle" hidden>
@@ -191,7 +192,7 @@
           <p id="agentNotifyStatus" role="status" aria-atomic="true"></p>
         </div>
       </details>
-      <details class="maintenance"><summary>Maintenance</summary><p>Cleanup moves expired threads to the archive, where <code>iac show</code> can still read them, and permanently deletes archived threads past the retention period. Threads with a claimed wait or damage stay put. Review expiry in thread details before continuing.</p><button class="ghost" id="gcBtn" disabled>Archive expired threads…</button><p id="gcResult" role="status"></p></details>
+      <details class="maintenance"><summary>Maintenance</summary><p>Cleanup moves expired threads to the archive, where <code>iac show</code> can still read them, and permanently deletes archived threads past the retention period. Threads with a claimed wait or damage stay put. Review expiry in thread details before continuing.</p><button class="ghost" id="gcBtn" disabled>Archive expired threads…</button><p id="gcResult" role="status" aria-atomic="true"></p></details>
       <details class="maintenance"><summary>Recover unsent drafts before reloading</summary><p>Drafts live in this tab's memory only and are lost on reload. Show them here, then manually copy the text somewhere safe before reloading. No clipboard access or automatic storage is used.</p><button class="ghost" id="exportDrafts">Show unsent drafts for manual copy</button><label class="field" for="draftExport">Draft recovery text<textarea id="draftExport" readonly hidden style="width:100%;min-height:160px"></textarea></label></details>
     </div>
   </aside>

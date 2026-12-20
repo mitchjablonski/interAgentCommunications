@@ -8,6 +8,12 @@ if ! command -v node >/dev/null 2>&1 && [ -n "${HOME:-}" ] && [ -d "$HOME/.nvm/v
     fi
   done
 fi
+# Git apps opened from the macOS Finder or Dock do not see Homebrew's Node.
+if ! command -v node >/dev/null 2>&1; then
+  for d in /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$d/node" ]; then PATH="$PATH:$d"; export PATH; break; fi
+  done
+fi
 if ! command -v node >/dev/null 2>&1; then
   echo "pre-push privacy scan blocked: node (20+) not found on PATH" >&2
   exit 1

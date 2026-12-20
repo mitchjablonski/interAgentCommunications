@@ -971,10 +971,10 @@ test('full show: a body cannot carry ESC or C1 controls or fake a post header; -
 
 test('viewer: every rendered thread title goes through the bidi strip before HTML escaping', () => {
   const html = fs.readFileSync(fileURLToPath(new URL('../src/viewer.html', import.meta.url)), 'utf8');
+  const re = /[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g;
   const m = /const plainTitle = \(s\) => String\(s \?\? ''\)\.replace\((\/.*?\/g), ' '\);/.exec(html);
   assert.ok(m, 'plainTitle helper exists');
-  // eslint-disable-next-line no-eval
-  const re = eval(m[1]);
+  assert.equal(m[1], re.toString(), 'plainTitle strips the expected bidi controls');
   assert.equal('a\u202Eb\u2066c\u200Fd\u061Ce\u2069'.replace(re, ' '), 'a b c d e ');
   assert.ok(!/esc\(\s*[tw]\.title\b/.test(html), 'no title is escaped without plainTitle');
   assert.equal((html.match(/esc\(plainTitle\([tw]\.title/g) || []).length, 5);

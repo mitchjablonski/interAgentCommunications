@@ -25,6 +25,10 @@ import './cli-hardening.test.js';
 import './api-own-key.test.js';
 import './store-write-durability.test.js';
 import './show-last.test.js';
+import './error-messages.test.js';
+import './mutation-gaps.test.js';
+import './mutation-gaps-hooks-project.test.js';
+import './body-dash.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -3010,9 +3014,9 @@ test('brief is one line or nothing; compact truncates; mcp tool table is built p
   assert.ok(Object.keys(tools).includes('iac_clear_wait'));
   // the schema states the ack cap the rules enforce, so a model need not learn it from a rejection
   const ackMax = a.config().limits.ackBodyMax;
-  assert.match(tools.iac_post.schema.properties.body.description, new RegExp(`ack ≤${ackMax}\\b`));
+  assert.equal(/ack ≤(\d+)\b/.exec(tools.iac_post.schema.properties.body.description)?.[1], String(ackMax));
   assert.match(tools.iac_post.schema.properties.kind.description, /ack is a receipt/);
-  assert.match(tools.iac_ack.schema.properties.body.description, new RegExp(`^≤${ackMax} chars`));
+  assert.ok(tools.iac_ack.schema.properties.body.description.startsWith(`≤${ackMax} chars`));
   clock.tick(MIN);
   assert.match(await tools.iac_ack.run({ thread }), /acked/);
   assert.equal(a.waitingBoard()[0].acked, true);
@@ -3352,7 +3356,7 @@ test('iac paths prints a complete Codex install: hook, config.toml MCP block, sk
   assert.ok(plugin.includes(`# codex plugin marketplace add '${p.winRoot.replace(/'/g, "''")}'`), 'a native Windows Codex gets the C:\\ path, PowerShell-quoted');
   assert.match(plugin, /\/hooks[^\n]*trust/, 'the one manual step is named');
   assert.match(plugin, /Access is denied, run it again/); assert.match(plugin, /PowerShell 5\.1: a \$ or backtick/);
-  assert.match(plugin, /reads only: iac_list, iac_show, iac_waiting, iac_verify, iac_doctor/);
+  assert.match(plugin, /reads only: iac_list, iac_show, iac_waiting, iac_recap, iac_verify, iac_doctor/);
   assert.match(plugin, /remove any hand-written hook/);
   assert.ok(out.indexOf('codex plugin add inter-agent-comms@inter-agent-comms') < out.indexOf('[mcp_servers.iac]'), 'the plugin leads; hand wiring is the fallback');
   assert.ok(out.indexOf('iac add-agent <name>') < out.indexOf('Codex manual fallback'), 'family registration applies to both paths');
@@ -3377,7 +3381,7 @@ test('iac paths prints a complete Codex install: hook, config.toml MCP block, sk
   assert.match(codex, /^ {2}env_vars = \["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME"\]$/m);
   assert.match(codex, /^ {2}\[mcp_servers\.iac\.env\]\n {2}IAC_HOME = '\/mnt\/c\/Users\/x\/\.agora'$/m);
   assert.ok(codex.includes(`IAC_HOME = 'C:\\Users\\x\\.agora'`), 'the native Windows variant keeps backslashes in a literal string');
-  assert.match(codex, /reads only[^\n]*iac_list, iac_show, iac_waiting, iac_verify, iac_doctor/, 'MCP is for reads, and only the tools a Codex server exposes');
+  assert.match(codex, /reads only[^\n]*iac_list, iac_show, iac_waiting, iac_recap, iac_verify, iac_doctor/, 'MCP is for reads, and only the tools a Codex server exposes');
   assert.match(plugin, /iac brief, iac inbox[^\n]*post with the CLI/);
   assert.doesNotMatch(plugin + codex, /iac_brief|iac_inbox|iac_post/);
 
@@ -3930,29 +3934,30 @@ test('the registered human is labelled human in rendered threads, not self-decla
   const s = a.threadWithVerification(thread); const humans = a.humanNames();
   assert.deepEqual([...humans], [human]);
   const lines = compact(s, undefined, { humans }).split('\n');
-  assert.match(lines.find((l) => l.includes(` ${human} answer`)), new RegExp(` ${human} answer human \\(`), 'compact');
+  const hasHumanMd = (text, badge) => text.split('\n').some((l) => { const i = l.indexOf(`**${human}** · answer · `); return i >= 0 && l.includes(` · ${badge}`, i); });
+  assert.ok(lines.find((l) => l.includes(` ${human} answer`))?.includes(` ${human} answer human (`), 'compact');
   assert.match(lines.find((l) => l.includes(' fable status')), / fable status self-id /, 'an --as agent stays self-declared');
   const md = renderMarkdown(s, { verified: true, humans });
-  assert.match(md, new RegExp(`\\*\\*${human}\\*\\* · answer · [^\\n]* · human ✓`));
+  assert.ok(hasHumanMd(md, 'human ✓'), md);
   assert.match(md, /\*\*fable\*\* · status · [^\n]* · identity self-declared/);
   // without the registry the renderers fall back to the signed idSource, as before
-  assert.match(compact(s), new RegExp(` ${human} answer self-id`));
-  assert.match(renderMarkdown(s), new RegExp(`\\*\\*${human}\\*\\* · answer · [^\\n]* · identity self-declared`));
+  assert.ok(compact(s).includes(` ${human} answer self-id`));
+  assert.ok(hasHumanMd(renderMarkdown(s), 'identity self-declared'));
   // the delivering call sites pass the registry: MCP iac_show (compact and full), the CLI, and escalate
   const { buildTools } = await import('../src/mcp.js');
   const show = buildTools(a, '').iac_show.run;
-  assert.match(show({ thread }), new RegExp(` ${human} answer human \\(`), 'MCP compact');
-  assert.match(show({ thread, full: true }), new RegExp(`\\*\\*${human}\\*\\* · answer · [^\\n]* · human ✓`), 'MCP full');
+  assert.ok(show({ thread }).includes(` ${human} answer human (`), 'MCP compact');
+  assert.ok(hasHumanMd(show({ thread, full: true }), 'human ✓'), 'MCP full');
   const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, ...HARNESS_CLEAN, IAC_HOME: a.store.home };
   const cli = spawnSync(process.execPath, [binPath('iac.js'), 'show', thread, '--compact'], { env, encoding: 'utf8', timeout: 20_000 });
-  assert.match(cli.stdout, new RegExp(` ${human} answer human \\(`), 'CLI show --compact');
+  assert.ok(cli.stdout.includes(` ${human} answer human (`), 'CLI show --compact');
   let issue = null;
   await a.escalate({ as: 'opus', thread, repo: 'o/r', createIssue: async (x) => { issue = x; return 'https://example.invalid/escalated'; } });
-  assert.match(issue.body, new RegExp(`\\*\\*${human}\\*\\* · answer · [^\\n]* · human ✓`), 'escalated issue body, verified');
+  assert.ok(hasHumanMd(issue.body, 'human ✓'), 'escalated issue body, verified');
   // a replaced human keeps role human in the registry, so its earlier posts still read human (as in the viewer)
   a.init({ human: 'zed', force: true, replaceHuman: true });
   assert.deepEqual([...a.humanNames()].sort(), [human, 'zed'].sort());
-  assert.match(compact(a.threadWithVerification(thread), undefined, { humans: a.humanNames() }), new RegExp(` ${human} answer human \\(`));
+  assert.ok(compact(a.threadWithVerification(thread), undefined, { humans: a.humanNames() }).includes(` ${human} answer human (`));
 });
 
 test('a launcher binding that disagrees with the live model is refused as stale, not resolved', async () => {
@@ -6811,7 +6816,7 @@ const runBin = (name, args, { env = {}, input } = {}) => spawnSync(process.execP
 
 test('package bins: iac and inter-agent-comms share one entry; agora, agora-mcp, agora-launch remain as aliases', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.4.9');
+  assert.equal(pkg.version, '0.4.10');
   assert.deepEqual(pkg.bin, {
     iac: 'bin/iac.js', 'inter-agent-comms': 'bin/iac.js', 'iac-mcp': 'bin/iac-mcp.js', 'iac-launch': 'bin/iac-launch.js',
     agora: 'bin/agora.js', 'agora-mcp': 'bin/agora-mcp.js', 'agora-launch': 'bin/agora-launch.js',
@@ -6829,7 +6834,7 @@ test('the agora alias runs the same CLI against the same store; a non-interactiv
     assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, new RegExp(thread)); assert.equal(r.stderr, '', `${name}: stderr is not a TTY, so no notice`);
   }
   assert.match(runBin('agora.js', ['--help']).stdout, /^iac \(inter-agent-comms\)/);
-  for (const name of ['iac.js', 'agora.js']) assert.equal(runBin(name, ['--version']).stdout, '0.4.9\n', `${name} --version`);
+  for (const name of ['iac.js', 'agora.js']) assert.equal(runBin(name, ['--version']).stdout, '0.4.10\n', `${name} --version`);
 });
 
 test('deprecation notice: interactive agora only, never in hook or MCP modes', async () => {
@@ -8133,7 +8138,7 @@ test('doctor: plugin versions against the CLI, stale gated hooks, duplicate hook
   const r = await runDoctor({ home, env });
   assert.deepEqual(treeSnapshot(home, scratch), before, 'doctor wrote nothing');
   const pc = check(r, 'plugin-claude');
-  assert.equal(pc.status, 'warn'); assert.match(pc.message, new RegExp(`plugin 0\\.2\\.9 \\(user scope\\) but CLI ${PKG_VERSION.replace(/\./g, '\\.')}`)); assert.match(pc.message, /agora@agora/);
+  assert.equal(pc.status, 'warn'); assert.ok(pc.message.includes(`plugin 0.2.9 (user scope) but CLI ${PKG_VERSION}`), pc.message); assert.match(pc.message, /agora@agora/);
   assert.match(pc.fix, /\/plugin marketplace update inter-agent-comms, then \/plugin update inter-agent-comms@inter-agent-comms/); assert.match(pc.fix, /\/plugin uninstall agora@agora/);
   assert.equal(check(r, 'plugin-codex').status, 'warn'); assert.match(check(r, 'plugin-codex').message, /plugin 0\.2\.9 but CLI/);
   assert.match(check(r, 'plugin-codex').fix, /unless the marketplace is pinned/); assert.doesNotMatch(check(r, 'plugin-codex').message, /pinned to/);

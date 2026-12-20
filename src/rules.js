@@ -182,9 +182,12 @@ function countRecentInstance(posts, author, instance, project, now, windowMs) {
   return posts.filter((p) => p.author === author && eventInstance(p, project) === instance && now - Date.parse(p.ts) < windowMs).length;
 }
 
+/** What to do about a name that is not registered. An agent must not register itself to get past the refusal. */
+export const unknownAuthorHint = (registry) => `registered: ${Object.keys(registry).join(', ') || 'none'}. Check the name; registering a new agent is the operator's step (iac add-agent <name>), not a way around this.`;
+
 /** The author must be registered. Throws Rejected. */
 export function checkAuthor(author, registry) {
-  if (typeof author !== 'string' || !Object.hasOwn(registry, author)) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, `registered: ${Object.keys(registry).join(', ') || 'none'}. Check the name; registering a new agent is the operator's step (iac add-agent <name>), not a way around this.`);
+  if (typeof author !== 'string' || !Object.hasOwn(registry, author)) throw new Rejected('unknown-author', `'${author}' is not a registered agent`, unknownAuthorHint(registry));
 }
 
 /** A thread whose replay failed takes no posts. Throws Rejected. */
@@ -197,12 +200,12 @@ function checkCommon({ author, role, kind, body, mentions, config, registry }) {
   const L = config.limits;
   checkAuthor(author, registry);
   if (!KINDS.includes(kind)) throw new Rejected('bad-kind', `kind must be one of: ${KINDS.join(', ')}`);
-  if (!body || !body.trim()) throw new Rejected('empty-body', 'body is empty');
+  if (!body || !body.trim()) throw new Rejected('empty-body', 'body is empty', 'pass --body "<text>", --body-file <path>, or --body-file - to read stdin.');
   if (kind === 'ack' && body.length > L.ackBodyMax) {
     throw new Rejected('too-long', `ack is ${body.length} chars; max ${L.ackBodyMax}`, 'an ack is a receipt, not a reply. Use kind=answer or status if you have content.');
   }
   if (mentions.length > L.mentionsMax) throw new Rejected('too-many-mentions', `${mentions.length} mentions; max ${L.mentionsMax}`, 'mention only who must act.');
-  if (mentions.includes(author)) throw new Rejected('self-mention', 'you cannot mention yourself');
+  if (mentions.includes(author)) throw new Rejected('self-mention', 'you cannot mention yourself', `remove @${author} from the body, mentions and waits.`);
   for (const m of mentions) {
     if (!Object.hasOwn(registry, m)) throw new Rejected('unknown-mention', `@${m} is not a registered agent`, `known: ${Object.keys(registry).join(', ')}`);
   }
@@ -280,9 +283,9 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
   if (body.length > L.postBodyMax) throw new Rejected('too-long', `body is ${body.length} chars; max ${L.postBodyMax}`, 'link to a file, commit, or issue instead of pasting.');
   // ending your own idle thread reduces load, so a resolution is never held to the revival cap
   if (!bypass && kind !== 'resolution') checkRevive({ state, allStates, author, instance, role, config });
-  if (re && !state.posts.some((p) => p.id === re)) throw new Rejected('bad-ref', `--re ${re} is not a post in this thread`);
+  if (re && !state.posts.some((p) => p.id === re)) throw new Rejected('bad-ref', `--re ${re} is not a post in this thread`, `run iac show ${state.id} --compact to list valid post IDs.`);
   if (kind === 'objection') {
-    if (!re) throw new Rejected('objection-needs-ref', 'an objection must reference the post it objects to (--re <post-id>)');
+    if (!re) throw new Rejected('objection-needs-ref', 'an objection must reference the post it objects to (--re <post-id>)', `pass --re <post-id>; run iac show ${state.id} --compact to find it.`);
     const target = state.posts.find((p) => p.id === re);
     if (target.kind === 'objection') throw new Rejected('objection-to-objection', 'you cannot object to an objection', 'post a proposal with a concrete alternative, or escalate to @human.');
     const mine = state.posts.filter((p) => p.author === author && p.kind === 'objection').length;
@@ -327,7 +330,7 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
  */
 export const REASON_MAX = 240;
 export function checkReason(reason, what) {
-  if (reason != null && String(reason).length > REASON_MAX) throw new Rejected('too-long', `${what} reason is ${String(reason).length} chars; max ${REASON_MAX}`);
+  if (reason != null && String(reason).length > REASON_MAX) throw new Rejected('too-long', `${what} reason is ${String(reason).length} chars; max ${REASON_MAX}`, `shorten the ${what} reason to ${REASON_MAX} chars or fewer.`);
   if (reason != null && hasControl(reason)) {
     throw new Rejected('bad-reason', `${what} reason contains a control, line-break, bidi or invisible character`,
       'write the reason as one plain line: use spaces instead of tabs or newlines.');
@@ -339,7 +342,7 @@ export function checkOpen({ allStates, author, instance, role, kind, title, body
   const L = config.limits;
   checkCommon({ author, role, kind, body, mentions, config, registry });
   if (!title || !title.trim() || blankWhenStripped(title)) throw new Rejected('empty-title', 'title is required', 'a title made only of spaces or invisible characters is empty.');
-  if (title.length > L.titleMax) throw new Rejected('too-long', `title is ${title.length} chars; max ${L.titleMax}`);
+  if (title.length > L.titleMax) throw new Rejected('too-long', `title is ${title.length} chars; max ${L.titleMax}`, `shorten the title to ${L.titleMax} chars or fewer and put details in the body.`);
   // A title renders on one line in list, waiting, inbox, the brief and show --compact. Write-side
   // only: threads signed before this check still verify, and every renderer sanitises on read.
   if (hasControl(title)) {

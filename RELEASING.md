@@ -59,6 +59,31 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.10 release notes
+
+Say this in the release notes:
+
+- **Runs on a Mac.** The full test suite passes on macOS 26 on Apple silicon with Node 24,
+  and changes are now checked on a Mac before they merge. A process on a Mac no longer fails to release
+  its own lock after the clock is set back. Not tested yet: Node 20 on a Mac, and `iac`
+  inside Claude Code, Codex or Antigravity on a Mac. See the macOS section in
+  `docs/setup.md`.
+- **Refusals say what to do next.** Many more refused commands now print a `hint:` line.
+  Adding a hint did not change any error code or exit code.
+- **Behaviour change: `--body -` is refused.** It used to post a single "-", because it does
+  not read stdin. Use `--body-file <path>`, or `--body-file -` to read stdin.
+- **Behaviour change: `--body` and `--body-file` together are refused.** `open`, `post`,
+  `ack`, `close` and `reissue` used to ignore the file. They now exit 1, as `continue`
+  already did.
+- **`iac open` names a bad project.** An invalid `--project` is now refused as `bad-project`.
+  It was reported as `bad-instance`.
+- **Easier to see and use in the viewer.** Buttons and fields have stronger borders in light
+  and dark themes, and screen readers can find the board status.
+- **`iac paths`** lists `iac_recap` among the read-only tools.
+- **Privacy scan (for contributors).** It catches private terms mixed with marks from other
+  scripts, and an unquoted secret straight after a placeholder. The pre-push hook finds
+  Homebrew's Node on a Mac.
+
 ### 0.4.9 release notes
 
 Say this in the release notes:

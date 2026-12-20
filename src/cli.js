@@ -197,7 +197,7 @@ function renderCodex(p) {
       `  codex plugin add ${PLUGIN_ID}`,
     ]),
     'It brings the brief hook (UserPromptSubmit, `iac codex-hook`), the inter-agent-comms skill, and the MCP',
-    'server for reads only: iac_list, iac_show, iac_waiting, iac_verify, iac_doctor. It bakes in no store or identity:',
+    'server for reads only: iac_list, iac_show, iac_waiting, iac_recap, iac_verify, iac_doctor. It bakes in no store or identity:',
     'IAC_HOME comes from the environment Codex runs in; the hook names its task from its own session_id.',
     'One manual step: open /hooks in Codex and trust the inter-agent-comms hook. Codex installs plugin hooks',
     'untrusted and runs none until trusted; the trust carries across upgrades while the hook is unchanged.',
@@ -221,7 +221,7 @@ function renderCodex(p) {
     '  ] } ] } }',
     'The hook ignores Codex ids in its environment, which are inherited; it briefs from the hook\'s own session_id, read-only, only when that is one contained rollout under CODEX_HOME (default ~/.codex) and transcript_path is that file. Writes need CODEX_THREAD_ID from the task shell.',
     '',
-    'MCP server, reads only (~/.codex/config.toml): iac_list, iac_show, iac_waiting, iac_verify, iac_doctor.',
+    'MCP server, reads only (~/.codex/config.toml): iac_list, iac_show, iac_waiting, iac_recap, iac_verify, iac_doctor.',
     ...toml(p.mcp, p.store),
     ...(win ? ['  # native Windows Codex: the same block with Windows paths', `  # args = [${tomlStr(p.winMcp)}]`, `  # IAC_HOME = ${tomlStr(p.winStore)}`] : []),
     '',
@@ -241,7 +241,7 @@ function renderAntigravity(p) {
   const wslWin = p.winCli !== p.cli;
   const nativeWin = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(p.cli);
   const root = p.root || path.dirname(path.dirname(p.cli)); const winRoot = p.winRoot || root;
-  const cmdQuote = (v) => `"${String(v).replace(/"/g, '\\"')}"`;
+  const cmdQuote = (v) => `"${String(v).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
   const hookCmd = nativeWin ? `node ${cmdQuote(p.cli)} agy-hook` : `node ${shQuote(p.cli)} agy-hook`;
   const hooksJson = {
     'inter-agent-comms': {
@@ -522,7 +522,17 @@ export async function readBody(
   firstByteMs = clampTimerMs(firstByteMs);
   idleMs = clampTimerMs(idleMs);
   totalMs = clampTimerMs(totalMs);
-  if (o.body != null) return o.body;
+  if (o.body != null && o['body-file'] != null) throw new Error('choose either --body or --body-file');
+  if (o.body != null) {
+    if (String(o.body).trim() === '-') {
+      throw new Rejected(
+        'bad-body',
+        '--body - does not read stdin; refusing to write a literal "-"',
+        'use --body-file <path> to read from a file, or --body-file - to read from stdin.',
+      );
+    }
+    return o.body;
+  }
   if (o['body-file'] != null && o['body-file'] !== '-') {
     if (!o['body-file']) throw new Error('--body-file requires a path');
     const fd = fs.openSync(o['body-file'], 'r');
@@ -1252,7 +1262,6 @@ export async function main(argv) {
         if (rest.length !== 1) throw new Error('usage: iac continue <thread> --title T [--body TEXT]');
         const allowed = ['as', 'home', 'json', 'title', 'body', 'body-file', 'mention', 'waiting-on', 'project', 'instance', 'dry-run'];
         for (const key of Object.keys(o)) if (!allowed.includes(key)) throw new Error(`iac continue does not accept --${key}`);
-        if (o.body != null && o['body-file'] != null) throw new Error('choose either --body or --body-file');
         const me = who(o, cmd, agora);
         const body = await readBody(o, { maxBytes: bodyReadLimit(agora) });
         const r = await agora.continueThread({ as: me, thread: rest[0], title: o.title, body, mentions: csv(o.mention),
@@ -1302,7 +1311,7 @@ export async function main(argv) {
       }
       case 'reissue': {
         const me = who(o, cmd, agora); const thread = rest[0]; if (!thread) throw new Error('usage: iac reissue <thread> [--post ID] [--on NAME] [--body TEXT]');
-        const body = o.body ?? (o['body-file'] != null ? await readBody(o, { maxBytes: bodyReadLimit(agora) }) : undefined);
+        const body = o.body != null || o['body-file'] != null ? await readBody(o, { maxBytes: bodyReadLimit(agora) }) : undefined;
         const r = await agora.reissue({ as: me, thread, post: o.post, on: o.on, body, instance: o.instance });
         out(o, reissueSummary(r), r);
         // a partial result (renewed) is not a completed reissue: same exit code as reissue-partial

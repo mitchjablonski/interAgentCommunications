@@ -103,10 +103,10 @@ test('size cap: list, verify and the viewer degrade the oversized thread with th
   assert.equal(cl.status, 0, cl.stderr);
   assert.match(cl.stdout, new RegExp(`${good}.*Readable`));
   // list rows quote the title, the size-cap reason included
-  assert.match(cl.stdout, new RegExp(`${big}\\s+\\[unreadable\\] DAMAGED\\s+"\\(too large: ${max + 1} bytes, cap ${max}\\)"`));
+  assert.ok(cl.stdout.split('\n').some((l) => l.startsWith(big) && l.includes('[unreadable] DAMAGED') && l.includes(`"(too large: ${max + 1} bytes, cap ${max})"`)), cl.stdout);
   const cv = spawnSync(process.execPath, [bin, 'verify'], { env, encoding: 'utf8', timeout: 20_000 });
   assert.equal(cv.status, 2, cv.stderr);
-  assert.match(cv.stdout, new RegExp(`${big}.*too-large \\(the thread file is ${max + 1} bytes, over the ${max}-byte size cap`));
+  assert.ok(cv.stdout.split('\n').some((l) => l.startsWith(big) && l.includes(`too-large (the thread file is ${max + 1} bytes, over the ${max}-byte size cap`)), cv.stdout);
   const one = spawnSync(process.execPath, [bin, 'verify', big], { env, encoding: 'utf8', timeout: 20_000 });
   assert.equal(one.status, 2, one.stderr);
   assert.match(one.stdout, /too-large/);
@@ -203,7 +203,7 @@ test('size cap: an archived oversized thread is bounded for show and verify --ar
   spy.restore();
   const show = spawnSync(process.execPath, [bin, 'show', big], { env: cliEnv(home), encoding: 'utf8', timeout: 20_000 });
   assert.notEqual(show.status, 0);
-  assert.match(show.stderr, new RegExp(`${max + 1} bytes, over the ${max}-byte size cap`));
+  assert.ok(show.stderr.includes(`${max + 1} bytes, over the ${max}-byte size cap`), show.stderr);
 });
 
 test('size cap: 16 MiB by default; the human can raise it; a value below 1 MiB is ignored', async (t) => {
@@ -311,7 +311,7 @@ test('size cap: MCP iac_verify reports too-large for one thread instead of faili
   const { a, big, max } = await board(t);
   const tools = buildTools(a, 'opus');
   const out = await tools.iac_verify.run({ thread: big });
-  assert.match(out, new RegExp(`${big} PROBLEMS too-large \\(the thread file is ${max + 1} bytes, over the ${max}-byte size cap`));
+  assert.ok(out.includes(`${big} PROBLEMS too-large (the thread file is ${max + 1} bytes, over the ${max}-byte size cap`), out);
   assert.match(await tools.iac_verify.run({}), /too-large/);
 });
 

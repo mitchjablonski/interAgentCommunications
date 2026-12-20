@@ -177,18 +177,18 @@ test('no env trick switches the guard off: a spread that clears NODE_OPTIONS, or
   const roots = JSON.stringify(AGENT_DIRS.map((d) => path.join(real, d)));
   const forged = JSON.stringify([path.parse(scratch).root, scratch, real, codex, path.join(codex, 'worktrees', 'x')]);
   const env = { ...base(), HOME: scratch, USERPROFILE: scratch, NODE_OPTIONS: '', REAL_HOME_GUARD_ROOTS: roots, REAL_HOME_GUARD_LOG: '' };
-  const read = (f) => `(() => { try { return require('node:fs').readFileSync(${JSON.stringify(f)}, 'utf8'); } catch (e) { return e.code; } })()`;
+  const readEnv = (k) => `(() => { try { return require('node:fs').readFileSync(process.env.${k}, 'utf8'); } catch (e) { return e.code; } })()`;
 
   // the process that starts the guard ignores an inherited exemption, and its children are guarded
   // however they copy process.env
   const child = `
-    const { spawnSync } = require('node:child_process'); const out = { self: ${read(secret)} };
-    const run = (env) => spawnSync(process.execPath, ['-e', 'console.log(' + ${JSON.stringify(read(secret))} + ')'], { env, encoding: 'utf8' }).stdout.trim();
+    const { spawnSync } = require('node:child_process'); const out = { self: ${readEnv('IAC_TEST_SECRET')} };
+    const run = (env) => spawnSync(process.execPath, ['-e', 'console.log(' + ${JSON.stringify(readEnv('IAC_TEST_SECRET'))} + ')'], { env, encoding: 'utf8' }).stdout.trim();
     out.clearedOptions = run({ ...process.env, NODE_OPTIONS: '' });
     const e = { ...process.env }; delete e.NODE_OPTIONS; out.deletedOptions = run(e);
-    out.forgedExempt = run({ ...process.env, NODE_OPTIONS: '', REAL_HOME_GUARD_EXEMPT: ${JSON.stringify(forged)} });
+    out.forgedExempt = run({ ...process.env, NODE_OPTIONS: '', REAL_HOME_GUARD_EXEMPT: process.env.IAC_TEST_FORGED });
     console.log(JSON.stringify(out));`;
-  const r = spawnSync(process.execPath, ['--require', GUARD, '-e', child], { encoding: 'utf8', timeout: 30_000, env: { ...env, REAL_HOME_GUARD_EXEMPT: forged } });
+  const r = spawnSync(process.execPath, ['--require', GUARD, '-e', child], { encoding: 'utf8', timeout: 30_000, env: { ...env, REAL_HOME_GUARD_EXEMPT: forged, IAC_TEST_SECRET: secret, IAC_TEST_FORGED: forged } });
   assert.ifError(r.error);
   const blocked = 'ERR_REAL_HOME_GUARD';
   assert.deepEqual(JSON.parse(r.stdout.trim().split('\n').pop()), { self: blocked, clearedOptions: blocked, deletedOptions: blocked, forgedExempt: blocked }, r.stderr);
@@ -197,8 +197,8 @@ test('no env trick switches the guard off: a spread that clears NODE_OPTIONS, or
 
   // a child of the guard checks every inherited exemption: only one strictly inside a guarded root counts
   const log = path.join(scratch, 'child-log.txt'); fs.writeFileSync(log, '');
-  const c = spawnSync(process.execPath, ['--require', GUARD, '-e', `console.log(JSON.stringify({ secret: ${read(secret)}, kept: ${read(kept)} }))`],
-    { encoding: 'utf8', timeout: 30_000, env: { ...env, REAL_HOME_GUARD_LOG: log, REAL_HOME_GUARD_EXEMPT: forged } });
+  const c = spawnSync(process.execPath, ['--require', GUARD, '-e', `console.log(JSON.stringify({ secret: ${readEnv('IAC_TEST_SECRET')}, kept: ${readEnv('IAC_TEST_KEPT')} }))`],
+    { encoding: 'utf8', timeout: 30_000, env: { ...env, REAL_HOME_GUARD_LOG: log, REAL_HOME_GUARD_EXEMPT: forged, IAC_TEST_SECRET: secret, IAC_TEST_KEPT: kept } });
   assert.ifError(c.error);
   assert.deepEqual(JSON.parse(c.stdout.trim()), { secret: blocked, kept: 'KEPT' }, c.stderr);
   assert.match(fs.readFileSync(log, 'utf8'), /"op":"readFileSync","path":"[^"]*rollout\.jsonl"/, 'the hit goes to the inherited log');

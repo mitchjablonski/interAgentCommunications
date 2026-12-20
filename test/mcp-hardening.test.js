@@ -22,9 +22,9 @@ function fresh(t) {
   return { a, home, env: (agent) => ({ ...process.env, ...CLEAN, HOME: user, USERPROFILE: user, IAC_HOME: home, IAC_PROJECT: 'o/r', IAC_AGENT: agent }) };
 }
 /** Run the real server over a pipe: write every line, close stdin, collect the replies. */
-function session(env, lines, raw) {
+function session(env, lines, raw, timeout = 30_000) {
   const input = raw ?? lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n';
-  const r = spawnSync(process.execPath, [bin], { env, input, encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync(process.execPath, [bin], { env, input, encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024 });
   const out = r.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
   return { status: r.status, signal: r.signal, stderr: r.stderr, out, byId: (id) => out.find((m) => m.id === id) };
 }
@@ -197,7 +197,7 @@ test('mcp: every queued reply is flushed before exit', (t) => {
   const { env } = fresh(t);
   const n = 300_000;
   const raw = Array.from({ length: n }, (_, i) => JSON.stringify({ jsonrpc: '2.0', id: i, method: 'ping' })).join('\n') + '\n';
-  const s = session(env('opus'), null, raw);
+  const s = session(env('opus'), null, raw, 120_000);   // a slow Windows runner needs about 30 s
   assert.equal(s.status, 0, s.stderr);
   assert.equal(s.out.length, n);
 });

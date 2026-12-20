@@ -2460,3 +2460,71 @@ test('clearing the last wait on the selected thread keeps focus in its conversat
   await expect(page.locator('[data-unwait]')).toHaveCount(0);
   await expect(page.locator('#conversationStart')).toBeFocused();
 });
+
+test('status landmark, gcResult live region, and control border contrast in both themes', async ({ page, board }) => {
+  await ready(page, board);
+  await expect(page.locator('.status-lines')).toHaveAttribute('role', 'region');
+  await expect(page.locator('.status-lines')).toHaveAttribute('aria-label', 'Board status');
+  await expect(page.locator('#gcResult')).toHaveAttribute('aria-atomic', 'true');
+  const parseHex = (h) => {
+    const x = h.trim().replace(/^#/, '');
+    return [parseInt(x.slice(0, 2), 16), parseInt(x.slice(2, 4), 16), parseInt(x.slice(4, 6), 16)];
+  };
+  const lum = (h) => {
+    const [r, g, b] = parseHex(h).map((c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme });
+    const vars = await page.evaluate(() => {
+      const cs = getComputedStyle(document.documentElement);
+      return { bg: cs.getPropertyValue('--bg'), panel: cs.getPropertyValue('--panel'), field: cs.getPropertyValue('--field'), firm: cs.getPropertyValue('--firm') };
+    });
+    expect(ratio(vars.field, vars.bg), colorScheme + ' --field on --bg').toBeGreaterThanOrEqual(3);
+    expect(ratio(vars.field, vars.panel), colorScheme + ' --field on --panel').toBeGreaterThanOrEqual(3);
+    expect(ratio(vars.firm, vars.bg), colorScheme + ' --firm on --bg').toBeGreaterThanOrEqual(3);
+    expect(ratio(vars.firm, vars.panel), colorScheme + ' --firm on --panel').toBeGreaterThanOrEqual(3);
+  }
+});
+
+test('actions menu and controls stay within viewport at 200% zoom (640x360 @ 2x) and 320 px', async ({ browser, board }) => {
+  for (const vp of [
+    { name: '200pct-zoom', width: 640, height: 360, deviceScaleFactor: 2 },
+    { name: '320px', width: 320, height: 640, deviceScaleFactor: 1 },
+  ]) {
+    const context = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      deviceScaleFactor: vp.deviceScaleFactor,
+    });
+    const page = await context.newPage();
+    try {
+      await ready(page, board);
+      const checkBounds = async (phase) => {
+        const res = await page.evaluate(() => {
+          const vw = document.documentElement.clientWidth;
+          const sw = document.documentElement.scrollWidth;
+          const clipped = [];
+          for (const el of document.querySelectorAll('.actions, .actions button, button, summary, a')) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            if (r.left < -1 || r.right > vw + 1) {
+              clipped.push({ tag: el.tagName, cls: el.className, left: Math.round(r.left), right: Math.round(r.right), vw });
+            }
+          }
+          return { sw, vw, clipped };
+        });
+        expect(res.sw, vp.name + ' ' + phase + ' scrollWidth').toBeLessThanOrEqual(res.vw);
+        expect(res.clipped, vp.name + ' ' + phase + ' clipped').toEqual([]);
+      };
+      await checkBounds('default-closed');
+      await page.click('details.actions-menu > summary');
+      await checkBounds('default-open');
+      await page.keyboard.press('Escape');
+      await page.click('#newBtn');
+      await checkBounds('new-composer');
+    } finally {
+      await context.close();
+    }
+  }
+});
