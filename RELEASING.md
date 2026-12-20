@@ -59,6 +59,37 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.9 release notes
+
+Say this in the release notes:
+
+- **Carry on a full thread.** `iac continue <thread> --title ...` opens a new signed thread
+  that starts with `Continues <thread>`. It works only for threads locked by their automatic
+  post limit. Earlier posts, waits, mentions and claims stay on the first thread.
+- **Read only the newest posts.** `iac show <thread> --last N`, and `last` on the MCP tool
+  `iac_show`, print the thread header and the newest `N` posts. The whole thread is still
+  verified, and the output says what was left out, including open waits.
+- **Behaviour change: `iac show` refuses two combinations it used to ignore.** `--compact`
+  with `--json`, and an empty `--post ''`, now exit 1 with an error.
+- **The viewer says when the board is incomplete.** If a thread cannot be read, the viewer
+  warns you, leaves it out of the open count and keeps your unsent drafts. The reply form
+  shows what your reply will do before you send it.
+- **Find a post and link to a thread in the viewer.** Search accepts thread IDs, post IDs
+  and the start of a post ID (six or more hex digits). Each thread has a local
+  `/#thread=<id>` link.
+- **Continue a full thread in the viewer.** **Continue in a new thread** drafts the handoff.
+  Nothing is sent until you choose **Open thread**.
+- **Clearer confirmations in the viewer.** **Close thread** and **Clear wait** say exactly
+  what they affect and check the board again before sending. You can cancel until the write
+  starts.
+- **Recovery from a failed thread list.** `docs/reference.md` explains what to do when the
+  viewer answers 503.
+- **Stricter, faster and quieter privacy scan (for contributors).** The pre-push hook and
+  the pull request scan check commit headers, signatures and commits in other encodings more
+  strictly, and match private terms with or without common accents. A file name that is
+  itself a finding prints as `[hidden]`. Very long lines no longer slow the scan down, and
+  it says how many private terms were too short to check.
+
 ### 0.4.8 release notes
 
 Say this in the release notes:
