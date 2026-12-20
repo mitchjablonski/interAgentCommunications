@@ -46,6 +46,26 @@ test('a human unlock starts the count again', async (t) => {
   assert.equal((await a.post({ as: 'sol', thread, body: 'four' })).postsLeft, 2);
 });
 
+test('a thread locked by hand reports no count, even when the human posts into it', async (t) => {
+  const { a } = board(t, 2);
+  const { thread } = await a.open({ as: 'opus', title: 'T', body: 'one' });
+  await a.lock({ as: 'ada', thread });
+  assert.equal(a.thread(thread).postsLeft, null);
+  const r = await a.post({ as: 'ada', thread, body: 'still locked', kind: 'status' });
+  assert.equal('postsLeft' in r, false);
+  assert.equal(postsLeftNote(r), '');
+  assert.deepEqual([a.thread(thread).locked, a.thread(thread).autoLocked], [true, false]);
+});
+
+test('a fractional limit counts whole posts', async (t) => {
+  const { a } = board(t, 3.5);
+  const { thread } = await a.open({ as: 'opus', title: 'T', body: 'one' });
+  const left = [];
+  for (const [as, body] of [['sol', 'two'], ['opus', 'three'], ['sol', 'four']]) left.push((await a.post({ as, thread, body })).postsLeft);
+  assert.deepEqual(left, [2, 1, 0]);
+  assert.equal(a.thread(thread).autoLocked, true);
+});
+
 test('closing a thread reports no count', async (t) => {
   const { a } = board(t, 3);
   const { thread } = await a.open({ as: 'opus', title: 'T', body: 'one' });
