@@ -54,7 +54,7 @@ export function loadConfig(file = DEFAULT_CONFIG) {
   return validateConfig(normalizeConfig(JSON.parse(fs.readFileSync(file, 'utf8'))));
 }
 
-const normalizedTermChars = (t) => [...String(t).normalize('NFKC').toLowerCase()].filter((c) => /[\p{L}\p{N}]/u.test(c));
+const normalizedTermChars = (t) => [...String(t).normalize('NFKC').toLowerCase()].filter((c) => c !== '\u0640' && /[\p{L}\p{N}]/u.test(c));
 const isValidTerm = (t, min = 3) => normalizedTermChars(t).length >= min;
 
 // Preserves `#` inside terms; skips blank lines and full-line `#` comments. loadRuntimeTerms drops and counts terms that are too short.
@@ -162,10 +162,68 @@ export function decode(buf) {
 
 // Characters that show nothing: zero-width, direction controls, soft hyphen, fillers and tag characters.
 const ZW = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
-// Accents and other marks shared between scripts. Marks that belong to one script (such as Hindi vowel signs) are
-// part of the word and stay; so do the Japanese voicing marks.
-const SHARED_MARKS = /(?![\u3099\u309a])[\p{Script=Inherited}]/gu;
-const foldMarks = (s) => s.replace(ZW, '').normalize('NFKD').replace(SHARED_MARKS, '').normalize('NFC');
+// Inside foldMarks we also drop Arabic tatweel (U+0640); U+2800 stays so it still acts as a word boundary.
+const FOLD_STRIP = /[\p{Cf}\p{Default_Ignorable_Code_Point}\u0640]/gu;
+// Accents and marks shared between scripts, plus Common (Vedic/musical) and Hebrew (niqqud/cantillation) marks.
+// Script-specific marks (such as Hindi vowel signs) and Japanese voicing marks stay when attached to their own script.
+const SHARED_MARKS = /(?![\u3099\u309a])(?:[\p{Script=Inherited}]|(?=\p{Script=Common}|\p{Script=Hebrew})\p{M})/gu;
+const MARK_RE = /\p{M}/u;
+const LETTER_RE = /\p{L}/u;
+const BASE_RE = /[\p{L}\p{N}]/u;
+const KANA_BASE = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const MARK_SCRIPTS = [
+  'Adlam', 'Arabic', 'Balinese', 'Bamum', 'Bassa_Vah', 'Batak', 'Bengali', 'Bhaiksuki', 'Brahmi', 'Buginese',
+  'Buhid', 'Chakma', 'Cham', 'Coptic', 'Cyrillic', 'Devanagari', 'Dives_Akuru', 'Dogra', 'Duployan',
+  'Egyptian_Hieroglyphs', 'Ethiopic', 'Garay', 'Glagolitic', 'Grantha', 'Greek', 'Gujarati', 'Gunjala_Gondi',
+  'Gurmukhi', 'Gurung_Khema', 'Han', 'Hangul', 'Hanifi_Rohingya', 'Hanunoo', 'Javanese', 'Kaithi', 'Kannada',
+  'Kawi', 'Kayah_Li', 'Kharoshthi', 'Khitan_Small_Script', 'Khmer', 'Khojki', 'Khudawadi', 'Kirat_Rai', 'Lao',
+  'Lepcha', 'Limbu', 'Mahajani', 'Makasar', 'Malayalam', 'Mandaic', 'Manichaean', 'Marchen', 'Masaram_Gondi',
+  'Meetei_Mayek', 'Mende_Kikakui', 'Miao', 'Modi', 'Mongolian', 'Myanmar', 'Nag_Mundari', 'Nandinagari', 'Newa',
+  'Nko', 'Nyiakeng_Puachue_Hmong', 'Ol_Onal', 'Old_Permic', 'Old_Uyghur', 'Oriya', 'Pahawh_Hmong',
+  'Rejang', 'Samaritan', 'Saurashtra', 'Sharada', 'Siddham', 'SignWriting', 'Sinhala', 'Sogdian', 'Soyombo',
+  'Sundanese', 'Sunuwar', 'Syloti_Nagri', 'Syriac', 'Tagalog', 'Tagbanwa', 'Tai_Tham', 'Tai_Viet', 'Takri',
+  'Tamil', 'Telugu', 'Thaana', 'Thai', 'Tibetan', 'Tifinagh', 'Tirhuta', 'Todhri', 'Toto', 'Tulu_Tigalari',
+  'Wancho', 'Yezidi', 'Zanabazar_Square',
+];
+let compiledMarkScripts;
+const markBaseCache = new Map();
+function markBaseRe(ch) {
+  const cp = ch.codePointAt(0);
+  if (markBaseCache.has(cp)) return markBaseCache.get(cp);
+  let res = null;
+  if (cp === 0x3099 || cp === 0x309a) {
+    res = KANA_BASE;
+  } else {
+    if (!compiledMarkScripts) {
+      compiledMarkScripts = [];
+      for (const s of MARK_SCRIPTS) {
+        try {
+          compiledMarkScripts.push([new RegExp(`\\p{Script=${s}}`, 'u'), new RegExp(`\\p{Script_Extensions=${s}}`, 'u')]);
+        } catch { /* script not in this Node's Unicode version */ }
+      }
+    }
+    for (const [scriptRe, extRe] of compiledMarkScripts) {
+      if (scriptRe.test(ch)) { res = extRe; break; }
+    }
+  }
+  markBaseCache.set(cp, res);
+  return res;
+}
+function stripForeignMarks(s) {
+  let out = '';
+  let base = '';
+  for (const ch of s) {
+    if (!MARK_RE.test(ch)) { if (BASE_RE.test(ch)) base = ch; out += ch; continue; }
+    if (!base || !LETTER_RE.test(base)) continue;
+    const baseRe = markBaseRe(ch);
+    if (baseRe && baseRe.test(base)) out += ch;
+  }
+  return out;
+}
+const foldMarks = (s) => {
+  const stripped = s.replace(FOLD_STRIP, '').normalize('NFKD').replace(SHARED_MARKS, '');
+  return (MARK_RE.test(stripped) ? stripForeignMarks(stripped) : stripped).normalize('NFC');
+};
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function entropy(s) {
@@ -189,8 +247,11 @@ export function normalize(line) {
   return s;
 }
 
-const SEP = '[\\s._\\-/\\\\()+:\\u200b-\\u200d\\u2060\\ufeff]*';
-const TERM_WORD_EXEMPTIONS = new Map([['rlf', '(?!(?<=(?<![\\p{L}\\p{N}])c)r[\\s/_\\-]?lf(?![\\p{L}\\p{N}]))']]);
+const SEP = '[\\s._\\-/\\\\()+:\\u0640\\u200b-\\u200d\\u2060\\u2800\\ufeff]*';
+const ZW_OPT = '[\\p{Cf}\\p{Default_Ignorable_Code_Point}]*';
+const TERM_WORD_EXEMPTIONS = new Map([
+  ['rlf', `(?!(?<=(?<![\\p{L}\\p{N}])c${ZW_OPT})r${ZW_OPT}(?:[\\p{White_Space}/_\\-]${ZW_OPT})?l${ZW_OPT}f(?!${ZW_OPT}[\\p{L}\\p{N}]))`],
+]);
 
 export function termPattern(term, { bounded = false } = {}) {
   const chars = [...foldMarks(String(term).toLowerCase())].filter((c) => /[\p{L}\p{N}\p{M}]/u.test(c));
@@ -209,12 +270,28 @@ export function deepLinkPattern(slug) {
 const SECRET_NAME = '\\b(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token)\\b["\']?\\s*[:=]\\s*';
 const realSecret = (value) => !/^[$<{%]|^(?:true|false|null|undefined|process\.|env\.)/i.test(value);
 
-// Where an unquoted assignment that ends the line could start: before the last token, its separator and its name.
-function lastAssignment(text) {
-  let i = text.length;
-  const back = (re, max = Infinity) => { for (let n = 0; n < max && i > 0 && re.test(text[i - 1]); n++) i--; };
-  back(/\s/); back(/[^\s"'`,;(){}[\]]/); back(/\s/); back(/[:=]/, 1); back(/\s/); back(/["']/, 1); back(/[\w-]/, 20);
-  return i;
+const SECRET_NAME_RE = new RegExp(SECRET_NAME, 'gi');
+// Finds an unquoted secret assignment at the end of a line, even when a placeholder assignment sits directly before it.
+function matchUnquotedSecret(text) {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1])) end--;
+  let tokStart = end;
+  while (tokStart > 0 && /[^\s"'`,;(){}[\]]/.test(text[tokStart - 1])) tokStart--;
+  if (end - tokStart < 6) return [];
+  let searchStart = tokStart;
+  const back = (re, max = Infinity) => { for (let n = 0; n < max && searchStart > 0 && re.test(text[searchStart - 1]); n++) searchStart--; };
+  back(/\s/); back(/[:=]/, 1); back(/\s/); back(/["']/, 1); back(/[\w-]/, 20);
+  SECRET_NAME_RE.lastIndex = searchStart;
+  let m;
+  while ((m = SECRET_NAME_RE.exec(text))) {
+    const valStart = m.index + m[0].length;
+    if (end - valStart < 6) break;
+    if (valStart < tokStart) continue;
+    if (realSecret(text.slice(valStart, Math.min(end, valStart + 16)))) {
+      return [{ rule: 'secret-assignment', match: text.slice(m.index), start: m.index, end: text.length }];
+    }
+  }
+  return [];
 }
 
 const USER_SEG = '([^\\\\/\\s\'"`$)\\]}<>,;:*?|]+)';
@@ -244,9 +321,8 @@ function rules(config) {
     { id: 'secret-token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_-]{35})/g },
     { id: 'secret-assignment',
       re: new RegExp(`${SECRET_NAME}(["'\`])([^"'\`\\s]{4,})\\1`, 'gi'), keep: (m, q, value) => realSecret(value) },
-    // An unquoted value must reach the end of the line, so only the last token can match.
-    { id: 'secret-assignment', from: lastAssignment,
-      re: new RegExp(`${SECRET_NAME}([^\\s"'\`,;(){}[\\]]{6,})\\s*$`, 'gi'), keep: (m, value) => realSecret(value) },
+    // An unquoted value must reach the end of the line, so scan only the final token.
+    { id: 'secret-assignment', scan: matchUnquotedSecret },
     { id: 'high-entropy', re: /[A-Za-z0-9+/_=-]{32,}/g, contentOnly: true,
       keep: (m) => !/^[0-9a-f]+$/i.test(m) && /[a-z]/.test(m) && /[A-Z]/.test(m) && /[0-9]/.test(m) && entropy(m) >= 4.5 },
     { id: 'issue-ref', contentOnly: true,
@@ -271,7 +347,15 @@ function matchAll(text, rs, { content = true } = {}) {
   const byRule = new Map();
   for (const r of rs) {
     if (r.contentOnly && !content) continue;
-    r.re.lastIndex = r.from ? r.from(text) : 0;
+    if (r.scan) {
+      const found = r.scan(text);
+      if (found.length) {
+        if (!byRule.has(r.id)) byRule.set(r.id, []);
+        byRule.get(r.id).push(...found);
+      }
+      continue;
+    }
+    r.re.lastIndex = 0;
     for (const m of text.matchAll(r.re)) {
       if (r.keep && !r.keep(m[0], ...m.slice(1))) continue;
       if (!byRule.has(r.id)) byRule.set(r.id, []);
@@ -290,7 +374,8 @@ function matchVariants(text, rs, opts) {
   for (const [variant, use] of [[text, rs], [plain, rs], [foldMarks(plain), rs.filter(isTermRule)]]) {
     for (const h of matchAll(variant, use, opts)) {
       const key = `${h.rule}\0${h.start}\0${h.match.toLowerCase()}`;
-      const loose = `${h.rule}\0${normalize(h.match).toLowerCase()}`;
+      const normMatch = normalize(h.match);
+      const loose = `${h.rule}\0${(h.rule === 'private-term' ? foldMarks(normMatch) : normMatch).toLowerCase()}`;
       if (seen.has(key) || (variant !== text && seen.has(loose))) continue;
       seen.add(key); seen.add(loose); out.push(h);
     }
@@ -794,7 +879,7 @@ export function maskPath(rel, config) {
     shown = rel.split('/').map((seg) => (scanPath(seg, config).length ? '[hidden]' : seg)).join('/');
     if (scanPath(shown, config).length) shown = '[hidden path]';
   }
-  return shown.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+  return shown.replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu, '?');
 }
 
 // `path` is the part of `file` that came from the repository; the rest is our own label, such as `commit:<id>:`.
