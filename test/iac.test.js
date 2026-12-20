@@ -29,6 +29,7 @@ import './error-messages.test.js';
 import './mutation-gaps.test.js';
 import './mutation-gaps-hooks-project.test.js';
 import './body-dash.test.js';
+import './rate-clears-at.test.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
