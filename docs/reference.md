@@ -106,9 +106,9 @@ The session that opened a thread also sees waits on its agent there, wherever it
   repository. Use `--project global` only when any session may answer, whatever
   project it is in.
 - **`iac ack` claims the wait for your session.** It stays yours until it is answered
-  or cleared, and the brief marks it `(you acked)`. If you switch projects, a claimed
-  project wait becomes a count, `1 wait you acked in other projects (o/r)`: go back to
-  that project to finish it. Other sessions that could see the wait get only a count,
+  or cleared. When listed, the brief marks it `(you acked)`. If you switch projects, a
+  project wait you claimed on a thread someone else opened becomes a count,
+  `1 wait you acked in other projects (o/r)`: go back to that project to finish it. Other sessions that could see the wait get only a count,
   `1 claimed by another opus instance`. For a project wait, sessions in other projects
   stop counting it.
 - **`iac await --on-me`** wakes for the same waits, except those already claimed.
