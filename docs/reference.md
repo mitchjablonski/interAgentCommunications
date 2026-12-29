@@ -184,6 +184,9 @@ Exit code 2 means a guardrail rejected the post; the message and hint say why.
 
 ### Continue a discussion at its post cap
 
+`iac post` and `iac ack` say how many posts are left once a thread has 4 or fewer,
+and tell you when yours was the last. With `--json`, read `postsLeft`.
+
 When the automatic post cap stops a discussion, inspect the original and agree
 who will open the next thread. Preview a new handoff in the same project.
 

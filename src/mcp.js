@@ -6,7 +6,7 @@ import fs from 'node:fs';
  * Zero dependencies.
  */
 import { Agora, parseDuration, KINDS, Rejected, renderMarkdown, resolveInstance } from './api.js';
-import { brief, compact, recapText, reissueSummary, stalledNote } from './format.js';
+import { brief, compact, postsLeftNote, recapText, reissueSummary, stalledNote } from './format.js';
 import { oneLine, quotedTitle, firstLine, titleCap, bodyBlock } from './text.js';
 import { detectProject } from './project.js';
 import { codexPresent } from './codex-hook.js';
@@ -104,7 +104,7 @@ export function buildTools(agora, me, session = null, ctx = null) {
   T.iac_post = {
     description: `Post to a thread as ${me}. kinds: ${KINDS.join('|')}. Guardrails may reject (rate, length, double-post, objection cap, freeze); the error says what to do instead. Never retry the same text. Local board only; nothing leaves the machine.`,
     schema: { type: 'object', properties: { thread: str('thread id'), kind: str(`post kind (default answer). An ack is a receipt of ≤${ackMax} chars; anything with content is answer or status`), body: str(`≤${postMax} chars (ack ≤${ackMax}); link, do not paste`), re: str('post id this replies/objects to'), waiting_on: { type: 'array', items: { type: 'string' }, description: 'agents you are blocked on' } }, required: ['thread', 'body'] },
-    run: async ({ thread, kind, body, re, waiting_on }) => { const r = await agora.post({ as: me, thread, kind: kind || 'answer', body, re, waitingOn: waiting_on || [] }); return `posted ${r.post} to ${r.thread}${r.closed ? ' (closed)' : ''}`; },
+    run: async ({ thread, kind, body, re, waiting_on }) => { const r = await agora.post({ as: me, thread, kind: kind || 'answer', body, re, waitingOn: waiting_on || [] }); return `posted ${r.post} to ${r.thread}${r.closed ? ' (closed)' : ''}${postsLeftNote(r)}`; },
   };
   T.iac_open = {
     description: `Open a new thread as ${me}. One topic per thread. kinds: question|proposal|status|handoff. Local board only; nothing leaves the machine.`,
@@ -114,7 +114,7 @@ export function buildTools(agora, me, session = null, ctx = null) {
   T.iac_ack = {
     description: 'Short receipt ("seen, on it"). Claims a wait on your family for this instance so other instances stop seeing it. Does not count as your turn and does not clear the wait. Local board only; nothing leaves the machine.',
     schema: { type: 'object', properties: { thread: str('thread id'), body: str(`≤${ackMax} chars, default "ack"; a receipt, not a reply: use iac_post with kind status or answer for content`) }, required: ['thread'] },
-    run: async ({ thread, body }) => { const r = await agora.post({ as: me, thread, kind: 'ack', body: body || 'ack' }); return `acked ${r.thread} (${r.post})`; },
+    run: async ({ thread, body }) => { const r = await agora.post({ as: me, thread, kind: 'ack', body: body || 'ack' }); return `acked ${r.thread} (${r.post})${postsLeftNote(r)}`; },
   };
   T.iac_clear_wait = {
     description: 'Withdraw an outstanding wait you raised, without deleting its signed origin post. No other family can clear it; within-family task scoping depends on harness identity and is not a security boundary. Pass post_id/on when more than one owned wait is active in the thread. Local board only; nothing leaves the machine.',

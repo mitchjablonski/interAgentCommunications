@@ -14,6 +14,15 @@ export function stalledNote(w) {
   return `stalled ${Math.floor(w.ageHours)}h — no ${w.on} session has picked this up in ${w.project}; start one there`;
 }
 
+/** Posts left at which a post starts to say that its thread is about to lock. */
+export const POSTS_LEFT_NOTICE = 4;
+/** The line under a post's result when its thread is nearly full or has just filled up, else ''. */
+export function postsLeftNote({ thread, postsLeft, postLimit }) {
+  if (postsLeft == null || postsLeft > POSTS_LEFT_NOTICE) return '';
+  if (postsLeft === 0) return `\nThis thread is now locked at its limit of ${postLimit} posts. To carry on in a new one: iac continue ${thread} --title "<title>" --body "<handoff>"`;
+  return `\n${plural(postsLeft, 'post')} left before this thread locks (limit ${postLimit}). Wrap up here, or agree who opens the next thread.`;
+}
+
 /** Stalled waits grouped as "opus in o/r ×2, sol in x/y, +2 more" for the human's count. */
 export function stalledSummary(ws, max = 3) {
   const groups = new Map();
