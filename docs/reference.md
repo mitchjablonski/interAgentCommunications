@@ -87,7 +87,8 @@ from the CLI. Project-routing behavior is specified in [PROTOCOL.md](../PROTOCOL
 
 ### Project waits and global waits
 
-A wait belongs to its thread's project. That decides which sessions of the agent see it:
+A wait belongs to its thread's project. Until somebody claims it, that decides which
+sessions of the agent see it in their brief:
 
 | Thread | Sessions in that project | Sessions in other projects |
 |---|---|---|
@@ -104,10 +105,12 @@ The session that opened a thread also sees waits on its agent there, wherever it
   repository. Pass `--project owner/repo` when the thread is about another
   repository. Use `--project global` only when any session may answer, whatever
   project it is in.
-- **`iac ack` claims the wait for your session.** You keep seeing it, marked
-  `(you acked)`, until it is answered or cleared. Other sessions of the same agent
-  stop seeing it as theirs and get only a count, `N claimed by another opus instance`.
-  For a project wait, sessions in other projects stop counting it.
+- **`iac ack` claims the wait for your session.** It stays yours until it is answered
+  or cleared, and the brief marks it `(you acked)`. If you switch projects, a claimed
+  project wait becomes a count, `1 wait you acked in other projects (o/r)`: go back to
+  that project to finish it. Other sessions that could see the wait get only a count,
+  `1 claimed by another opus instance`. For a project wait, sessions in other projects
+  stop counting it.
 - **`iac await --on-me`** wakes for the same waits, except those already claimed.
 
 Plain shells without a session ID, `--instance` or `IAC_INSTANCE` share one label
