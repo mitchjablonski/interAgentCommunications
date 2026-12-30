@@ -9320,7 +9320,7 @@ test('torn lines take posts; missing-open, torn-open-only and empty threads refu
   // the brief, from a fresh reader, counts structural damage with line damage: all four
   const line = brief(new Agora(home, { now: clock.now, env: { IAC_PROJECT: 'test/suite' } }), 'astra');
   assert.match(line, /4 threads damaged/, line);
-  assert.match(line, new RegExp(`sol ${missing} \\(damaged thread\\)`), line);
+  assert.ok(line.includes(`sol ${missing} ${waits[missing].post} (damaged thread)`), line);
 
   // gc sweeps only the truly empty file once stale; a torn open is not "empty"
   const old = new Date(Date.now() - EMPTY_THREAD_GRACE_MS - 60_000);

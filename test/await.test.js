@@ -350,11 +350,12 @@ test('await --on-me: another family\'s wait, a wait another instance claimed and
   let g;
   const glob = await awaitOnMe(r, { ...ME, timeoutMs: 60_000 }, { clock: clock.now, sleep: script(clock, [async () => { g = await waitOn(a, clock, { project: 'global' }); }]).sleep });
   assert.equal(glob.code, 0); assert.equal(glob.thread, g.thread, 'a global wait is in every project scope');
-  // the selection is the brief's: the brief lists exactly the qualifying waits
+  // the brief and await use the same eligible waits, before the brief caps its preview
   const line = r.snapshot(() => brief(r, 'opus', { project: 'test/suite', instance: 'opus-task' }));
   const here = waitingOnMeForTask(r.waitingBoard({ on: 'opus' }), { project: 'test/suite', instance: 'opus-task' });
   assert.deepEqual(here.map((w) => w.thread), [g.thread]);
-  assert.match(line, new RegExp(`waiting on opus for this task: sol ${g.thread} \\[global\\] ·`));
+  assert.ok(line.includes(`waiting on opus for this task: sol ${g.thread} ${g.post} [global]`), line);
+  assert.ok(!line.includes(claimed.post) && !line.includes(elsewhere.post), line);
 });
 
 test('await --on-me: an unchanged poll is one listing and one stat per thread; only changed threads are re-derived', async (t) => {
