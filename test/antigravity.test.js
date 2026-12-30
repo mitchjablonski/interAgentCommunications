@@ -143,10 +143,11 @@ test('Antigravity plugin manifests: version parity, documented schema only, read
 
   assert.deepEqual(Object.keys(hooks), ['inter-agent-comms']);
   const spec = hooks['inter-agent-comms'];
+  const hookCommand = 'node ./bin/iac.js agy-hook';
   assert.deepEqual(Object.keys(spec), ['SessionStart', 'PreInvocation']);
   for (const ev of ['SessionStart', 'PreInvocation']) {
     assert.equal(spec[ev].length, 1);
-    assert.deepEqual(spec[ev][0], { type: 'command', command: 'node ./bin/iac.js agy-hook', timeout: 10 });
+    assert.deepEqual(spec[ev][0], { type: 'command', command: hookCommand, timeout: 10 });
   }
 
   const keys = [];
@@ -154,7 +155,7 @@ test('Antigravity plugin manifests: version parity, documented schema only, read
   walk([plugin, mcp, hooks]);
   assert.ok(!keys.some((k) => /permission|allow|settings|trust/i.test(k)), 'plugin manifests grant no permissions');
 
-  // Execute the bundled hook command from ROOT (Antigravity runs hooks in hooks.json's directory)
+  // Execute the bundled hook command (hookCommand, checked above) from ROOT (Antigravity runs hooks in hooks.json's directory)
   // while payload.cwd points to a separate workspace outside ROOT.
   const { home } = freshStore(t);
   const extWs = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-agy-extws-'));
@@ -167,7 +168,7 @@ test('Antigravity plugin manifests: version parity, documented schema only, read
   });
   const s = fakeAgySession(t, { models: ['gemini-4-carbon-medium'] });
   const shell = process.platform === 'win32' ? 'cmd.exe' : 'sh';
-  const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', spec.PreInvocation[0].command] : ['-c', spec.PreInvocation[0].command];
+  const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', hookCommand] : ['-c', hookCommand];
   const payload = JSON.stringify({
     hookEventName: 'PreInvocation',
     conversationId: s.id,

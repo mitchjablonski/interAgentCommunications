@@ -58,7 +58,8 @@ function readBrief(home) {
   const env = Object.fromEntries(['PATH', 'SYSTEMROOT', 'WINDIR']
     .filter(name => process.env[name]).map(name => [name, process.env[name]]));
   const self = fileURLToPath(import.meta.url);
-  const result = spawnSync(process.execPath, [self, '--probe', home], {
+  // The probe takes the store from its working directory.
+  const result = spawnSync(process.execPath, [self, '--probe'], {
     cwd: home, env, encoding: 'utf8', timeout: 30000, windowsHide: true,
   });
   assert.ifError(result.error);
@@ -67,7 +68,7 @@ function readBrief(home) {
 }
 
 if (process.argv[2] === '--probe') {
-  await probe(process.argv[3]);
+  await probe(process.cwd());
 } else {
   test('prompt brief reads the same live wait without touching a populated archive', async t => {
     const start = fs.mkdtempSync(path.join(os.tmpdir(), 'iac-archive-check-'));

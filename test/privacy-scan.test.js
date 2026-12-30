@@ -1140,7 +1140,10 @@ test('CI privacy-scan step fetches missing commits, fails closed on missing/mism
 
     // Work clone has baseSha locally, but neither cleanPrSha nor leakyPrSha yet.
     git(work, ['clone', '-q', '--single-branch', '-b', 'main', bare, '.'], { env });
-    const runCiStep = (vars) => spawnSync('bash', ['-c', stepScript], { cwd: work, encoding: 'utf8', env: { ...env, ...vars } });
+    // a script file, which is how the runner starts a step
+    const stepFile = path.join(tmp, 'step.sh');
+    fs.writeFileSync(stepFile, stepScript);
+    const runCiStep = (vars) => spawnSync('bash', [stepFile], { cwd: work, encoding: 'utf8', env: { ...env, ...vars } });
 
     // (a) Missing BASE fails immediately; (b) missing HEAD_SHA fails at second fetch.
     assert.notEqual(runCiStep({ EVENT: 'pull_request', BASE: '', HEAD_SHA: cleanPrSha, PR_NUM: '1' }).status, 0);
