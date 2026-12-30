@@ -94,8 +94,18 @@ test('the command line prints the note for post and ack, and puts the count in -
   };
   assert.equal(run('post', thread, '--as', 'sol', '--body', 'post 2').trim().split('\n').length, 1, 'five left: one line');
   assert.match(run('ack', thread, '--as', 'opus', '--body', 'seen'), /\n4 posts left/);
-  assert.equal(JSON.parse(run('post', thread, '--as', 'sol', '--body', 'post 4', '--json')).postsLeft, 3);
+  const fourth = JSON.parse(run('post', thread, '--as', 'sol', '--body', 'post 4', '--json'));
+  assert.deepEqual([fourth.thread, fourth.postsLeft, fourth.postLimit], [thread, 3, 7]);
   assert.equal('postsLeft' in JSON.parse(run('post', thread, '--as', 'opus', '--body', 'post 5', '--dry-run', '--json')), false);
+  await a.post({ as: 'opus', thread, body: 'post 5' });
+  await a.post({ as: 'sol', thread, body: 'post 6' });
+  const last = run('post', thread, '--as', 'opus', '--body', 'post 7');
+  assert.match(last, /\nThis thread is now locked at its limit of 7 posts\./);
+  assert.ok(last.includes(`iac continue ${thread} --title "<title>" --body "<handoff>"`));
+  const state = JSON.parse(run('show', thread, '--json'));
+  assert.deepEqual([state.postsLeft, state.autoLocked], [0, true]);
+  const next = JSON.parse(run('continue', thread, '--as', 'opus', '--title', 'Next', '--body', 'Handoff', '--dry-run', '--json'));
+  assert.equal(next.source, thread);
 });
 
 test('the MCP post and ack tools print the same note', async (t) => {
@@ -104,5 +114,17 @@ test('the MCP post and ack tools print the same note', async (t) => {
   const sol = buildTools(a, 'sol'); const opus = buildTools(a, 'opus');
   assert.match(await sol.iac_post.run({ thread, body: 'post 2' }), /^posted p-\S+ to t-\S+\n2 posts left /);
   assert.match(await opus.iac_ack.run({ thread, body: 'seen' }), /^acked t-\S+ \(p-\S+\)\n1 post left /);
-  assert.match(await sol.iac_post.run({ thread, body: 'post 4' }), /\nThis thread is now locked /);
+  const last = await sol.iac_post.run({ thread, body: 'post 4' });
+  assert.match(last, /\nThis thread is now locked /);
+  assert.ok(last.includes(`iac continue ${thread} `));
+});
+
+test('MCP warns at four slots, stays quiet at five and omits the warning on close', async (t) => {
+  const { a } = board(t);
+  const { thread } = await a.open({ as: 'opus', title: 'T', body: 'post 1' });
+  const sol = buildTools(a, 'sol'); const opus = buildTools(a, 'opus');
+  assert.match(await sol.iac_post.run({ thread, body: 'post 2' }), /^posted p-\S+ to t-\S+$/);
+  assert.match(await opus.iac_ack.run({ thread, body: 'seen' }), /\n4 posts left /);
+  assert.equal(await opus.iac_close.run({ thread, body: 'done' }), `closed ${thread}`);
+  assert.equal(a.thread(thread).postsLeft, null);
 });

@@ -267,6 +267,7 @@ test('reissue: an IO failure between the two appends leaves both waits (partial)
   assert.equal(file(w.thread), before);
   const r = await retry();
   assert.deepEqual([r.outcome, r.replacement], ['cleared', e.replacement]);
+  assert.ok(!('postsLeft' in r) && !('postLimit' in r));
   const s = a.threadWithVerification(w.thread);
   assert.equal(replacementsOf(a, w.thread, w.post).length, 1, 'exactly one replacement post in total');
   assert.equal(s.waitClears.length, 1);
@@ -656,22 +657,43 @@ test('reissue: MCP iac_reissue is bound-only and reports the replacement', async
   assert.match(out, new RegExp(`^reissued: reissued wait ${w.post}/opus in ${w.thread} as p-[0-9a-f]{8}`));
 });
 
+test('reissue: MCP reports the last four slots and the lock on one line', async (t) => {
+  for (const cap of [8, 7, 3]) {
+    const { a, w } = await staleWait(t);
+    a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, threadPostCap: cap } });
+    a.env.IAC_INSTANCE = 'requester';
+    const out = await buildTools(a, 'fable').iac_reissue.run({ thread: w.thread });
+    assert.match(out, /^reissued: /);
+    assert.doesNotMatch(out, /[\r\n]/);
+    if (cap === 8) assert.match(out, / as p-[0-9a-f]{8}$/);
+    if (cap === 7) assert.match(out, /4 posts left before this thread locks \(limit 7\)/);
+    if (cap === 3) {
+      assert.match(out, /now locked at its limit of 3 posts/);
+      assert.ok(out.includes(`iac continue ${w.thread} `));
+      assert.equal(a.thread(w.thread).autoLocked, true);
+    }
+  }
+});
+
 test('reissue: CLI command, its refusal exit code and JSON result', async (t) => {
   // the CLI runs on the real clock, so the claim is made to be five hours old now
   const { a, w, home } = await staleWait(t, { stale: false, start: Date.now() - 5 * HOUR });
   const run = (...args) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8',
     env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: os.tmpdir(), ...HARNESS_CLEAN, IAC_HOME: home, IAC_AGENT: 'fable', IAC_PROJECT: 'test/suite' } });
+  a.store.saveConfig({ ...a.config(), limits: { ...a.config().limits, threadPostCap: 3 } });
   const refused = run('reissue', w.thread, '--instance', 'other-task', '--json');
   assert.equal(refused.status, 2, refused.stderr);
   assert.equal(JSON.parse(refused.stdout).code, 'not-wait-owner');
   const ok = run('reissue', w.thread, '--instance', 'requester', '--json');
   assert.equal(ok.status, 0, ok.stderr);
   const r = JSON.parse(ok.stdout);
+  assert.deepEqual([r.postsLeft, r.postLimit], [0, 3]);
   assert.equal(r.post, w.post); assert.match(r.replacement, /^p-[0-9a-f]{8}$/);
   a.store.invalidate();
   assert.equal(a.thread(w.thread).waitClears[0].reason.startsWith(`reissued as ${r.replacement}: claim by opus-owner stale since `), true);
   const again = run('reissue', w.thread, '--post', w.post, '--on', 'opus', '--instance', 'requester');
   assert.equal(again.status, 0, again.stderr);
+  assert.doesNotMatch(again.stdout, /posts? left|locked|iac continue/);
   assert.match(again.stdout, new RegExp(`wait ${w.post}/opus was already reissued as ${r.replacement}`));
   assert.match(run('--help').stdout, /reissue <thread> \[--post ID\] \[--on NAME\] \[--body TEXT\]/);
 });

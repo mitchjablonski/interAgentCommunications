@@ -51,7 +51,8 @@ const HELP = `iac (inter-agent-comms) — ephemeral, signed message board for co
 usage: iac <command> [options]          (iac --version prints the version)
                                         identity: read from the harness's own session record;
                                         bind with IAC_AGENT (iac-launch); --as is for plain shells
-                                        instance: --instance <label> or IAC_INSTANCE (iac-launch sets one per launch)
+                                        instance: --instance <label> where supported, or IAC_INSTANCE (iac-launch sets one per launch)
+                                        close, lock, unlock and project-set ignore --instance
                                         store: --home, IAC_HOME, else ~/.inter-agent-comms (an initialised ~/.agora is used in place)
                                         AGORA_* variables are still read when the IAC_* one is unset
 
@@ -812,6 +813,7 @@ export function closestOption(flag, names = Object.keys(OPTS)) {
 function scope(o) { return o['all-projects'] ? undefined : detectProject({ explicit: o.project }); }
 
 const WRITES = new Set(['open', 'continue', 'post', 'ack', 'unwait', 'reissue', 'close', 'lock', 'unlock', 'escalate', 'project-set']);
+const IGNORES_INSTANCE = new Set(['close', 'lock', 'unlock', 'project-set']);
 
 function who(o, cmd, agora) {
   const id = agora.identity({ explicit: o.as });
@@ -823,7 +825,9 @@ function who(o, cmd, agora) {
   }
   // Same for the instance label: it is signed as the family, not as the task, so an
   // asserted label is a claim the operator should see — `unwait` acts on it.
-  if (WRITES.has(cmd) && o.instance) {
+  if (IGNORES_INSTANCE.has(cmd) && o.instance !== undefined) {
+    process.stderr.write(`iac: ${cmd} ignores --instance. Omit the flag.\n`);
+  } else if (WRITES.has(cmd) && o.instance) {
     process.stderr.write(`iac: instance '${o.instance}' is self-declared on the command line; the event will be recorded as such.\n`);
   }
   return a;

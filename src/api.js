@@ -1774,7 +1774,9 @@ export class Agora {
       // Every posting guard applies; a refusal here throws before anything is written.
       const r = await this._postLocked({ as: author, thread, kind, body: text, re: old.id, waitingOn: [tgt], instance }, { reissues: { post: old.id, on: tgt },
         followUps: (postId) => [this._reissueClearEvent(ctx, thread, w, postId, this._reissueReason(postId, info))] });
-      return this._reissueClear(ctx, thread, w, r.post, this._reissueReason(r.post, info), { partial: true, extra: { outcome: 'reissued' } });
+      // Only a fresh replacement consumes a slot. Use the count returned by that post.
+      const count = r.postsLeft == null ? {} : { postsLeft: r.postsLeft, postLimit: r.postLimit };
+      return this._reissueClear(ctx, thread, w, r.post, this._reissueReason(r.post, info), { partial: true, extra: { outcome: 'reissued', ...count } });
     });
   }
 
