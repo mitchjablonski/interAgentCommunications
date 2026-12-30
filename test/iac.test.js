@@ -10288,13 +10288,16 @@ test('CI docs-only classifier fails closed: only grep status 1 skips the suites'
   try {
     // stub git: fetch succeeds; the two diffs print the lists given in the env
     fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\ncase "$*" in\n  fetch*) exit 0;;\n  *diff-filter=AM*) printf "%s" "$AM";;\n  diff*) printf "%s" "$ALL";;\nesac\n', { mode: 0o755 });
+    // a script file, which is how the runner starts a step
+    const step = path.join(bin, 'step.sh');
+    fs.writeFileSync(step, script);
     const realGrep = spawnSync('sh', ['-c', 'command -v grep'], { encoding: 'utf8' }).stdout.trim();
     const run = (all, am, grepStatus) => {
       if (grepStatus === undefined) fs.symlinkSync(realGrep, path.join(bin, 'grep'));
       else fs.writeFileSync(path.join(bin, 'grep'), '#!/bin/sh\n' + (grepStatus === 0 ? 'echo src/api.js\n' : '') + 'exit ' + grepStatus + '\n', { mode: 0o755 });
       const out = path.join(bin, 'out');
       fs.writeFileSync(out, '');
-      const r = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
+      const r = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', step], {
         encoding: 'utf8', env: { PATH: bin + path.delimiter + process.env.PATH, EVENT: 'pull_request', BASE: 'b'.repeat(40), ALL: all, AM: am, GITHUB_OUTPUT: out } });
       fs.rmSync(path.join(bin, 'grep'));
       assert.equal(r.status, 0, r.stderr);
