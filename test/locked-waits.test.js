@@ -166,3 +166,27 @@ test('locked waits: mark-read covers only the waits the caller listed, whatever 
   assert.deepEqual(left.map((w) => w.post), [late.post]); assert.notEqual(post, late.post);
   assert.equal((await f.onMe()).post, late.post);
 });
+
+test('locked waits: each new lock is a new lock: the cap reached again after an unlock, and a manual lock over the cap', async (t) => {
+  const f = fixture(t); const { thread } = await lockedWait(f); f.read();
+  await f.a.unlock({ as: 'ada', thread, reason: 'go on' }); f.tick();
+  for (const who of ['astra', 'opus', 'fable', 'astra']) await f.post(who, thread);
+  assert.equal(f.a.thread(thread).autoLocked, true);
+  await seenOnceThenQuiet(f, thread);
+  await f.a.lock({ as: 'ada', thread, reason: 'keep it shut' }); f.tick();
+  await seenOnceThenQuiet(f, thread);
+});
+
+test('locked waits: CLI and MCP inbox mark only the waits they listed', async (t) => {
+  const f = fixture(t); const { thread } = await lockedWait(f);
+  const marked = [];
+  const inbox = Agora.prototype.inbox;
+  t.mock.method(Agora.prototype, 'inbox', function (o) { marked.push(o.shownWaits?.map((w) => w.thread)); return inbox.call(this, o); });
+  await buildTools(f.a, 'sol').iac_inbox.run({ all_projects: true, mark_read: true });
+  const { main } = await import('../src/cli.js');
+  const env = { ...process.env }; t.after(() => { process.env = env; });
+  process.env = { ...env, ...HARNESS_CLEAN };   // no session of the shell running the tests
+  t.mock.method(console, 'log', () => {});
+  await main(['inbox', '--as', 'sol', '--home', f.home, '--project', P, '--instance', 'sol-9', '--mark-read']);
+  assert.deepEqual(marked, [[thread], [thread]]);
+});
