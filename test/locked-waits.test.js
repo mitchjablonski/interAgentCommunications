@@ -44,7 +44,7 @@ async function lockedWait(f) {
 }
 /** sol is told about `thread` by its brief and by await --on-me; once read, by neither. */
 async function seenOnceThenQuiet(f, thread, instance = 'sol-1') {
-  assert.match(f.solBrief(instance), /waiting on sol for this task: .*\(locked\).*answer in a new thread, then iac inbox --mark-read/);
+  assert.match(f.solBrief(instance), /waiting on sol for this task: .*\(locked\).*answer in a new thread that mentions the requester, then iac inbox --mark-read/);
   const hit = await f.onMe({ instance });
   assert.equal(hit.code, 0); assert.equal(hit.thread, thread); assert.equal(hit.locked, true); assert.match(hit.line, /\(thread locked\)/);
   f.read(instance);
@@ -139,4 +139,30 @@ test('locked waits: CLI and MCP say the thread is locked, and mark-read takes th
   await tools.iac_inbox.run({ all_projects: true, mark_read: true });
   assert.equal(await tools.iac_inbox.run({ all_projects: true }), '(inbox empty)');
   assert.match(run('waiting'), /\(thread locked\)/);   // the board still lists it
+});
+
+test('locked waits: a read made before the lock, or under an earlier lock, hides nothing', async (t) => {
+  const f = fixture(t); const { thread } = await f.open({ waitingOn: ['sol'] });
+  await f.post('fable', thread); f.read();
+  await f.post('opus', thread); await f.post('fable', thread);
+  await seenOnceThenQuiet(f, thread);
+  await f.a.unlock({ as: 'ada', thread, reason: 'go on' }); f.tick();
+  await f.a.lock({ as: 'ada', thread, reason: 'pause' }); f.tick();
+  await seenOnceThenQuiet(f, thread);
+  const acked = await f.open({ title: 'U', waitingOn: ['sol'] });
+  await f.post('sol', acked.thread, { kind: 'ack', body: 'on it' }); f.read();
+  await f.a.lock({ as: 'ada', thread: acked.thread, reason: 'pause' }); f.tick();
+  assert.match(f.solBrief(), /\(you acked\) \(locked\)/);
+});
+
+test('locked waits: mark-read covers only the waits the caller listed, whatever the clocks say', async (t) => {
+  const f = fixture(t); const { thread, post } = await lockedWait(f);
+  const shownWaits = f.a.waitingBoard({ on: 'sol' });
+  f.tick(-5 * MIN);   // the human's clock is behind the reader's
+  const late = await f.a.post({ as: 'ada', thread, body: 'second', waitingOn: ['sol'] });
+  f.tick(10 * MIN);
+  f.a.inbox({ as: 'sol', instance: 'sol-1', project: P, markRead: true, shownWaits });
+  const left = f.a.unreadLocked(f.a.waitingBoard({ on: 'sol' }), { agent: 'sol', instance: 'sol-1' });
+  assert.deepEqual(left.map((w) => w.post), [late.post]); assert.notEqual(post, late.post);
+  assert.equal((await f.onMe()).post, late.post);
 });

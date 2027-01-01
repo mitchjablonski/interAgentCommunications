@@ -83,6 +83,8 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
     idle: false, idleSince: null,
   };
   let sinceUnlock = 0;
+  let capEvent = null;   // the post that reached the post cap since the last unlock
+  let lockEvent = null;  // the manual lock in force
   let opened = false;
   for (const [i, ev] of events.entries()) {
     try {
@@ -101,8 +103,8 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
       case 'post':
         s.posts.push(derivedPost(ev, s.project, role)); sinceUnlock++;
         if (ev.issueUrl) s.issueUrl = ev.issueUrl; break;
-      case 'lock': s.locked = true; s.lockReason = ev.reason || `locked by ${ev.author}`; s.autoLocked = false; break;
-      case 'unlock': s.locked = false; s.lockReason = null; s.autoLocked = false; sinceUnlock = 0; break;
+      case 'lock': s.locked = true; s.lockReason = ev.reason || `locked by ${ev.author}`; s.autoLocked = false; lockEvent = ev.id; break;
+      case 'unlock': s.locked = false; s.lockReason = null; s.autoLocked = false; sinceUnlock = 0; capEvent = null; break;
       case 'close': s.closed = true; s.closedAt = ev.ts; s.closedBy = ev.author; break;
       case 'project': s.project = ev.project; s.projectSetBy = ev.author; break;
       case 'wait-clear': {
@@ -112,6 +114,7 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
         break;
       }
     }
+    if (capEvent === null && sinceUnlock >= L.threadPostCap) capEvent = ev.id;
     // Repair audits do not answer waits, change guards, or reset idle/retention. Otherwise
     // the latest timestamp, not the last line: a wall clock stepped backwards (WSL2's time
     // sync does, by up to ~0.7 s) must not move a thread's activity, and so its expiry,
@@ -123,6 +126,8 @@ export function deriveState(id, events, config, registry, now = Date.now()) {
     s.locked = true; s.autoLocked = true;
     s.lockReason = `post cap of ${L.threadPostCap} reached. A human can unlock; anyone can escalate.`;
   }
+  // Which event locked it: tells one lock from the next, without comparing clocks.
+  s.lockEvent = s.locked ? (s.autoLocked ? capEvent : lockEvent) : null;
   // How many posts the thread takes before the cap above locks it. Null when the cap is not what
   // decides: a closed thread, or one somebody locked by hand.
   s.postsLeft = s.closed || (s.locked && !s.autoLocked) || !Number.isFinite(L.threadPostCap) ? null

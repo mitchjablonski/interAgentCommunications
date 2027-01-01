@@ -47,7 +47,7 @@ export function elsewhereParts(me, elsewhere, instance) {
 /** A wait on me is mine unless a different instance of my family already claimed (acked) it. */
 export const isMineFor = (instance) => (w) => !w.claimedBy || !instance || w.claimedBy === instance;
 /** What the agent waited on does about a wait in a locked thread. */
-export const LOCKED_ADVICE = 'locked threads take no reply: answer in a new thread, then iac inbox --mark-read';
+export const LOCKED_ADVICE = 'locked threads take no reply: answer in a new thread that mentions the requester, then iac inbox --mark-read';
 /** This task's scope: this project, global threads, or a thread this instance opened. No project: everything. */
 export const inTaskScopeFor = (project, instance) => (w) => !project || w.project === project || w.project === 'global' || (!!instance && w.openerInstance === instance);
 /**

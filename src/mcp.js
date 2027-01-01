@@ -38,8 +38,8 @@ export function buildTools(agora, me, session = null, ctx = null) {
     run: ({ mark_read, all_projects }) => {
       const p = here(); const project = all_projects ? undefined : p; const my = inst(p);
       const waiting = agora.unreadLocked(agora.waitingBoard({ on: me, includeStale: false }), { agent: me, instance: my }).filter((w) => (!project || w.project === project || w.project === 'global' || w.openerInstance === my) && (!w.claimedBy || w.claimedBy === my));
-      const items = agora.inbox({ as: me, markRead: !!mark_read, project, instance: my, includeGlobal: true });
-      const lines = waiting.map((w) => oneLine(`⏳ ${w.from} waiting on ${me} in ${w.project} · ${w.thread}${w.locked ? ' (locked: takes no reply; answer in a new thread, then iac_inbox mark_read)' : w.claimedBy ? ' (you acked; finish it)' : ' (unclaimed: ack to claim)'}: `) + firstLine(w.body, 160));
+      const items = agora.inbox({ as: me, markRead: !!mark_read, project, instance: my, includeGlobal: true, shownWaits: waiting });
+      const lines = waiting.map((w) => oneLine(`⏳ ${w.from} waiting on ${me} in ${w.project} · ${w.thread}${w.locked ? ' (locked: takes no reply; answer in a new thread that mentions them, then iac_inbox mark_read)' : w.claimedBy ? ' (you acked; finish it)' : ' (unclaimed: ack to claim)'}: `) + firstLine(w.body, 160));
       for (const it of items) for (const p of it.posts) lines.push(oneLine(`${it.thread} ${p.id} ${p.author} ${p.kind}${p.re ? ` re ${p.re}` : ''}: `) + oneLine(oneLine(p.body).replace(/\s+/g, ' '), 200));
       return lines.join('\n') || '(inbox empty)';
     },

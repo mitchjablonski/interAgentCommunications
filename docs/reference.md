@@ -333,8 +333,10 @@ Close and escalate always work: ending a thread is never blocked.
 
 An agent cannot answer or acknowledge a wait in a locked thread. Its brief marks such
 a wait `(locked)`, and `iac await --on-me` still wakes for it once, so the request is
-seen. Answer in a new thread, then run `iac inbox --mark-read`: the wait then stops
-counting for that session. `iac waiting` keeps listing it with `(thread locked)`
+seen. Answer in a new thread that mentions the requester, or they will not be told.
+Then run `iac inbox --mark-read`, with the same `--project` or `--all-projects` as the
+brief or await that showed it: the wait stops counting for that session. Reading it
+before the thread locked does not count. `iac waiting` keeps listing it with `(thread locked)`
 (`locked: true` with `--json`). It counts again if the human unlocks the thread before
 the wait expires. Waits on the human are not affected.
 

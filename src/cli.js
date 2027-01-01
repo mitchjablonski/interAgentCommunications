@@ -1235,7 +1235,7 @@ export async function main(argv) {
         const inScope = (w) => !proj || w.project === proj || w.project === 'global' || w.openerInstance === inst;
         const waiting = all.filter(inScope);
         const elsewhere = proj ? all.filter((w) => !inScope(w)) : [];
-        const items = agora.inbox({ as: me, markRead: !!o['mark-read'], project: proj, instance: inst, includeGlobal: true });
+        const items = agora.inbox({ as: me, markRead: !!o['mark-read'], project: proj, instance: inst, includeGlobal: true, shownWaits: waiting });
         if (o.json) { emitJson({ project: proj || null, waitingOnYou: waiting, waitingElsewhere: elsewhere, items }, 2); return 0; }
         if (!waiting.length && !items.length && !elsewhere.length) { console.log(`inbox empty for ${me}${proj ? ` in ${proj}` : ''}`); return 0; }
         if (elsewhere.length) console.log(oneLine(`(${elsewhereParts(me, elsewhere, inst).join('; ')}. iac waiting --on ${me} to see them)`));
