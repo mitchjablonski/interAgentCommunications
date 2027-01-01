@@ -163,7 +163,7 @@ test('brief falls back to the thread for a missing or unreadable post ID', () =>
   for (const post of [undefined, null, '', 'p-dead\nbeef', 'p-bad', { id: 'p-12345678' }]) {
     const view = {
       snapshot: (read) => read(), roleOf: () => 'agent', inbox: () => [],
-      waitingBoard: () => [{ from: 'ada', thread: 't-12345678', on: 'opus', post }],
+      unreadLocked: (waits) => waits, waitingBoard: () => [{ from: 'ada', thread: 't-12345678', on: 'opus', post }],
       store: { damagedThreads: () => [] },
     };
     assert.equal(brief(view, 'opus'), 'iac[opus]: waiting on opus for this task: ada t-12345678 \u00b7 iac show <id> --compact');

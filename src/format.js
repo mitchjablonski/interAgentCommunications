@@ -46,6 +46,8 @@ export function elsewhereParts(me, elsewhere, instance) {
 
 /** A wait on me is mine unless a different instance of my family already claimed (acked) it. */
 export const isMineFor = (instance) => (w) => !w.claimedBy || !instance || w.claimedBy === instance;
+/** What the agent waited on does about a wait in a locked thread. */
+export const LOCKED_ADVICE = 'locked threads take no reply: answer in a new thread that mentions the requester, then iac inbox --mark-read';
 /** This task's scope: this project, global threads, or a thread this instance opened. No project: everything. */
 export const inTaskScopeFor = (project, instance) => (w) => !project || w.project === project || w.project === 'global' || (!!instance && w.openerInstance === instance);
 /**
@@ -75,7 +77,7 @@ function briefLine(agora, me, { project, instance } = {}) {
   const claimed = (w) => !!instance && w.on === me && w.claimedBy === instance;
   const waits = agora.waitingBoard({ on: human ? undefined : me, alsoFrom: human ? undefined : isRequester,
     staleFor: (w) => inScope(w) && (human || requested(w) || claimed(w)) });
-  const allWaiting = waits.filter((w) => w.on === me);
+  const allWaiting = agora.unreadLocked(waits.filter((w) => w.on === me), { agent: me, instance });
   // a wait already claimed by a different instance of my family is not mine
   const mine = allWaiting.filter(isMineFor(instance));
   const claimedElsewhere = allWaiting.filter((w) => !mine.includes(w) && inScope(w)).length;
@@ -85,7 +87,8 @@ function briefLine(agora, me, { project, instance } = {}) {
   // Stalled waits are the human's to act on: only the human can start a session. Agents'
   // briefs never pay for the unscoped board scan.
   const stalled = human ? waits.filter((w) => w.stalled) : [];
-  const staleClaims = waits.filter((w) => w.staleClaim);
+  // my own stale claim in a locked thread cannot be re-acked; it is listed with my waits until read
+  const staleClaims = waits.filter((w) => w.staleClaim && !(w.locked && claimed(w)));
   // read passes above already parsed every thread; this reuses what they found (no extra reads)
   const damaged = agora.store.damagedThreads().length;
   if (!here.length && !elsewhere.length && !items.length && !claimedElsewhere && !stalled.length && !staleClaims.length && !damaged) return '';
@@ -101,10 +104,11 @@ function briefLine(agora, me, { project, instance } = {}) {
       const post = typeof w.post === 'string' && /^p-[0-9a-f]{8}$/.test(w.post) ? ' ' + w.post : '';
       if (post) hint = 'iac show <thread> --post <post>';
       const scope = project && w.project !== project ? ` [${w.project}]` : '';
-      refs.push(`${w.from} ${w.thread}${post}${scope}${w.claimedBy ? ' (you acked)' : ''}${isDamaged(w) ? ' (damaged thread)' : ''}`);
+      refs.push(`${w.from} ${w.thread}${post}${scope}${w.claimedBy ? ' (you acked)' : ''}${w.locked ? ' (locked)' : ''}${isDamaged(w) ? ' (damaged thread)' : ''}`);
     }
     if (here.length > refs.length) refs.push(`+${here.length - refs.length} more (iac waiting)`);
     parts.push(`waiting on ${me} for this task: ` + refs.join(', '));
+    if (here.some((w) => w.locked)) parts.push(LOCKED_ADVICE);
   }
   const fresh = items.filter((it) => !here.some((w) => w.thread === it.thread));
   if (fresh.length) parts.push('new: ' + fresh.map((it) => `${it.thread} (${[...new Set(it.posts.map((p) => p.author + ' ' + p.kind))].join(', ')}${isDamaged(it) ? '; damaged thread' : ''})`).join(', '));

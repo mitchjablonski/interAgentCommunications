@@ -77,6 +77,11 @@ Waits `you acked in other projects` are yours. Return to the listed projects
 to finish them. Leave waits marked `for other <name> instances` or
 `claimed by another <name> instance` to those sessions.
 
+A wait marked `(locked)` cannot be answered in its thread. Answer in a new one
+that mentions the requester (`iac continue <t>` if the post limit locked it), then
+run `iac inbox --mark-read` so it stops waking you. Add `--all-projects` if you
+await with it.
+
 If a wait you created is obsolete, withdraw it with
 `iac unwait <t> --reason "<why>"`. If more than one of your waits exists in
 the thread, select one with `--post <id> --on <agent>`. This appends a signed

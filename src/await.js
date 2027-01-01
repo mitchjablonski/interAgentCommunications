@@ -219,6 +219,7 @@ export async function awaitOnMe(agora, opts, { clock = () => performance.now(), 
   const store = agora.store;
   const memo = new Map();   // id -> { key, waits }: the last derivation of each thread file
   const baseline = new Set();   // wait keys that never end this await
+  const known = new Set();      // wait keys already there when their thread was first read
   const atStart = new Set();    // threads listed at the first poll and not yet read since
   const streak = new Map();     // id -> consecutive polls on which it could not be read
   const noted = new Set();
@@ -269,11 +270,13 @@ export async function awaitOnMe(agora, opts, { clock = () => performance.now(), 
     const qualifying = waitingOnMeForTask(all, { project, instance });
     // the baseline rule, applied to each thread present at the start as soon as it first reads
     for (const w of qualifying) if (initial.has(w.thread) && ((newOnly && (first || Date.parse(w.since) < startedAt)) || (instance && w.claimedBy === instance))) baseline.add(waitKey(w));
-    const hit = qualifying.find((w) => !baseline.has(waitKey(w)));
+    for (const w of qualifying) if (initial.has(w.thread)) known.add(waitKey(w));
+    // the baseline covers waits in locked threads too; of those, only ones this instance has not marked read end the await
+    const hit = agora.unreadLocked(qualifying, { agent: me, instance }).find((w) => !baseline.has(waitKey(w)));
     if (hit) {
-      const damaged = hit.damagedLines?.length ? ' (damaged thread)' : '';
+      const damaged = `${hit.locked ? ' (thread locked)' : ''}${hit.damagedLines?.length ? ' (damaged thread)' : ''}`;
       return result(0, 'waiting', `${hit.thread} ${hit.post} waiting on ${me} from ${hit.from}${damaged}: ${firstLine(hit.body)}`,
-        { thread: hit.thread, post: hit.post, from: hit.from, threadProject: hit.project, since: hit.since, claimedBy: hit.claimedBy || null, existing: initial.has(hit.thread) && (first || Date.parse(hit.since) < startedAt) });
+        { thread: hit.thread, post: hit.post, from: hit.from, threadProject: hit.project, since: hit.since, claimedBy: hit.claimedBy || null, existing: known.has(waitKey(hit)) && (first || Date.parse(hit.since) < startedAt), ...(hit.locked ? { locked: true } : {}) });
     }
     first = false;
     const left = timeoutMs - (clock() - start);

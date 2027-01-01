@@ -654,6 +654,9 @@ export function parseDuration(v) {
   return ms;
 }
 
+/** The seen-marks key for one wait in a locked thread; its value is the event that locked it. */
+const lockedMark = (w) => `${w.thread} ${w.post}/${w.on}`;
+
 export class Agora {
   constructor(home, { now, env = process.env, autoSweep = true, fsync } = {}) {
     this.store = new Store(home, { fsync });   // fsync: tests only (see Store#writeJson)
@@ -2036,7 +2039,8 @@ export class Agora {
 
   // ---- inbox -------------------------------------------------------------
 
-  inbox({ as: agent, markRead = false, project, instance, includeGlobal = false } = {}) {
+  /** `shownWaits`: the waits the caller listed, so that markRead marks no locked one it never showed. */
+  inbox({ as: agent, markRead = false, project, instance, includeGlobal = false, shownWaits } = {}) {
     const subject = instance || agent;
     let seen;
     let seenReadable = true;
@@ -2053,8 +2057,8 @@ export class Agora {
     }
     const scopedThreads = this.threads().filter((s) => !project || s.project === project || (includeGlobal && s.project === 'global') || (instance && s.openerInstance === instance));
     const scopedIds = new Set(scopedThreads.map((s) => s.id));
-    const claimedByAnother = new Set(this.waitingBoard({ on: agent, includeStale: false })
-      .filter((w) => scopedIds.has(w.thread))
+    const onMe = this.waitingBoard({ on: agent, includeStale: false }).filter((w) => scopedIds.has(w.thread));
+    const claimedByAnother = new Set(onMe
       .filter((w) => w.claimedBy && instance && w.claimedBy !== instance).map((w) => w.thread));
     // Seen-marks are per instance and only mark-read writes them (brief never does), so a new
     // session has none and would see every retained mention as new: days old, long closed.
@@ -2080,6 +2084,8 @@ export class Agora {
     if (markRead && seenReadable) {
       const now = this.ts();
       for (const it of items) seen[it.thread] = now;
+      // only this mark takes a locked thread's wait off the list (unreadLocked)
+      for (const w of shownWaits || onMe) if (w.locked && w.lockEvent) seen[lockedMark(w)] = w.lockEvent;
       this.store.saveSeen(subject, seen);
     }
     return items;
@@ -2162,6 +2168,18 @@ export class Agora {
     return includeStale ? this._withStaleClaims(states, waits, staleFor) : waits;
   }
 
+  /**
+   * `waits` on `agent` without those it can do nothing more about: a wait in a locked thread can be
+   * neither answered nor acked there, so it counts only until this instance has read it under that
+   * lock (inbox --mark-read). The mark names the wait and the lock, not a time: a read before the
+   * lock, a later wait, another lock or a skewed clock never hides one. Read-only.
+   */
+  unreadLocked(waits, { agent, instance } = {}) {
+    if (!waits.some((w) => w.locked && w.on === agent)) return waits;
+    const seen = this.store.seen(instance || agent);
+    return waits.filter((w) => !(w.locked && w.on === agent && Object.hasOwn(seen, lockedMark(w)) && seen[lockedMark(w)] === w.lockEvent));
+  }
+
   /** waitingBoard over the given derived states (the caller picks them; closed ones included if passed). */
   _waitBoard(states, { on, includeExpired = false, alsoFrom } = {}) {
     const ttlMs = this._waitTtlMs();
@@ -2181,7 +2199,9 @@ export class Agora {
         // Unclaimed for stallHours: no session of that family has posted in the thread since,
         // so probably none is running in that project. Derived, like expiry; never written.
         const stalled = stallMs > 0 && !w.acked && !w.claimedBy && !expired && age > stallMs && regEntry(reg, w.on)?.role !== 'human';
-        out.push({ ...w, expired, stalled, ageHours: Math.round(age / 360_000) / 10 });
+        // A locked thread takes no reply or ack from an agent (see unreadLocked). The human can still post there.
+        const locked = s.locked && regEntry(reg, w.on)?.role !== 'human';
+        out.push({ ...w, expired, stalled, ...(locked ? { locked, lockEvent: s.lockEvent } : {}), ageHours: Math.round(age / 360_000) / 10 });
       }
     }
     return out.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
