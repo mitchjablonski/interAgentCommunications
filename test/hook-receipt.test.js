@@ -511,6 +511,45 @@ test('receipt: pinned old module mixed-version forward and rollback controls', a
   }
 });
 
+for (const kind of ['hardlink', 'symlink']) {
+  test(`receipt: stale .tmp ${kind} is never read`, { skip: kind === 'symlink' && process.platform === 'win32' }, t => {
+    const { root, directory, file } = fixture(t);
+    fs.mkdirSync(directory);
+    const tmp = `${file}.tmp`; const other = path.join(root, 'other');
+    const staleAt = new Date(Date.now() - RECEIPT_TMP_STALE_MS - 5000);
+    fs.writeFileSync(other, '');
+    fs.utimesSync(other, staleAt, staleAt);
+    if (kind === 'symlink') fs.symlinkSync(other, tmp);
+    else fs.linkSync(other, tmp);
+    const read = t.mock.method(fs, 'readFileSync');
+    writeHookReceipt('failure', { PLUGIN_DATA: root });
+    assert.equal(read.mock.callCount(), 0);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.existsSync(tmp), true);
+  });
+}
+
+test('receipt: swapping .tmp just before the read neither reads nor removes the replacement', t => {
+  const { root, directory, file } = fixture(t);
+  fs.mkdirSync(directory);
+  const tmp = `${file}.tmp`;
+  const staleAt = new Date(Date.now() - RECEIPT_TMP_STALE_MS - 5000);
+  fs.writeFileSync(tmp, '{"schema":1');
+  fs.utimesSync(tmp, staleAt, staleAt);
+  const read = fs.readFileSync;
+  let observed;
+  t.mock.method(fs, 'readFileSync', (source, encoding) => {
+    fs.renameSync(tmp, `${tmp}.old`);
+    fs.writeFileSync(tmp, 'replacement');
+    observed = read(source, encoding);
+    return observed;
+  }, { times: 1 });
+  writeHookReceipt('failure', { PLUGIN_DATA: root });
+  assert.equal(observed, '{"schema":1');
+  assert.equal(read(tmp, 'utf8'), 'replacement');
+  assert.equal(fs.existsSync(file), false);
+});
+
 test('receipt: stale abandoned .tmp receipt is reclaimed cleanly while fresh or unsafe .tmp is left alone', t => {
   const { root, directory, file } = fixture(t);
   fs.mkdirSync(directory, { recursive: true });

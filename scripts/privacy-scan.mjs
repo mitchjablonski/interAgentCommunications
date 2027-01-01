@@ -85,7 +85,7 @@ export function loadRuntimeTerms(config, {
   if (useTermsFile) {
     const explicitFile = env.IAC_PRIVATE_TERMS_FILE;
     if (explicitFile) {
-      if (!fs.existsSync(explicitFile)) throw new Error(`IAC_PRIVATE_TERMS_FILE does not exist: ${explicitFile}`);
+      if (!fs.existsSync(explicitFile)) throw new Error('IAC_PRIVATE_TERMS_FILE does not exist');
       addTerms(parseTermsText(fs.readFileSync(explicitFile, 'utf8')));
     } else if (defaultTermsFile && fs.existsSync(defaultTermsFile)) {
       addTerms(parseTermsText(fs.readFileSync(defaultTermsFile, 'utf8')));

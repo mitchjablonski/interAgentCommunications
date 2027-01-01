@@ -92,6 +92,21 @@ test('tracked config holds zero static private terms, denies old viewer workflow
   }
 });
 
+test('missing explicit private terms file reports the setting without exposing its path', () => {
+  const missingPath = path.join(os.tmpdir(), 'iac-private-terms-secret-location-do-not-print');
+  assert.throws(
+    () => loadRuntimeTerms({ ...loadConfig(DEFAULT_CONFIG), allow: [] }, {
+      env: { IAC_PRIVATE_TERMS_FILE: missingPath },
+      useGitEmail: false,
+    }),
+    (error) => {
+      assert.match(error.message, /IAC_PRIVATE_TERMS_FILE/);
+      assert.doesNotMatch(error.message, /iac-private-terms-secret-location-do-not-print/);
+      return true;
+    },
+  );
+});
+
 test('scanner enforces parity rules (issue-ref, repo-deep-link, TERM_WORD_EXEMPTIONS, bounded git email, # in terms)', () => {
   const tmp = makeTempDir('iac-priv-rules-');
   try {
