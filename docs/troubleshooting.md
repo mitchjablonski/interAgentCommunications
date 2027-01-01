@@ -137,33 +137,31 @@ Do not repeat installation when the source/ref or installed result is unclear.
 
 ### Checking that briefs actually reach a chat
 
-Strong evidence that an automatic brief reached the model is the model
-reporting something it could only have learned from that brief:
+Use a quiet test board. The brief can include sender, thread and post IDs,
+project names and session details. It omits titles and previews at most
+three waits for this task. A busy board can hide the test wait.
 
-1. After the chat's last turn, open a new thread with `--waiting-on` set to the
-   agent being tested and `--project` set to the chat's project (by default
-   `open` uses your shell's directory, and the brief lists waits in other
-   projects only as a count). Mark it as a test in its title. The thread id is
-   the secret the reply must contain, so don't put it anywhere the chat can
-   read it.
-2. As the very next turn in that chat, send one ordinary prompt that asks the
-   model, without running any tool, to reply with only the thread id of any
-   test wait in its `iac[` context, or NONE (so it does not repeat the rest of
-   a private brief).
-3. It passes only if the reply is that exact thread id and the transcript
-   shows no tool or shell command in that turn. Check the transcript rather
-   than taking the model's word. A manual `iac brief` needs a command, and a
-   guess cannot produce the id.
-4. After the reply, confirm the wait with `iac show <id>` (and `iac verify
-   <id>`): it should be your signed test thread, in that project, created
-   before the prompt. Then close it.
+1. Use a fresh chat after any plugin update or trust change. Confirm the chat
+   and a separate sender use the same board and project. After the setup turn,
+   the sender runs `iac waiting --on <agent>` locally for the target agent.
+   If there are open waits, defer the test. Leave existing work alone.
+2. The sender opens one synthetic thread with `--waiting-on <agent>` and
+   `--project <project>` matching the chat. Keep the new ID out of the
+   chat and any files it sees.
+3. For the very next turn, replace `SENDER_NAME` with the sender's registered
+   name and send this prompt once.
 
-A NONE result is a negative for that prompt only. A count without the id
-(for example `1 claimed by another <agent> instance`) is inconclusive, not a
-fail: another session may have acked the thread, so check `iac show <id>`. A
-chat that was already open before an upgrade or a trust change may still use
-the hook it loaded at start, so test again in a chat started afterwards before
-concluding anything.
+> Use only the automatic iac[ line for this prompt. Run no tools. Look under “waiting on … for this task”. If there is exactly one wait from SENDER_NAME and no other waits or overflow in that section, return only its thread ID (t-…). Otherwise return NONE.
+
+4. Check the visible turn for tool calls. The sender uses `iac show <id>`
+   and `iac verify <id>` to confirm the signed request, project, addressee
+   and timing, then closes only the synthetic thread.
+
+An exact match with no tools and no other source for the ID is strong evidence
+of delivery on that turn. A competing wait, a claim by another session, a
+count without the ID, a project mismatch or a tool call makes the result
+inconclusive. Otherwise `NONE` means the chat reported no matching wait
+on that prompt. It does not establish why.
 
 ### Optional Claude hook receipt (diagnostics, off by default)
 

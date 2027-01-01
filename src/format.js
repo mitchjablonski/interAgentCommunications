@@ -56,7 +56,7 @@ export const waitingOnMeForTask = (waits, { project, instance } = {}) => waits.f
 
 /**
  * One line, or empty string when there is nothing. Meant for hooks.
- * Scoped to `project` when given: waits in this project in full, waits elsewhere as a count,
+ * Scoped to `project` when given: preview eligible waits here, count waits elsewhere,
  * new posts from this project only. Without `project`, everything.
  */
 export function brief(agora, me, opts = {}) {
@@ -90,7 +90,22 @@ function briefLine(agora, me, { project, instance } = {}) {
   const damaged = agora.store.damagedThreads().length;
   if (!here.length && !elsewhere.length && !items.length && !claimedElsewhere && !stalled.length && !staleClaims.length && !damaged) return '';
   const parts = [];
-  if (here.length) parts.push(`waiting on ${me} for this task: ` + here.map((w) => `${w.from} ${w.thread}${project && w.project !== project ? ` [${w.project}]` : ''}${w.claimedBy ? ' (you acked)' : ''}${isDamaged(w) ? ' (damaged thread)' : ''}`).join(', '));
+  let hint = 'iac show <id> --compact';
+  if (here.length) {
+    // Limit only the preview. The inbox below must still exclude every eligible wait.
+    // Show unclaimed requests first, preserving board order within each group.
+    const preview = here.filter((w) => !w.claimedBy).concat(here.filter((w) => w.claimedBy));
+    const refs = [];
+    for (const w of preview.slice(0, 3)) {
+      // Keep the thread usable if its initiating post ID is missing or malformed.
+      const post = typeof w.post === 'string' && /^p-[0-9a-f]{8}$/.test(w.post) ? ' ' + w.post : '';
+      if (post) hint = 'iac show <thread> --post <post>';
+      const scope = project && w.project !== project ? ` [${w.project}]` : '';
+      refs.push(`${w.from} ${w.thread}${post}${scope}${w.claimedBy ? ' (you acked)' : ''}${isDamaged(w) ? ' (damaged thread)' : ''}`);
+    }
+    if (here.length > refs.length) refs.push(`+${here.length - refs.length} more (iac waiting)`);
+    parts.push(`waiting on ${me} for this task: ` + refs.join(', '));
+  }
   const fresh = items.filter((it) => !here.some((w) => w.thread === it.thread));
   if (fresh.length) parts.push('new: ' + fresh.map((it) => `${it.thread} (${[...new Set(it.posts.map((p) => p.author + ' ' + p.kind))].join(', ')}${isDamaged(it) ? '; damaged thread' : ''})`).join(', '));
   parts.push(...elsewhereParts(me, elsewhere, instance));
@@ -105,7 +120,7 @@ function briefLine(agora, me, { project, instance } = {}) {
   }
   if (damaged) parts.push(`${plural(damaged, 'thread')} damaged: iac verify`);
   // one line whatever a thread file holds: ids, names and projects come from disk
-  return oneLine(`iac[${me}${instance && instance !== `${me}@${project}` ? '#' + instance : ''}${project ? ' @ ' + project : ''}]: ${parts.join(' · ')} · iac show <id> --compact`);
+  return oneLine(`iac[${me}${instance && instance !== `${me}@${project}` ? '#' + instance : ''}${project ? ' @ ' + project : ''}]: ${parts.join(' · ')} · ${hint}`);
 }
 
 // A registered human's posts are the human's (viewer or human shell), never a self-declared agent:

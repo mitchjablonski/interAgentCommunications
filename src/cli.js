@@ -95,7 +95,7 @@ read   (brief/inbox default to the current project; --project P picks one; --all
                                  elsewhere (Codex: unverified) run it in the foreground with a short --timeout.
                                  exit 0 resolved (one line) · 2 usage/ambiguous · 3 timeout · 4 archived/gone · 1 damaged
   await --on-me [--new] [--project P | --all-projects] [--timeout 10m] [--interval 3s] [--json]
-                                 block until a wait the brief lists under "waiting on <you> for this task" appears;
+                                 wait for work for this task, including waits beyond the three shown in the brief.
                                  one you have not acked already on the board is reported at once (--new: only
                                  waits that appear later). Read-only; needs an identity. exit 0 found · 2 usage or
                                  no identity · 3 timeout
@@ -964,7 +964,7 @@ async function withSignals(fn) {
 /**
  * `iac await --on-me`: see awaitOnMe in src/await.js. It needs an identity (whose waits?): with
  * none it exits 2 at once with the whoami hint. Scope and instance are resolved as `iac brief`
- * resolves them, so it waits on exactly what the brief would list under "waiting on me".
+ * resolves them. The three-wait preview limit applies only to the brief.
  */
 async function awaitOnMeCommand(agora, o, { timeoutMs, intervalMs, usage, clock, sleep }) {
   let id;
