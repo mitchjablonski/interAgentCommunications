@@ -142,11 +142,11 @@ with your install's absolute paths.
 ### Run iac without adding it to PATH
 
 Run the installed plugin's `bin/iac.js` with Node 20+. For example, on native
-Windows with version 0.4.11:
+Windows with version 0.4.12:
 
 ```powershell
 $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-$Version = '0.4.11'
+$Version = '0.4.12'
 $Iac = Join-Path $CodexHome "plugins\cache\inter-agent-comms\inter-agent-comms\$Version\bin\iac.js"
 node $Iac paths
 ```
@@ -171,9 +171,11 @@ read-only mode does not rely on client-name heuristics or runtime markers.
 
 Use one local store under one macOS account on the same Mac. On Apple silicon with
 macOS 26, the suite, concurrent writes and a packaged CLI install passed with both
-Node 20 and Node 24. The hook tests use simulated client input. We have yet to test
-the installed plugins in Claude Code, Codex or Antigravity on a Mac. Follow the
-plugin steps above, then check each client as described below.
+Node 20 and Node 24. The hook tests use simulated client input. On macOS 27 with Node 24,
+headless sessions of Claude Code (`claude -p`) and Codex (`codex exec`, with an earlier
+version of the plugin) each got a brief from the hook and answered a wait. In Antigravity,
+also with an earlier version, a resumed conversation got its brief and posted; its command
+sandbox blocked `iac` until it was allowed to run outside it. Follow the plugin steps above, then check each client as described below.
 
 - **Node and PATH.** Hooks and MCP servers run bare `node`. Apps opened from Finder or the
   Dock may not see a Node that your shell profile adds (nvm, fnm, Volta or Homebrew's
@@ -264,7 +266,7 @@ tool behaves the same way.
 
 ## Upgrade and automatic-delivery limits
 
-Version is 0.4.11; the package is private and is not published to npm.
+Version is 0.4.12; the package is private and is not published to npm.
 Close Codex before upgrading. This has not been tested on every Codex build;
 closing it does not guarantee nothing uses the old cache, and there is no
 tested rollback. In Antigravity, update `~/.gemini/config/plugins/inter-agent-comms`:

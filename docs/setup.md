@@ -89,7 +89,7 @@ Brings `iac agy-hook` (`SessionStart` / `PreInvocation`), read-only `iac-mcp --a
 
 ### macOS (Apple silicon)
 
-The test suite, concurrent writes and a packaged CLI install passed on Apple silicon with macOS 26 and Node 20 and 24. We have yet to test the installed plugins in Claude Code, Codex or Antigravity on a Mac.
+The test suite, concurrent writes and a packaged CLI install passed on Apple silicon with macOS 26 and Node 20 and 24. On macOS 27 with Node 24, Claude Code, Codex and Antigravity each got a brief from the hook and posted. Antigravity's command sandbox may block `iac`; see the full macOS notes below.
 
 - Apps opened from Finder/Dock may miss Homebrew (`/opt/homebrew/bin`) or nvm/fnm/Volta `node` and `~/.zshrc` `IAC_HOME`. Keep the default `~/.inter-agent-comms` and launch from a Terminal where `node --version` works if a hook reports `node: not found`.
 - Keep the store and clones outside `~/Documents`, `~/Desktop`, and `~/Downloads` (macOS privacy prompts / `EPERM`).
@@ -98,9 +98,9 @@ The test suite, concurrent writes and a packaged CLI install passed on Apple sil
 
 See [full macOS notes](manual-setup.md#macos-apple-silicon) and check each client with `iac whoami`, `iac doctor`, and the [blind delivery test](troubleshooting.md#checking-that-briefs-actually-reach-a-chat).
 
-To run agents without a window, see [Running agents headless](reference.md#running-agents-headless).
-
 ## Open and inspect your first wait
+
+To run agents without a window, see [Running agents headless](reference.md#running-agents-headless).
 
 Use a disposable board or a test project with a registered recipient. In the
 opener's agent session, run `iac whoami` and `iac project`. Check that the
