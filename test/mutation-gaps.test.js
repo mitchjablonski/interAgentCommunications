@@ -105,6 +105,7 @@ test('A11: awaitOnMe returns the oldest qualifying wait first', async () => {
   const agora = {
     now: () => Date.parse('2026-01-03T00:00:00.000Z'),
     snapshot: (fn) => fn(),
+    unreadLocked: (waits) => waits,
     threadWaitsOn: (id) => waitsById[id] || [],
     store: {
       threadsDir: '/tmp/unused',
