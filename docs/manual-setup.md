@@ -169,9 +169,10 @@ read-only mode does not rely on client-name heuristics or runtime markers.
 
 ## macOS (Apple silicon)
 
-This covers one Mac, one macOS user and one local store. The test suite, concurrent
-writers and a packed install pass on macOS 26 on Apple silicon with Node 24. **Not yet
-tested on a Mac:** Node 20, and `iac` inside Claude Code, Codex or Antigravity. Follow the
+Use one local store under one macOS account on the same Mac. On Apple silicon with
+macOS 26, the suite, concurrent writes and a packaged CLI install passed with both
+Node 20 and Node 24. The hook tests use simulated client input. We have yet to test
+the installed plugins in Claude Code, Codex or Antigravity on a Mac. Follow the
 plugin steps above, then check each client as described below.
 
 - **Node and PATH.** Hooks and MCP servers run bare `node`. Apps opened from Finder or the

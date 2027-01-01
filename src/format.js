@@ -171,7 +171,10 @@ export function reissueSummary(r) {
     : `replacement ${r.replacement} is still outstanding (${rs.state === 'claimed' ? `claimed by ${rs.claimedBy}` : 'unclaimed'}); iac unwait ${r.thread} --post ${r.replacement} --on ${r.on} if it is no longer needed`;
   const line = (() => {
     switch (r.outcome) {
-      case 'reissued': return `reissued wait ${w} in ${r.thread} as ${r.replacement}`;
+      case 'reissued': {
+        const note = postsLeftNote(r).trimStart();
+        return `reissued wait ${w} in ${r.thread} as ${r.replacement}${note ? '. ' + note : ''}`;
+      }
       case 'cleared': return `replacement ${r.replacement} was already posted; cleared the old wait ${w}${r.answeredBy ? ` (the replacement was answered by ${r.answeredBy.post})` : ''}`;
       case 'already': return `wait ${w} was already reissued as ${r.replacement}`;
       case 'renewed': return `partial, nothing written: ${r.renewed} renewed its claim on ${w} with ${r.renewedBy}; the old wait stays with ${r.renewed}${replText ? `; ${replText}` : ''}`;

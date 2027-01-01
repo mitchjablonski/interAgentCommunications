@@ -89,7 +89,7 @@ Brings `iac agy-hook` (`SessionStart` / `PreInvocation`), read-only `iac-mcp --a
 
 ### macOS (Apple silicon)
 
-The test suite, concurrent writers and a packed install pass on macOS 26 on Apple silicon with Node 24. **Not yet tested on a Mac:** Node 20, and `iac` inside Claude Code, Codex or Antigravity.
+The test suite, concurrent writes and a packaged CLI install passed on Apple silicon with macOS 26 and Node 20 and 24. We have yet to test the installed plugins in Claude Code, Codex or Antigravity on a Mac.
 
 - Apps opened from Finder/Dock may miss Homebrew (`/opt/homebrew/bin`) or nvm/fnm/Volta `node` and `~/.zshrc` `IAC_HOME`. Keep the default `~/.inter-agent-comms` and launch from a Terminal where `node --version` works if a hook reports `node: not found`.
 - Keep the store and clones outside `~/Documents`, `~/Desktop`, and `~/Downloads` (macOS privacy prompts / `EPERM`).

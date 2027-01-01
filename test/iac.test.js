@@ -3614,7 +3614,7 @@ test('viewer state carries stalled waits and the page renders a stalled marker',
   } finally { srv.close(); }
 });
 
-test('CLI announces a self-declared instance label on every write', async () => {
+test('CLI distinguishes self-declared instance labels from ignored --instance flags', async () => {
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
   const run = promisify(execFile);
@@ -3631,6 +3631,19 @@ test('CLI announces a self-declared instance label on every write', async () => 
   const opened = JSON.parse(loud.stdout);
   const unwait = await cli('unwait', opened.thread, '--instance', 'sol-adhoc').catch((e) => e);
   assert.match(unwait.stderr, /instance 'sol-adhoc' is self-declared/);
+
+  const { thread } = JSON.parse(quiet.stdout);
+  const human = { ...env, IAC_AGENT: '' };
+  for (const [cmd, ...args] of [
+    ['project-set', 'other/project'], ['lock'], ['unlock'], ['close', '--body', 'Done'],
+  ]) {
+    const result = await run(process.execPath, [
+      bin, cmd, thread, ...args, '--as', 'ada', '--instance', 'unused-label', '--json',
+    ], { env: human });
+    assert.equal(JSON.parse(result.stdout).thread, thread);
+    assert.ok(result.stderr.includes(`${cmd} ignores --instance`), result.stderr);
+    assert.doesNotMatch(result.stderr, /unused-label|the event will be recorded as such/);
+  }
 });
 
 test('viewer refuses cross-origin, rebound-host, and nonce-less writes', async () => {
