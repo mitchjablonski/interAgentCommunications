@@ -2053,8 +2053,8 @@ export class Agora {
     }
     const scopedThreads = this.threads().filter((s) => !project || s.project === project || (includeGlobal && s.project === 'global') || (instance && s.openerInstance === instance));
     const scopedIds = new Set(scopedThreads.map((s) => s.id));
-    const claimedByAnother = new Set(this.waitingBoard({ on: agent, includeStale: false })
-      .filter((w) => scopedIds.has(w.thread))
+    const onMe = this.waitingBoard({ on: agent, includeStale: false }).filter((w) => scopedIds.has(w.thread));
+    const claimedByAnother = new Set(onMe
       .filter((w) => w.claimedBy && instance && w.claimedBy !== instance).map((w) => w.thread));
     // Seen-marks are per instance and only mark-read writes them (brief never does), so a new
     // session has none and would see every retained mention as new: days old, long closed.
@@ -2080,6 +2080,8 @@ export class Agora {
     if (markRead && seenReadable) {
       const now = this.ts();
       for (const it of items) seen[it.thread] = now;
+      // a locked thread's wait on me is listed above the items, and only this mark takes it off (unreadLocked)
+      for (const w of onMe) if (w.locked && (!w.claimedBy || !instance || w.claimedBy === instance)) seen[w.thread] = now;
       this.store.saveSeen(subject, seen);
     }
     return items;
@@ -2162,6 +2164,17 @@ export class Agora {
     return includeStale ? this._withStaleClaims(states, waits, staleFor) : waits;
   }
 
+  /**
+   * `waits` on `agent` without those it can do nothing more about: a wait in a locked thread can be
+   * neither answered nor acked there, so it counts only until this instance marks the thread read
+   * (inbox --mark-read). Derived from the seen-marks, so an unlock makes it count again. Read-only.
+   */
+  unreadLocked(waits, { agent, instance } = {}) {
+    if (!waits.some((w) => w.locked && w.on === agent)) return waits;
+    const seen = this.store.seen(instance || agent);
+    return waits.filter((w) => !(w.locked && w.on === agent && Object.hasOwn(seen, w.thread) && Date.parse(w.since) <= Date.parse(seen[w.thread])));
+  }
+
   /** waitingBoard over the given derived states (the caller picks them; closed ones included if passed). */
   _waitBoard(states, { on, includeExpired = false, alsoFrom } = {}) {
     const ttlMs = this._waitTtlMs();
@@ -2181,8 +2194,7 @@ export class Agora {
         // Unclaimed for stallHours: no session of that family has posted in the thread since,
         // so probably none is running in that project. Derived, like expiry; never written.
         const stalled = stallMs > 0 && !w.acked && !w.claimedBy && !expired && age > stallMs && regEntry(reg, w.on)?.role !== 'human';
-        // A locked thread takes no reply or ack from an agent, so the wait cannot be met there.
-        // Derived, so an unlock makes it count again. The human can still post in a locked thread.
+        // A locked thread takes no reply or ack from an agent (see unreadLocked). The human can still post there.
         const locked = s.locked && regEntry(reg, w.on)?.role !== 'human';
         out.push({ ...w, expired, stalled, ...(locked ? { locked } : {}), ageHours: Math.round(age / 360_000) / 10 });
       }

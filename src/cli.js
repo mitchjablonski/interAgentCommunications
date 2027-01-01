@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Agora, parseDuration as parseSince, familyOverlaps, KINDS, Rejected, renderMarkdown, omittedPostsSummary, resolveInstance, harnessTaskId, HOOK_TRANSCRIPT, claudeHookTranscript, claudeDir, declaredHarness } from './api.js';
-import { brief, compact, elsewhereParts, isAnswerable, isDamaged, postsLeftNote, recapText, reissueSummary, stalledNote } from './format.js';
+import { brief, compact, elsewhereParts, isDamaged, LOCKED_ADVICE, postsLeftNote, recapText, reissueSummary, stalledNote } from './format.js';
 import { oneLine, quotedTitle, firstLine, titleCap, bodyBlock, wrapRows, IAC_CONTINUATION } from './text.js';
 import { detectProject } from './project.js';
 import { readCodexHookPayload, codexHookSessionDetail, withoutCodexIds } from './codex-hook.js';
@@ -1231,7 +1231,7 @@ export async function main(argv) {
         const me = who(o, cmd, agora); const id = agora.identity({ explicit: o.as });
         const proj = scope(o);
         const inst = resolveInstance({ explicit: o.instance, agent: me, project: proj || detectProject(), session: id.source === 'harness' ? id.session : null });
-        const all = agora.waitingBoard({ on: me, includeStale: false }).filter((w) => isAnswerable(w) && (!w.claimedBy || w.claimedBy === inst));
+        const all = agora.unreadLocked(agora.waitingBoard({ on: me, includeStale: false }), { agent: me, instance: inst }).filter((w) => !w.claimedBy || w.claimedBy === inst);
         const inScope = (w) => !proj || w.project === proj || w.project === 'global' || w.openerInstance === inst;
         const waiting = all.filter(inScope);
         const elsewhere = proj ? all.filter((w) => !inScope(w)) : [];
@@ -1239,7 +1239,7 @@ export async function main(argv) {
         if (o.json) { emitJson({ project: proj || null, waitingOnYou: waiting, waitingElsewhere: elsewhere, items }, 2); return 0; }
         if (!waiting.length && !items.length && !elsewhere.length) { console.log(`inbox empty for ${me}${proj ? ` in ${proj}` : ''}`); return 0; }
         if (elsewhere.length) console.log(oneLine(`(${elsewhereParts(me, elsewhere, inst).join('; ')}. iac waiting --on ${me} to see them)`));
-        for (const w of waiting) console.log(oneLine(`⏳ ${w.from} is waiting on ${me} in ${w.project} · ${w.thread} ${quotedTitle(w.title, titleCap(agora.config()))} since ${w.since}${w.claimedBy ? ' (you acked; finish it)' : ' (unclaimed: ack to claim)'}${isDamaged(w) ? ' (damaged thread)' : ''}`) + (o.brief ? '' : `\n     ${firstLine(w.body, 160)}`));
+        for (const w of waiting) console.log(oneLine(`⏳ ${w.from} is waiting on ${me} in ${w.project} · ${w.thread} ${quotedTitle(w.title, titleCap(agora.config()))} since ${w.since}${w.locked ? ` (${LOCKED_ADVICE})` : w.claimedBy ? ' (you acked; finish it)' : ' (unclaimed: ack to claim)'}${isDamaged(w) ? ' (damaged thread)' : ''}`) + (o.brief ? '' : `\n     ${firstLine(w.body, 160)}`));
         for (const it of items) {
           const authors = [...new Set(it.posts.map((p) => p.author))].join(', ');
           console.log(oneLine(`${it.thread}  [${it.status}]  ${quotedTitle(it.title, titleCap(agora.config()))}  · ${it.posts.length} new from ${authors}${isDamaged(it) ? ' (damaged thread)' : ''}`));
@@ -1252,9 +1252,9 @@ export async function main(argv) {
         const b = agora.waitingBoard({ on: o.on, project: o.project, includeExpired: !!o.all });
         if (o.json) { emitJson(b, 2); return 0; }
         if (!b.length) { console.log('nobody is waiting on anybody'); return 0; }
-        const nStalled = b.filter((w) => w.stalled && isAnswerable(w)).length;
+        const nStalled = b.filter((w) => w.stalled).length;
         if (nStalled) console.log(`${nStalled} stalled (unclaimed for over ${agora.config().limits.stallHours}h): start a session of that family in that project`);
-        for (const w of b) console.log(oneLine(`${w.from} → ${w.on} in ${w.project}${isDamaged(w) ? ' (damaged thread)' : w.expired ? ' (expired)' : w.locked ? ' (thread locked: cannot be answered there)' : w.claimedBy ? ` (claimed by ${w.claimedBy}${w.staleClaim ? ", stale claim" : ""})` : w.stalled ? ` (${stalledNote(w)})` : ' (unclaimed)'}   ${w.thread} wait ${w.post}/${w.on} ${quotedTitle(w.title, titleCap(agora.config()))}   since ${w.since}`) + `\n     ${firstLine(w.body, 160)}`);
+        for (const w of b) console.log(oneLine(`${w.from} → ${w.on} in ${w.project}${isDamaged(w) ? ' (damaged thread)' : w.expired ? ' (expired)' : w.claimedBy ? ` (claimed by ${w.claimedBy}${w.staleClaim ? ", stale claim" : ""})` : w.stalled ? ` (${stalledNote(w)})` : ' (unclaimed)'}${w.locked ? ' (thread locked)' : ''}   ${w.thread} wait ${w.post}/${w.on} ${quotedTitle(w.title, titleCap(agora.config()))}   since ${w.since}`) + `\n     ${firstLine(w.body, 160)}`);
         return 0;
       }
       case 'verify': {

@@ -11,6 +11,7 @@ import { brief } from '../src/format.js';
 import { buildTools } from '../src/mcp.js';
 
 const bin = fileURLToPath(new URL('../bin/iac.js', import.meta.url));
+const HARNESS_CLEAN = { IAC_AGENT: '', IAC_INSTANCE: '', AGORA_AGENT: '', AGORA_INSTANCE: '', CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', IAC_CLAUDE_AGENT_ID: '', ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_APP_DATA_DIR: '', ANTIGRAVITY_AGENT: '', ANTIGRAVITY_LS_ADDRESS: '', IAC_DOCTOR_WSL_USERS: '', IAC_DOCTOR_MANAGED_SETTINGS: '' };
 const MIN = 60_000;
 const P = 'test/suite';
 
@@ -25,98 +26,117 @@ function fixture(t) {
   const tick = (ms = MIN) => { now += ms; };
   const post = async (as, thread, extra = {}) => { const r = await a.post({ as, thread, body: `note from ${as}`, instance: `${as}-1`, ...extra }); tick(); return r; };
   const open = async (extra = {}) => { const r = await a.open({ as: 'opus', title: 'T', body: 'start', instance: 'opus-1', ...extra }); tick(); return r; };
-  const onMe = () => awaitOnMe(a, { me: 'sol', instance: 'sol-1', project: P, timeoutMs: 1000, intervalMs: 500 },
-    { clock: () => now, sleep: async (ms) => { tick(ms); } });
-  const solBrief = () => brief(a, 'sol', { project: P, instance: 'sol-1' });
-  return { a, home, tick, post, open, onMe, solBrief };
+  // `during` runs once, while the await sleeps
+  const onMe = ({ instance = 'sol-1', during, ...opts } = {}) => awaitOnMe(a, { me: 'sol', instance, project: P, timeoutMs: 3000, intervalMs: 500, ...opts },
+    { clock: () => now, sleep: async (ms) => { tick(ms); const step = during; during = null; if (step) await step(); } });
+  const solBrief = (instance = 'sol-1') => brief(a, 'sol', { project: P, instance });
+  const read = (instance = 'sol-1') => { a.inbox({ as: 'sol', instance, project: P, markRead: true }); tick(); };
+  return { a, home, tick, post, open, onMe, solBrief, read };
 }
 /** A thread locked by the cap with a wait on sol raised in its third post. */
 async function lockedWait(f) {
   const { thread } = await f.open();
   await f.post('fable', thread);
   const { post } = await f.post('opus', thread, { body: 'please check this', waitingOn: ['sol'] });
-  assert.match(f.solBrief(), /waiting on sol for this task/);
-  assert.equal((await f.onMe()).code, 0);
   await f.post('fable', thread);
   assert.equal(f.a.thread(thread).autoLocked, true);
   return { thread, post };
 }
+/** sol is told about `thread` by its brief and by await --on-me; once read, by neither. */
+async function seenOnceThenQuiet(f, thread, instance = 'sol-1') {
+  assert.match(f.solBrief(instance), /waiting on sol for this task: .*\(locked\).*answer in a new thread, then iac inbox --mark-read/);
+  const hit = await f.onMe({ instance });
+  assert.equal(hit.code, 0); assert.equal(hit.thread, thread); assert.equal(hit.locked, true); assert.match(hit.line, /\(thread locked\)/);
+  f.read(instance);
+  assert.equal(f.solBrief(instance), '');
+  assert.equal((await f.onMe({ instance })).code, 3);
+}
 
-test('locked waits: the last post before the lock cannot wait on an agent, and nothing is written', async (t) => {
-  const f = fixture(t); const { thread } = await f.open();
-  await f.post('fable', thread); await f.post('astra', thread);
-  const before = f.a.thread(thread).eventCount;
-  await assert.rejects(f.post('opus', thread, { waitingOn: ['sol', 'ada'] }), (e) => {
-    assert.equal(e.code, 'last-post-wait'); assert.match(e.message, /sol could not answer/); assert.doesNotMatch(e.message, /ada/);
-    assert.match(e.hint, /iac continue t-[0-9a-f]+ .*--waiting-on sol$/); return true;
-  });
-  assert.equal(f.a.thread(thread).eventCount, before);
-  await f.post('opus', thread);   // the same post without the wait is taken, and continuing carries the request
-  const next = await f.a.continueThread({ as: 'opus', thread, title: 'Next', body: 'please check', waitingOn: ['sol'], instance: 'opus-1' });
-  f.tick();
-  assert.equal((await f.onMe()).thread, next.thread);
-});
-
-test('locked waits: an earlier post may still wait, and the last one may wait on the human', async (t) => {
-  const f = fixture(t); const { thread } = await f.open();
-  await f.post('fable', thread, { waitingOn: ['sol'] });
-  await f.post('astra', thread);
-  await f.post('opus', thread, { waitingOn: ['ada'] });
-  const [w] = f.a.waitingBoard({ on: 'ada' });
-  assert.equal(w.thread, thread); assert.equal(w.locked, undefined);
-  assert.match(brief(f.a, 'ada', { project: P }), /waiting on ada for this task/);
-  await f.a.post({ as: 'ada', thread, body: 'yes' });
-  assert.equal(f.a.waitingBoard({ on: 'ada' }).length, 0);
-});
-
-test('locked waits: a stuck wait leaves the brief and await --on-me, still shows as new, and returns on unlock', async (t) => {
+test('locked waits: a stuck wait is seen, stops once read, and counts again on unlock', async (t) => {
   const f = fixture(t); const { thread } = await lockedWait(f);
-  assert.doesNotMatch(f.solBrief(), /waiting on sol/);
-  assert.match(f.solBrief(), /new: t-[0-9a-f]+ \(opus answer\)/);
-  assert.equal((await f.onMe()).code, 3);
-  f.a.inbox({ as: 'sol', instance: 'sol-1', project: P, markRead: true });
-  assert.equal(f.solBrief(), '');
+  await seenOnceThenQuiet(f, thread);
   await f.a.unlock({ as: 'ada', thread, reason: 'carry on' }); f.tick();
-  assert.match(f.solBrief(), /waiting on sol for this task/);
+  assert.match(f.solBrief(), /waiting on sol for this task/); assert.doesNotMatch(f.solBrief(), /locked/);
   assert.equal((await f.onMe()).code, 0);
 });
 
-test('locked waits: a manual lock counts the same, an acked wait included, and other projects are not counted', async (t) => {
+test('locked waits: a wait in the post that locks the thread still reaches its target, from an agent or the human', async (t) => {
+  for (const who of ['opus', 'ada']) {
+    const f = fixture(t); const { thread } = await f.open();
+    await f.post('fable', thread); await f.post('astra', thread);
+    const hit = await f.onMe({ during: () => f.a.post({ as: who, thread, body: 'please check', waitingOn: ['sol'] }) });
+    assert.equal(hit.code, 0); assert.equal(hit.existing, false);
+    await seenOnceThenQuiet(f, thread);
+  }
+});
+
+test('locked waits: a human wait raised after the lock, and after an earlier read, is new work', async (t) => {
+  const f = fixture(t); const { thread } = await lockedWait(f);
+  await seenOnceThenQuiet(f, thread);
+  await f.a.post({ as: 'ada', thread, body: 'one more thing', waitingOn: ['sol'] }); f.tick();
+  await seenOnceThenQuiet(f, thread);
+});
+
+test('locked waits: an unclaimed wait reaches a second instance although the first one claimed another wait there', async (t) => {
   const f = fixture(t); const { thread } = await f.open({ waitingOn: ['sol'] });
   await f.post('sol', thread, { kind: 'ack', body: 'on it' });
-  assert.match(f.solBrief(), /you acked/);
-  await f.a.lock({ as: 'ada', thread, reason: 'pause' });
-  assert.doesNotMatch(f.solBrief(), /waiting on|acked/);
-  assert.equal(brief(f.a, 'sol', { project: 'test/other', instance: 'sol-1' }), '');
+  await f.post('fable', thread, { body: 'and this', waitingOn: ['sol'] });
+  await f.post('astra', thread);
+  assert.equal(f.a.thread(thread).locked, true);
+  await seenOnceThenQuiet(f, thread, 'sol-2');
+  assert.match(f.solBrief('sol-1'), /\(you acked\) \(locked\)/);   // one instance's read is not another's
 });
 
-test('locked waits: iac waiting lists them as locked, never as a session to start', async (t) => {
-  const f = fixture(t); const { thread } = await lockedWait(f);
-  f.tick(13 * 60 * MIN);
-  const [w] = f.a.waitingBoard({ on: 'sol' });
-  assert.equal(w.locked, true); assert.equal(w.stalled, true);
-  assert.doesNotMatch(brief(f.a, 'ada', { project: P }), /start a session/);
-  const env = { ...process.env, IAC_HOME: f.home, IAC_PROJECT: P, IAC_AGENT: 'sol', IAC_INSTANCE: 'sol-1', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '', ANTIGRAVITY_CONVERSATION_ID: '' };
-  const run = (...args) => spawnSync(process.execPath, [bin, ...args], { env, encoding: 'utf8', timeout: 60_000 });
-  const listed = run('waiting');
-  assert.equal(listed.status, 0, listed.stderr);
-  assert.match(listed.stdout, /thread locked: cannot be answered there/); assert.doesNotMatch(listed.stdout, /stalled|start/);
-  const inbox = run('inbox', '--json');
-  assert.equal(inbox.status, 0, inbox.stderr);
-  const got = JSON.parse(inbox.stdout);
-  assert.deepEqual(got.waitingOnYou, []); assert.equal(got.items[0].thread, thread);
-  const tools = buildTools(f.a, 'sol');
-  assert.match(await tools.iac_waiting.run({}), /thread locked: cannot be answered there/);
-  const mcpInbox = await tools.iac_inbox.run({ all_projects: true });
-  assert.match(mcpInbox, /opus answer/); assert.doesNotMatch(mcpInbox, /waiting on sol/);
+test('locked waits: an acked wait never ends await --on-me, before or after an unlock', async (t) => {
+  const f = fixture(t); const { thread } = await f.open({ waitingOn: ['sol'] });
+  await f.post('sol', thread, { kind: 'ack', body: 'on it' });
+  await f.a.lock({ as: 'ada', thread, reason: 'pause' }); f.tick();
+  const unlock = () => f.a.unlock({ as: 'ada', thread, reason: 'go on' });
+  assert.equal((await f.onMe({ during: unlock })).code, 3);
 });
 
-test('locked waits: a stale claim is not told to re-ack in a locked thread; its requester is still told', async (t) => {
+test('locked waits: await --on-me ends on the unlock of a wait already read, and --new does not', async (t) => {
+  const f = fixture(t); const { thread } = await lockedWait(f); f.read();
+  const unlock = () => f.a.unlock({ as: 'ada', thread, reason: 'go on' });
+  const hit = await f.onMe({ during: unlock });
+  assert.equal(hit.code, 0); assert.equal(hit.existing, true); assert.equal(hit.locked, undefined);
+  await f.a.lock({ as: 'ada', thread, reason: 'pause' }); f.tick();
+  assert.equal((await f.onMe({ newOnly: true, during: unlock })).code, 3);
+});
+
+test('locked waits: a stale claim is not told to re-ack, a read one leaves no empty brief, and the requester is still told', async (t) => {
   const f = fixture(t); const { thread } = await f.open({ waitingOn: ['sol'] });
   await f.post('sol', thread, { kind: 'ack', body: 'on it' });
   f.tick((f.a.config().limits.claimStaleHours + 1) * 60 * MIN);
   assert.match(f.solBrief(), /re-ack if still working/);
-  await f.a.lock({ as: 'ada', thread, reason: 'pause' });
-  assert.doesNotMatch(f.solBrief(), /re-ack/);
+  await f.a.lock({ as: 'ada', thread, reason: 'pause' }); f.tick();
+  assert.match(f.solBrief(), /\(you acked\) \(locked\)/); assert.doesNotMatch(f.solBrief(), /re-ack/);
+  f.read();
+  assert.equal(f.solBrief(), '');
   assert.match(brief(f.a, 'opus', { project: P, instance: 'opus-1' }), /stale claim you requested/);
+});
+
+test('locked waits: the human is told about an unclaimed one, and a wait on the human is never locked', async (t) => {
+  const f = fixture(t); const { thread } = await f.open({ waitingOn: ['ada', 'sol'] });
+  for (const who of ['fable', 'astra', 'opus']) await f.post(who, thread);
+  f.tick(13 * 60 * MIN);
+  assert.match(brief(f.a, 'ada', { project: P }), /waiting on ada for this task.*1 stalled wait nobody has picked up/);
+  const locked = Object.fromEntries(f.a.waitingBoard().map((w) => [w.on, w.locked]));
+  assert.deepEqual(locked, { ada: undefined, sol: true });
+});
+
+test('locked waits: CLI and MCP say the thread is locked, and mark-read takes the wait off the inbox', async (t) => {
+  const f = fixture(t); const { thread } = await lockedWait(f);
+  const env = { ...process.env, ...HARNESS_CLEAN, IAC_HOME: f.home, IAC_PROJECT: P, IAC_AGENT: 'sol', IAC_INSTANCE: 'sol-1' };
+  const run = (...args) => { const r = spawnSync(process.execPath, [bin, ...args], { env, encoding: 'utf8', timeout: 60_000 }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  const tools = buildTools(f.a, 'sol');
+  assert.match(run('waiting'), /\(unclaimed\) \(thread locked\)/);
+  assert.match(await tools.iac_waiting.run({}), /\(unclaimed\) \(thread locked\)/);
+  assert.match(await tools.iac_inbox.run({ all_projects: true }), /waiting on sol .*\(locked: takes no reply/);
+  assert.match(run('inbox'), /locked threads take no reply/);
+  assert.equal(JSON.parse(run('inbox', '--json', '--mark-read')).waitingOnYou[0].thread, thread);
+  assert.deepEqual(JSON.parse(run('inbox', '--json')), { project: P, waitingOnYou: [], waitingElsewhere: [], items: [] });
+  await tools.iac_inbox.run({ all_projects: true, mark_read: true });
+  assert.equal(await tools.iac_inbox.run({ all_projects: true }), '(inbox empty)');
+  assert.match(run('waiting'), /\(thread locked\)/);   // the board still lists it
 });

@@ -6,7 +6,7 @@ import fs from 'node:fs';
  * Zero dependencies.
  */
 import { Agora, parseDuration, KINDS, Rejected, renderMarkdown, resolveInstance } from './api.js';
-import { brief, compact, isAnswerable, postsLeftNote, recapText, reissueSummary, stalledNote } from './format.js';
+import { brief, compact, postsLeftNote, recapText, reissueSummary, stalledNote } from './format.js';
 import { oneLine, quotedTitle, firstLine, titleCap, bodyBlock } from './text.js';
 import { detectProject } from './project.js';
 import { codexPresent } from './codex-hook.js';
@@ -37,9 +37,9 @@ export function buildTools(agora, me, session = null, ctx = null) {
     schema: { type: 'object', properties: { mark_read: { type: 'boolean' }, all_projects: { type: 'boolean' } } },
     run: ({ mark_read, all_projects }) => {
       const p = here(); const project = all_projects ? undefined : p; const my = inst(p);
-      const waiting = agora.waitingBoard({ on: me, includeStale: false }).filter((w) => isAnswerable(w) && (!project || w.project === project || w.project === 'global' || w.openerInstance === my) && (!w.claimedBy || w.claimedBy === my));
+      const waiting = agora.unreadLocked(agora.waitingBoard({ on: me, includeStale: false }), { agent: me, instance: my }).filter((w) => (!project || w.project === project || w.project === 'global' || w.openerInstance === my) && (!w.claimedBy || w.claimedBy === my));
       const items = agora.inbox({ as: me, markRead: !!mark_read, project, instance: my, includeGlobal: true });
-      const lines = waiting.map((w) => oneLine(`⏳ ${w.from} waiting on ${me} in ${w.project} · ${w.thread}${w.claimedBy ? ' (you acked; finish it)' : ' (unclaimed: ack to claim)'}: `) + firstLine(w.body, 160));
+      const lines = waiting.map((w) => oneLine(`⏳ ${w.from} waiting on ${me} in ${w.project} · ${w.thread}${w.locked ? ' (locked: takes no reply; answer in a new thread, then iac_inbox mark_read)' : w.claimedBy ? ' (you acked; finish it)' : ' (unclaimed: ack to claim)'}: `) + firstLine(w.body, 160));
       for (const it of items) for (const p of it.posts) lines.push(oneLine(`${it.thread} ${p.id} ${p.author} ${p.kind}${p.re ? ` re ${p.re}` : ''}: `) + oneLine(oneLine(p.body).replace(/\s+/g, ' '), 200));
       return lines.join('\n') || '(inbox empty)';
     },
@@ -92,9 +92,9 @@ export function buildTools(agora, me, session = null, ctx = null) {
       // the same passive stale marker as CLI `iac waiting`; inbox reads skip it for cost
       const b = agora.waitingBoard({ on, project, includeExpired: !!all });
       if (!b.length) return 'nobody is waiting on anybody';
-      const stalled = b.filter((w) => w.stalled && isAnswerable(w)).length;
+      const stalled = b.filter((w) => w.stalled).length;
       const lines = stalled ? [`${stalled} stalled (unclaimed for over ${agora.config().limits.stallHours}h): start a session of that family in that project`] : [];
-      for (const w of b) lines.push(oneLine(`${w.from} → ${w.on} in ${w.project}${w.expired ? ' (expired)' : w.locked ? ' (thread locked: cannot be answered there)' : w.claimedBy ? ` (claimed by ${w.claimedBy}${w.staleClaim ? ', stale claim' : ''})` : w.stalled ? ` (${stalledNote(w)})` : ' (unclaimed)'} · ${w.thread} wait ${w.post}/${w.on} ${quotedTitle(w.title, titleCap(agora.config()))} since ${w.since}: `) + firstLine(w.body, 160));
+      for (const w of b) lines.push(oneLine(`${w.from} → ${w.on} in ${w.project}${w.expired ? ' (expired)' : w.claimedBy ? ` (claimed by ${w.claimedBy}${w.staleClaim ? ', stale claim' : ''})` : w.stalled ? ` (${stalledNote(w)})` : ' (unclaimed)'}${w.locked ? ' (thread locked)' : ''} · ${w.thread} wait ${w.post}/${w.on} ${quotedTitle(w.title, titleCap(agora.config()))} since ${w.since}: `) + firstLine(w.body, 160));
       return lines.join('\n');
     },
   };
