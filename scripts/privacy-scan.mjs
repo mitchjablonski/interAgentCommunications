@@ -628,7 +628,8 @@ function classifySigPayloadLine(sigBlock, sigLine) {
 }
 
 export function scanCommitMetadata(repo, sha, config) {
-  const raw = gitBuf(repo, ['cat-file', 'commit', sha]).toString('utf8');
+  const rawBuf = gitBuf(repo, ['cat-file', 'commit', sha]);
+  const raw = rawBuf.toString('utf8');
   const metaConfig = { ...config, allow: [] };
   const rs = rules(metaConfig).filter((r) => r.id !== 'high-entropy' && r.id !== 'issue-ref');
   const sigConfig = {
@@ -751,7 +752,50 @@ export function scanCommitMetadata(repo, sha, config) {
       recordHit(h.rule, i + 1, h.match, where);
     }
   });
+
+  // Pass 3: decode it here too. Git uses the system iconv, and the one in macOS 27 garbles longer
+  // ISO-2022-JP text, which hid matches from pass 2.
+  for (const { text, line, where } of decodeCommit(rawBuf)) {
+    for (const h of matchVariants(text, rs, { content: true })) {
+      if (seen.has(`${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`)) continue;
+      recordHit(h.rule, line, h.match, where);
+    }
+  }
   return hits;
+}
+
+/**
+ * A commit's author, committer and message lines, decoded from its `encoding` header without
+ * iconv. Empty when it has no such header, or none that Node knows. A commit can carry several
+ * headers, so each encoding named is tried, one at a time to keep memory use down.
+ */
+export function* decodeCommit(buf) {
+  const headers = []; const decoders = new Map();
+  let at = 0; let bodyLine = 0;
+  while (at < buf.length) {
+    const nl = buf.indexOf(10, at);
+    const end = nl < 0 ? buf.length : nl;
+    const bytes = buf.subarray(at, end > at && buf[end - 1] === 13 ? end - 1 : end);
+    at = end + 1;
+    if (!bytes.length) { bodyLine = headers.length + 2; break; }
+    headers.push(bytes);
+    const label = bytes.toString('latin1');
+    if (!label.startsWith('encoding ')) continue;
+    try { const d = new TextDecoder(label.slice(9).trim()); decoders.set(d.encoding, d); } catch { /* not one Node knows */ }
+  }
+  for (const d of decoders.values()) {
+    for (const [i, bytes] of headers.entries()) {
+      const rawLine = bytes.toString('latin1');
+      if (!/^(?:author|committer) /.test(rawLine)) continue;
+      const text = d.decode(bytes);
+      // The raw line must end properly too: decoding can drop stray bytes after the date.
+      const identity = / \d+ [+-]\d{4}$/.test(rawLine) && IDENTITY_LINE_RE.test(text);
+      yield { text, line: i + 1, where: identity ? 'commit-identity' : 'commit-header' };
+    }
+    if (!bodyLine) continue;
+    let line = bodyLine;
+    for (const text of d.decode(buf.subarray(at)).split(/\r?\n/)) yield { text, line: line++, where: 'commit' };
+  }
 }
 
 function scanCommitsAndTrees(repo, commits, tipSha, refLabel, config, { oidCache, scannedTrees, scannedMeta, allHits, staleSeen, binarySeen }) {
