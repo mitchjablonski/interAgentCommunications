@@ -11,6 +11,7 @@ import {
   parseTermsText,
   validateConfig,
   decode,
+  decodeCommit,
   normalize,
   termPattern,
   scanText,
@@ -899,6 +900,21 @@ test('real pre-push blocks M4 bypasses (URL push, ghost tracking ref, blob tag, 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('a commit message is decoded from its encoding header without the system iconv', () => {
+  // Full-width letters in ISO-2022-JP, longer than git's first conversion buffer.
+  const jis = (s) => Buffer.concat([Buffer.from([0x1b, 0x24, 0x42]), ...[...s].map((c) => Buffer.from([0x23, c.charCodeAt(0)])), Buffer.from([0x1b, 0x28, 0x42])]);
+  const commit = (encoding, body) => Buffer.concat([
+    Buffer.from('tree 0\nauthor '), jis('writer'), Buffer.from(` <w> 1 +0000\ncommitter C <c> 1 +0000\n${encoding}\n`), body]);
+  const word = 'orchid'.repeat(40);
+  const lines = decodeCommit(commit('encoding ISO-2022-JP\n', jis(word))).split('\n');
+  assert.equal(lines[0].normalize('NFKC'), 'writer <w> 1 +0000');
+  assert.equal(lines[1], 'C <c> 1 +0000');
+  assert.equal(lines[2].normalize('NFKC'), word);
+  // No header, or one Node does not know: nothing to add, and no error.
+  assert.equal(decodeCommit(commit('', jis(word))), '');
+  assert.equal(decodeCommit(commit('encoding no-such-encoding\n', jis(word))), '');
 });
 
 test('formatHits and --redact never echo matched terms or surrounding lines', () => {

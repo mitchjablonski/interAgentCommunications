@@ -628,7 +628,8 @@ function classifySigPayloadLine(sigBlock, sigLine) {
 }
 
 export function scanCommitMetadata(repo, sha, config) {
-  const raw = gitBuf(repo, ['cat-file', 'commit', sha]).toString('utf8');
+  const rawBuf = gitBuf(repo, ['cat-file', 'commit', sha]);
+  const raw = rawBuf.toString('utf8');
   const metaConfig = { ...config, allow: [] };
   const rs = rules(metaConfig).filter((r) => r.id !== 'high-entropy' && r.id !== 'issue-ref');
   const sigConfig = {
@@ -743,15 +744,37 @@ export function scanCommitMetadata(repo, sha, config) {
   // Known limit: commit bodies in encodings Git/iconv cannot cleanly convert or containing NUL bytes
   // (e.g. UTF-16/UTF-32/UTF-7/EBCDIC) are not decoded here (same limit as main).
   const decoded = gitBuf(repo, ['show', '-s', '--encoding=UTF-8', '--format=%an <%ae>%n%cn <%ce>%n%B', sha]).toString('utf8');
-  decoded.split(/\r?\n/).forEach((line, i) => {
-    const where = i < 2 ? 'commit-identity' : 'commit';
-    for (const h of matchVariants(line, rs, { content: true })) {
-      const key = `${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`;
-      if (seen.has(key)) continue;
-      recordHit(h.rule, i + 1, h.match, where);
-    }
-  });
+  // Pass 3: decode it here too. Git uses the system iconv, and the one in macOS 27 garbles longer
+  // ISO-2022-JP text, which hid matches from pass 2.
+  for (const text of [decoded, decodeCommit(rawBuf)]) {
+    text.split(/\r?\n/).forEach((line, i) => {
+      const where = i < 2 ? 'commit-identity' : 'commit';
+      for (const h of matchVariants(line, rs, { content: true })) {
+        const key = `${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`;
+        if (seen.has(key)) continue;
+        recordHit(h.rule, i + 1, h.match, where);
+      }
+    });
+  }
   return hits;
+}
+
+/**
+ * A commit's author, committer and message, one after the other, decoded from its `encoding`
+ * header without iconv. Empty when it has no such header or names an encoding Node doesn't know.
+ */
+export function decodeCommit(buf) {
+  const end = buf.indexOf('\n\n');
+  const head = end < 0 ? buf : buf.subarray(0, end);
+  const label = /^encoding (.+)$/m.exec(head.toString('latin1'))?.[1].trim();
+  if (!label) return '';
+  const decodeAs = (bytes) => new TextDecoder(label).decode(bytes);
+  try {
+    const headers = decodeAs(head);
+    const who = (re) => re.exec(headers)?.[1] ?? '';
+    const body = end < 0 ? '' : decodeAs(buf.subarray(end + 2));
+    return [who(/^author (.*)$/m), who(/^committer (.*)$/m), body].join('\n');
+  } catch { return ''; }
 }
 
 function scanCommitsAndTrees(repo, commits, tipSha, refLabel, config, { oidCache, scannedTrees, scannedMeta, allHits, staleSeen, binarySeen }) {
