@@ -1287,6 +1287,18 @@ test('walkthrough preview serves the synthetic board and deletes it on Ctrl+C', 
   }
 });
 
+test('a wait on an agent in a locked thread says why no answer can come there', async ({ page, board }) => {
+  await ready(page, board);
+  await expect(page.locator('.owes-line')).not.toContainText('locked');
+  await board.a.lock({ as: 'alex', thread: board.main, reason: 'pause' });
+  await refresh(page);
+  await expect(page.locator('.owes-line')).toContainText('The thread is locked: unlock it, or look for the answer in a new thread.');
+  await page.locator('#waiting summary').click();
+  const row = page.locator('#waiting .wait', { has: page.locator('[data-t="' + board.main + '"]') }).filter({ hasText: 'Next action: reviewer' });
+  await expect(row).toContainText('thread locked: unlock it, or look for the answer in a new thread');
+  await expect(page.locator('#waiting .wait').filter({ hasText: 'Next action: You (alex)' }).first()).not.toContainText('thread locked');
+});
+
 test('reply controls and next action stay visible in a very narrow short viewport', async ({ page, board }) => {
   // Reflow regression only. The operator still checks actual browser zoom.
   await page.setViewportSize({ width: 240, height: 180 });

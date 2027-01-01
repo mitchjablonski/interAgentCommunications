@@ -115,7 +115,7 @@ export async function awaitWait(agora, opts, { clock = () => performance.now(), 
     : result(4, 'gone', `${thread} is gone: no such thread in ${store.threadsDir}`));
   const ids = () => (wait ? { post: wait.post, on: wait.on } : {});
   const start = clock();
-  let lastKey = null; let view = null; let wait = null; let warned = 0;
+  let lastKey = null; let view = null; let wait = null; let warned = 0; let wasLocked = false;
   let suspect = null;   // { kind, line }: a problem seen once, ended on only if the next poll sees it too
   const trouble = (kind, line) => {
     if (suspect?.kind === kind) return result(1, kind, line, ids());
@@ -160,6 +160,10 @@ export async function awaitWait(agora, opts, { clock = () => performance.now(), 
         if ((r = trouble('vanished', `${thread}: the watched wait ${wait.post}/${wait.on} is no longer in the thread file; iac verify ${thread}`))) return r;
       }
       if (found) wait = found;
+      if (wait && !!wait.locked !== wasLocked) {
+        wasLocked = !!wait.locked;
+        if (wasLocked) note(`iac await: ${thread} is locked, so ${wait.on} cannot answer there; look for the answer in a new thread, or ask the human to unlock it`);
+      }
       if (wait && wait.unverifiedReplies > warned) {
         warned = wait.unverifiedReplies;
         note(`iac await: ${thread} has a reply from ${wait.on} that fails verification; it does not count (iac verify ${thread})`);
@@ -171,8 +175,8 @@ export async function awaitWait(agora, opts, { clock = () => performance.now(), 
       if (suspect || !wait) return result(1, suspect?.kind || 'error', suspect?.line || `${thread}: could not read the thread`, ids());
       // stalled and expired are time-derived: derive once more so the status is current
       try { const v = agora.awaitView(thread); const w = v?.waits.find((x) => x.post === wait.post && x.on === wait.on); if (w) wait = w; } catch { /* keep the last view */ }
-      return result(3, 'timeout', `${thread} ${wait.post} still waiting (${waitingStatus(wait)}) after ${fmtMs(timeoutMs)}`,
-        { post: wait.post, on: wait.on, waiting: waitingStatus(wait) });
+      return result(3, 'timeout', `${thread} ${wait.post} still waiting (${waitingStatus(wait)}${wait.locked ? ', thread locked' : ''}) after ${fmtMs(timeoutMs)}`,
+        { post: wait.post, on: wait.on, waiting: waitingStatus(wait), ...(wait.locked ? { locked: true } : {}) });
     }
     await sleep(Math.min(intervalMs, left), signal);
   }
