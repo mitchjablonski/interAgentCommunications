@@ -3,6 +3,7 @@ import './hook-receipt.test.js';
 import './brief-read.test.js';
 import './title-controls.test.js';
 import './await.test.js';
+import './locked-waits.test.js';
 import './recap.test.js';
 import './crypto.test.js';
 import './reissue.test.js';

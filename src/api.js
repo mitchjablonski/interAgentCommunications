@@ -2181,7 +2181,10 @@ export class Agora {
         // Unclaimed for stallHours: no session of that family has posted in the thread since,
         // so probably none is running in that project. Derived, like expiry; never written.
         const stalled = stallMs > 0 && !w.acked && !w.claimedBy && !expired && age > stallMs && regEntry(reg, w.on)?.role !== 'human';
-        out.push({ ...w, expired, stalled, ageHours: Math.round(age / 360_000) / 10 });
+        // A locked thread takes no reply or ack from an agent, so the wait cannot be met there.
+        // Derived, so an unlock makes it count again. The human can still post in a locked thread.
+        const locked = s.locked && regEntry(reg, w.on)?.role !== 'human';
+        out.push({ ...w, expired, stalled, ...(locked ? { locked } : {}), ageHours: Math.round(age / 360_000) / 10 });
       }
     }
     return out.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));

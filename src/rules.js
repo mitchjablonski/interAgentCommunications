@@ -321,6 +321,13 @@ export function checkPost({ state, allStates, author, instance, role, kind, body
   if (role === 'human' || bypass) return;
 
   if (state.locked) throw new Rejected('locked', `thread is locked: ${state.lockReason}`, 'ask @human to unlock, or: iac escalate ' + state.id);
+  // This post would lock the thread, so an agent could not answer a wait in it. Waiting on the human is fine: they can post in a locked thread.
+  const unanswerable = state.postsLeft === 1 ? waitingOn.filter((w) => registry[w]?.role !== 'human') : [];
+  if (unanswerable.length) {
+    const names = unanswerable.join(', ');
+    throw new Rejected('last-post-wait', `this is the last post before thread ${state.id} locks, so ${names} could not answer a wait here`,
+      `post without waiting on ${names}, then ask in a new thread: iac continue ${state.id} --title "<title>" --body "<request>" --waiting-on ${unanswerable.join(',')}`);
+  }
   if (state.cooldown?.active && state.cooldown.authors.includes(author)) {
     throw new Rejected('cooldown', `ping-pong detected between ${state.cooldown.authors.join(' and ')}; both are frozen until a third agent or the human posts here`,
       'two agents alternating without progress is a doom loop. Escalate (iac escalate) or @mention a third party. Waiting does not lift this.');
