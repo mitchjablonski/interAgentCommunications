@@ -906,19 +906,25 @@ test('a commit is decoded from its encoding header without the system iconv', ()
   // Full-width letters in ISO-2022-JP.
   const jis = (s) => Buffer.concat([Buffer.from([0x1b, 0x24, 0x42]), ...[...s].map((c) => Buffer.from([0x23, c.charCodeAt(0)])), Buffer.from([0x1b, 0x28, 0x42])]);
   const word = 'orchid'.repeat(40);
-  const read = (...parts) => decodeCommit(Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p) : p))))
-    .map(({ text, line, header }) => [text.normalize('NFKC'), line, header]);
+  const read = (...parts) => [...decodeCommit(Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p) : p))))]
+    .map(({ text, line, where }) => [text.normalize('NFKC'), line, where]);
   const top = ['tree 0\nauthor ', jis('writer'), ' <w> 1 +0000\ncommitter C <c> 1 +0000\n'];
-  const body = [[word, 6, false], ['end', 7, false]];
-  const expected = [['author writer <w> 1 +0000', 2, true], ['committer C <c> 1 +0000', 3, true], ...body];
+  const body = [[word, 6, 'commit'], ['end', 7, 'commit']];
+  const expected = [['author writer <w> 1 +0000', 2, 'commit-identity'], ['committer C <c> 1 +0000', 3, 'commit-identity'], ...body];
   const good = 'encoding ISO-2022-JP\n';
   assert.deepEqual(read(...top, good, '\n', jis(word), '\nend'), expected);
   // A Windows line ending before the message.
   assert.deepEqual(read(...top, 'encoding ISO-2022-JP\r\n', '\r\n', jis(word), '\r\nend'), expected);
   // An unknown, blank or decoy header does not hide the real one.
   for (const extra of ['encoding bogus\n', 'encoding  \n', 'gpgsig x\rencoding UTF-8\n']) {
-    assert.deepEqual(read(...top, extra, good, '\n', jis(word), '\nend').slice(2), body.map(([t, l, h]) => [t, l + 1, h]));
+    assert.deepEqual(read(...top, extra, good, '\n', jis(word), '\nend').slice(2), body.map(([t, l, w]) => [t, l + 1, w]));
   }
+  // Two real encodings that disagree: both are tried, one after the other.
+  const both = read(...top, 'encoding UTF-8\n', good, '\n', jis(word));
+  assert.equal(both.length, 6);
+  assert.deepEqual(both.at(-1), [word, 7, 'commit']);
+  // Bytes after the date that decoding drops still make the author line malformed.
+  assert.equal(read('author ', jis('writer'), ' <w> 1 +0000\x1b(B\n', good, '\n')[0][2], 'commit-header');
   // No header of its own, none that Node knows, or one only inside a signature: nothing to add.
   for (const only of ['', 'encoding no-such-encoding\n', 'gpgsig x\rencoding ISO-2022-JP\n', 'gpgsig x\n encoding ISO-2022-JP\n']) {
     assert.deepEqual(read(...top, only, '\n', jis(word)), []);
