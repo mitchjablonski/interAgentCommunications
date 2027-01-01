@@ -184,8 +184,12 @@ test('locked waits: CLI and MCP inbox mark only the waits they listed', async (t
   t.mock.method(Agora.prototype, 'inbox', function (o) { marked.push(o.shownWaits?.map((w) => w.thread)); return inbox.call(this, o); });
   await buildTools(f.a, 'sol').iac_inbox.run({ all_projects: true, mark_read: true });
   const { main } = await import('../src/cli.js');
-  const env = { ...process.env }; t.after(() => { process.env = env; });
-  process.env = { ...env, ...HARNESS_CLEAN };   // no session of the shell running the tests
+  // no session of the shell running the tests; other tests share this process, so put each one back
+  for (const [name, value] of Object.entries(HARNESS_CLEAN)) {
+    const was = process.env[name];
+    t.after(() => { if (was === undefined) delete process.env[name]; else process.env[name] = was; });
+    process.env[name] = value;
+  }
   t.mock.method(console, 'log', () => {});
   await main(['inbox', '--as', 'sol', '--home', f.home, '--project', P, '--instance', 'sol-9', '--mark-read']);
   assert.deepEqual(marked, [[thread], [thread]]);
