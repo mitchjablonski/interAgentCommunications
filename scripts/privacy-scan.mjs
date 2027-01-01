@@ -744,37 +744,54 @@ export function scanCommitMetadata(repo, sha, config) {
   // Known limit: commit bodies in encodings Git/iconv cannot cleanly convert or containing NUL bytes
   // (e.g. UTF-16/UTF-32/UTF-7/EBCDIC) are not decoded here (same limit as main).
   const decoded = gitBuf(repo, ['show', '-s', '--encoding=UTF-8', '--format=%an <%ae>%n%cn <%ce>%n%B', sha]).toString('utf8');
+  decoded.split(/\r?\n/).forEach((line, i) => {
+    const where = i < 2 ? 'commit-identity' : 'commit';
+    for (const h of matchVariants(line, rs, { content: true })) {
+      const key = `${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`;
+      if (seen.has(key)) continue;
+      recordHit(h.rule, i + 1, h.match, where);
+    }
+  });
+
   // Pass 3: decode it here too. Git uses the system iconv, and the one in macOS 27 garbles longer
   // ISO-2022-JP text, which hid matches from pass 2.
-  for (const text of [decoded, decodeCommit(rawBuf)]) {
-    text.split(/\r?\n/).forEach((line, i) => {
-      const where = i < 2 ? 'commit-identity' : 'commit';
-      for (const h of matchVariants(line, rs, { content: true })) {
-        const key = `${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`;
-        if (seen.has(key)) continue;
-        recordHit(h.rule, i + 1, h.match, where);
-      }
-    });
+  for (const { text, line, header } of decodeCommit(rawBuf)) {
+    const where = !header ? 'commit' : IDENTITY_LINE_RE.test(text) ? 'commit-identity' : 'commit-header';
+    for (const h of matchVariants(text, rs, { content: true })) {
+      if (seen.has(`${h.rule}\0${where}\0${normalize(h.match).toLowerCase()}`)) continue;
+      recordHit(h.rule, line, h.match, where);
+    }
   }
   return hits;
 }
 
 /**
- * A commit's author, committer and message, one after the other, decoded from its `encoding`
- * header without iconv. Empty when it has no such header or names an encoding Node doesn't know.
+ * A commit's author, committer and message lines, decoded from its `encoding` header without
+ * iconv. Empty when it has no such header, or none that Node knows. A commit can carry several
+ * headers, so each encoding named is tried.
  */
 export function decodeCommit(buf) {
-  const end = buf.indexOf('\n\n');
-  const head = end < 0 ? buf : buf.subarray(0, end);
-  const label = /^encoding (.+)$/m.exec(head.toString('latin1'))?.[1].trim();
-  if (!label) return '';
-  const decodeAs = (bytes) => new TextDecoder(label).decode(bytes);
-  try {
-    const headers = decodeAs(head);
-    const who = (re) => re.exec(headers)?.[1] ?? '';
-    const body = end < 0 ? '' : decodeAs(buf.subarray(end + 2));
-    return [who(/^author (.*)$/m), who(/^committer (.*)$/m), body].join('\n');
-  } catch { return ''; }
+  const headers = []; const decoders = new Map();
+  let at = 0; let bodyLine = 0;
+  while (at < buf.length) {
+    const nl = buf.indexOf(10, at);
+    const end = nl < 0 ? buf.length : nl;
+    const bytes = buf.subarray(at, end > at && buf[end - 1] === 13 ? end - 1 : end);
+    at = end + 1;
+    if (!bytes.length) { bodyLine = headers.length + 2; break; }
+    headers.push(bytes);
+    const label = bytes.toString('latin1');
+    if (!label.startsWith('encoding ')) continue;
+    try { const d = new TextDecoder(label.slice(9).trim()); decoders.set(d.encoding, d); } catch { /* not one Node knows */ }
+  }
+  const out = [];
+  for (const d of decoders.values()) {
+    headers.forEach((bytes, i) => {
+      if (/^(?:author|committer) /.test(bytes.toString('latin1'))) out.push({ text: d.decode(bytes), line: i + 1, header: true });
+    });
+    if (bodyLine) d.decode(buf.subarray(at)).split(/\r?\n/).forEach((text, i) => out.push({ text, line: bodyLine + i, header: false }));
+  }
+  return out;
 }
 
 function scanCommitsAndTrees(repo, commits, tipSha, refLabel, config, { oidCache, scannedTrees, scannedMeta, allHits, staleSeen, binarySeen }) {

@@ -902,19 +902,45 @@ test('real pre-push blocks M4 bypasses (URL push, ghost tracking ref, blob tag, 
   }
 });
 
-test('a commit message is decoded from its encoding header without the system iconv', () => {
-  // Full-width letters in ISO-2022-JP, longer than git's first conversion buffer.
+test('a commit is decoded from its encoding header without the system iconv', () => {
+  // Full-width letters in ISO-2022-JP.
   const jis = (s) => Buffer.concat([Buffer.from([0x1b, 0x24, 0x42]), ...[...s].map((c) => Buffer.from([0x23, c.charCodeAt(0)])), Buffer.from([0x1b, 0x28, 0x42])]);
-  const commit = (encoding, body) => Buffer.concat([
-    Buffer.from('tree 0\nauthor '), jis('writer'), Buffer.from(` <w> 1 +0000\ncommitter C <c> 1 +0000\n${encoding}\n`), body]);
   const word = 'orchid'.repeat(40);
-  const lines = decodeCommit(commit('encoding ISO-2022-JP\n', jis(word))).split('\n');
-  assert.equal(lines[0].normalize('NFKC'), 'writer <w> 1 +0000');
-  assert.equal(lines[1], 'C <c> 1 +0000');
-  assert.equal(lines[2].normalize('NFKC'), word);
-  // No header, or one Node does not know: nothing to add, and no error.
-  assert.equal(decodeCommit(commit('', jis(word))), '');
-  assert.equal(decodeCommit(commit('encoding no-such-encoding\n', jis(word))), '');
+  const read = (...parts) => decodeCommit(Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p) : p))))
+    .map(({ text, line, header }) => [text.normalize('NFKC'), line, header]);
+  const top = ['tree 0\nauthor ', jis('writer'), ' <w> 1 +0000\ncommitter C <c> 1 +0000\n'];
+  const body = [[word, 6, false], ['end', 7, false]];
+  const expected = [['author writer <w> 1 +0000', 2, true], ['committer C <c> 1 +0000', 3, true], ...body];
+  const good = 'encoding ISO-2022-JP\n';
+  assert.deepEqual(read(...top, good, '\n', jis(word), '\nend'), expected);
+  // A Windows line ending before the message.
+  assert.deepEqual(read(...top, 'encoding ISO-2022-JP\r\n', '\r\n', jis(word), '\r\nend'), expected);
+  // An unknown, blank or decoy header does not hide the real one.
+  for (const extra of ['encoding bogus\n', 'encoding  \n', 'gpgsig x\rencoding UTF-8\n']) {
+    assert.deepEqual(read(...top, extra, good, '\n', jis(word), '\nend').slice(2), body.map(([t, l, h]) => [t, l + 1, h]));
+  }
+  // No header of its own, none that Node knows, or one only inside a signature: nothing to add.
+  for (const only of ['', 'encoding no-such-encoding\n', 'gpgsig x\rencoding ISO-2022-JP\n', 'gpgsig x\n encoding ISO-2022-JP\n']) {
+    assert.deepEqual(read(...top, only, '\n', jis(word)), []);
+  }
+});
+
+test('an encoded email after a malformed author line is not treated as an identity', () => {
+  const tmp = makeTempDir('iac-priv-enc-');
+  try {
+    const env = cleanGitEnv(tmp);
+    initGitRepo(tmp, env);
+    const tree = git(tmp, ['write-tree'], { env }).trim();
+    const email = Buffer.from([0x1b, 0x24, 0x42, 0x23, 0x6a, 0x21, 0x77, 0x23, 0x6a, 0x21, 0x25, 0x23, 0x6a, 0x23, 0x70, 0x1b, 0x28, 0x42]);
+    const make = (author) => git(tmp, ['hash-object', '-t', 'commit', '-w', '--literally', '--stdin'], {
+      env, input: Buffer.concat([Buffer.from(`tree ${tree}\nauthor `), ...author, Buffer.from('\ncommitter C <1+c@users.noreply.github.com> 1 +0000\nencoding ISO-2022-JP\n\nclean\n')]),
+    }).trim();
+    const where = (sha) => scanCommitMetadata(tmp, sha, loadConfig(DEFAULT_CONFIG)).filter((h) => h.rule === 'email').map((h) => h.where);
+    assert.ok(where(make([Buffer.from('A <a> 1 +0000 '), email])).includes('commit-header'));
+    assert.deepEqual(where(make([Buffer.from('A <'), email, Buffer.from('> 1 +0000')])), ['commit-identity']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('formatHits and --redact never echo matched terms or surrounding lines', () => {
