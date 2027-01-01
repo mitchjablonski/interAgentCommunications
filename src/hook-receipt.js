@@ -51,14 +51,21 @@ function sameFile(file, expected) {
 }
 
 function staleTmpStat(file, eventName, now = Date.now()) {
+  let fd;
   try {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink() || !(stat.mode & 0o222) || stat.size > 200) return null;
+    // Avoid opening special files, and guard against a FIFO swapped in before open.
+    const before = fs.lstatSync(file);
+    if (!before.isFile() || before.isSymbolicLink()) return null;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || !(stat.mode & 0o222) || stat.size > 200) return null;
+    if (stat.dev !== before.dev || stat.ino !== before.ino) return null;
     if (!Number.isFinite(stat.mtimeMs) || now - stat.mtimeMs < RECEIPT_TMP_STALE_MS) return null;
-    const raw = fs.readFileSync(file, 'utf8');
+    const raw = fs.readFileSync(fd, 'utf8');
     const header = `{"schema":1,"event":${JSON.stringify(eventName)},"status":"`;
     return (raw === '' || header.startsWith(raw) || raw.startsWith(header)) ? stat : null;
   } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function writePluginHookReceipt(status, env, reason, { fileName, eventName, reasons }) {
@@ -81,7 +88,7 @@ function writePluginHookReceipt(status, env, reason, { fileName, eventName, reas
       if (e.code !== 'EEXIST') return;
       const stale = staleTmpStat(temporary, eventName);
       if (!stale || safeDirectory(child) !== directory || !sameFile(temporary, stale)) return;
-      // Two racing reclaimers can at most unlink twice and drop one receipt; line 93 rechecks identity before rename.
+      // Two racing reclaimers can at most unlink twice and drop one receipt; recheck identity before rename.
       try { fs.unlinkSync(temporary); } catch { return; }
       fd = fs.openSync(temporary, 'wx', 0o600);
     }
