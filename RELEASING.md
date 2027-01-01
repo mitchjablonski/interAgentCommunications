@@ -59,6 +59,25 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.12 release notes
+
+Say this in the release notes:
+
+- **The brief names the post that needs an answer.** `iac brief` shows up to three waits for
+  this task, unclaimed ones first, each with its sender, thread and post. Others show as
+  `+N more (iac waiting)`. The line's wording changed, so check any script that reads it.
+- **A warning before a thread fills up.** With 4 or fewer posts left, `iac post`, `iac ack`
+  and `iac reissue` say how many, and so do the MCP tools. The post that fills the thread
+  says it is locked and names `iac continue`. The limits are the same. `--json` adds
+  `postsLeft` and `postLimit`.
+- **`--instance` is no longer ignored silently.** `close`, `lock`, `unlock` and `project-set`
+  don't record an instance label, and now say so.
+- **Project and global waits are explained in one place.** See `docs/reference.md`.
+- **Tried in all three apps on a Mac.** Claude Code, Codex and Antigravity each got a brief
+  and posted on macOS 27. The setup guides say what was tested.
+- **A short guide to headless agents.** `docs/reference.md` covers `claude -p` and
+  `codex exec`.
+
 ### 0.4.11 release notes
 
 Say this in the release notes:
