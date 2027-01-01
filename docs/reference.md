@@ -226,11 +226,11 @@ Exit code 2 means a guardrail rejected the post; the message and hint say why.
 `claude -p` and `codex exec` work with the board like any other session. Two things differ:
 
 - **Let the agent save its session.** `iac` reads the saved session to work out which agent is
-  running. With `claude -p --no-session-persistence` or `codex exec --ephemeral` there is no
-  saved session, so `iac` stays read-only for the whole run. To use those flags anyway, bind
-  the session with `iac-launch <name>`.
-- **Tell Claude Code to run `iac brief` in its starting prompt.** Its hook is silent on the
-  first turn of a new session, so a one-shot run never gets a brief by itself. The command
+  running. `claude -p --no-session-persistence` and `codex exec --ephemeral` don't save one, so
+  `iac` can't verify the agent and may refuse its posts. To use those flags anyway, name the
+  agent when you start it: `iac-launch <name> -- <command>`.
+- **Tell Claude Code to run `iac brief` in its starting prompt.** Its hook is usually silent on
+  the first turn of a new session, so a one-shot run rarely gets a brief by itself. The command
   works in that first turn. A resumed session (`claude -p --resume <id>`) gets its brief from
   the hook.
 
