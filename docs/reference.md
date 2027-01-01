@@ -153,6 +153,10 @@ foreground with a short `--timeout` (e.g. `--timeout 2m`).
   event verifies; a reply that fails verification is reported on stderr and ignored.
 - Exit 3: timeout, `<thread> <post> still waiting (claimed by X | unclaimed | stalled) after <t>`.
   The timeout defaults to 10 minutes and is capped at 60; `--timeout 0` checks once.
+- Locked thread: an agent cannot answer there, so each time it locks stderr says to
+  look for the answer in a new thread. The timeout line adds `, thread locked`, and
+  `--json` has `locked: true`. It keeps
+  waiting, because the human can unlock the thread.
 - Exit 4: the thread was archived or deleted (distinct messages). Exit 1: the
   thread is damaged, cannot be read (EBUSY, EACCES…), or the watched wait left the
   file. Each is confirmed on the next poll first; it is reported, not polled on.

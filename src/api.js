@@ -2290,6 +2290,7 @@ export class Agora {
    * Unlike the board, a claim, answer, clear or close counts here only when its own event
    * verifies: `await` reports an end to someone's wait, so a forged or damaged event must not
    * end it. The rules are otherwise waitResolution's, as in _waitHistory.
+   * `locked` follows the thread as posting does, whoever locked it, since that decides who can answer.
    */
   awaitView(id) {
     let read;
@@ -2320,6 +2321,7 @@ export class Agora {
         waits.push({ post: p.id, from: p.author, fromInstance: p.instance || null, fromProject: p.projectAtPost || s.project,
           on: target, since: p.ts, state, stalled,
           ...(state === 'claimed' && staleClaim(vs, target, resolution, staleContext) ? { staleClaim: true } : {}),
+          ...(s.locked && regEntry(reg, target)?.role !== 'human' ? { locked: true } : {}),
           claimedBy, claim: later[0] || null, answer, clear, unverifiedReplies });
       }
     }

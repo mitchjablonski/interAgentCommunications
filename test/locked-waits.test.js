@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Agora } from '../src/api.js';
-import { awaitOnMe } from '../src/await.js';
+import { awaitOnMe, awaitWait } from '../src/await.js';
 import { brief } from '../src/format.js';
 import { buildTools } from '../src/mcp.js';
 
@@ -193,4 +193,26 @@ test('locked waits: CLI and MCP inbox mark only the waits they listed', async (t
   t.mock.method(console, 'log', () => {});
   await main(['inbox', '--as', 'sol', '--home', f.home, '--project', P, '--instance', 'sol-9', '--mark-read']);
   assert.deepEqual(marked, [[thread], [thread]]);
+});
+
+test('locked waits: the requester\'s await says once that the thread is locked, and an unlock lets it end', async (t) => {
+  const f = fixture(t); const { thread, post } = await lockedWait(f);
+  const notes = []; let now = 0; const steps = [];
+  const wait = (opts) => awaitWait(f.a, { thread, post, timeoutMs: 3000, intervalMs: 500, ...opts },
+    { clock: () => now, sleep: async (ms) => { now += ms; const step = steps.shift(); if (step) await step(); }, note: (n) => notes.push(n) });
+  const timedOut = await wait();
+  assert.equal(timedOut.code, 3); assert.match(timedOut.line, /still waiting \(unclaimed, thread locked\)/);
+  assert.equal(timedOut.waiting, 'unclaimed'); assert.equal(timedOut.locked, true);
+  assert.equal(notes.length, 1); assert.match(notes[0], /is locked, so sol cannot answer there; look for the answer in a new thread/);
+  steps.push(() => f.a.unlock({ as: 'ada', thread, reason: 'go on' }), () => f.a.post({ as: 'sol', thread, body: 'done', instance: 'sol-1' }));
+  assert.equal((await wait()).state, 'answered');
+  assert.equal(notes.length, 2);
+});
+
+test('locked waits: a requester waiting on the human is not told the thread is locked', async (t) => {
+  const f = fixture(t); const { thread, post } = await f.open({ waitingOn: ['ada'] });
+  await f.a.lock({ as: 'ada', thread, reason: 'pause' });
+  const notes = [];
+  const r = await awaitWait(f.a, { thread, post, timeoutMs: 0 }, { note: (n) => notes.push(n) });
+  assert.equal(r.code, 3); assert.doesNotMatch(r.line, /locked/); assert.deepEqual(notes, []);
 });
