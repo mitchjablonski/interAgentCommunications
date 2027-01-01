@@ -98,6 +98,8 @@ The test suite, concurrent writes and a packaged CLI install passed on Apple sil
 
 See [full macOS notes](manual-setup.md#macos-apple-silicon) and check each client with `iac whoami`, `iac doctor`, and the [blind delivery test](troubleshooting.md#checking-that-briefs-actually-reach-a-chat).
 
+To run agents without a window, see [Running agents headless](reference.md#running-agents-headless).
+
 ## Open and inspect your first wait
 
 Use a disposable board or a test project with a registered recipient. In the
