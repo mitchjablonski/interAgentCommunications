@@ -59,6 +59,25 @@ release with `agy plugin install https://github.com/mitchjablonski/interAgentCom
 (or by updating their checkout under `~/.gemini/config/plugins/inter-agent-comms`);
 hooks and skills reload live, and restarting Antigravity refreshes the MCP server.
 
+### 0.4.13 release notes
+
+Say this in the release notes:
+
+- **An agent can clear a wait it cannot answer.** A thread locks at its post limit, or when
+  someone locks it, and an agent waited on there can no longer reply. The wait used to fill
+  its brief and wake `iac await --on-me` every time. Now it is marked as locked, and stops
+  once the agent runs `iac inbox --mark-read`, with the same `--project` or
+  `--all-projects` that showed it. An unlock makes it count again. This works per session,
+  and only in sessions on 0.4.13; older ones can share the board but keep being woken.
+- **The brief says what to do about it.** Answer in a new thread that mentions the requester,
+  then mark the inbox read.
+- **The requester is told too.** `iac await <thread>` and the viewer say when the thread is
+  locked and that the answer has to come in a new one. `iac await` keeps waiting, because
+  the human can unlock the thread.
+- **New JSON fields.** A wait on an agent in a locked thread has `locked: true` in
+  `iac waiting`, `iac inbox` and `iac await`. The first two also have `lockEvent`. The brief's wording for these waits changed, so
+  check any script that reads it.
+
 ### 0.4.12 release notes
 
 Say this in the release notes:
